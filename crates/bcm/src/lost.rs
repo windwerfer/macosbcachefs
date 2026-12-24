@@ -19,11 +19,9 @@ pub struct Lost {
 
 impl Lost {
     pub fn verdict(&self) -> Option<Verdict> {
-        if self.why.is_some() || self.evidence.damage.is_some() {
-            Some(Verdict::Damaged)
-        } else {
-            let index = self.evidence.index.as_ref();
-            index.map(|_| Verdict::Unverified)
+        match self.why {
+            Some(_) => Some(Verdict::Damaged),
+            None => self.evidence.verdict(),
         }
     }
 
@@ -31,7 +29,7 @@ impl Lost {
         self.verdict().is_some()
     }
 
-    fn damaged(&self) -> &'static str {
+    pub fn damaged(&self) -> &'static str {
         match self.disk_missing {
             true => "damaged, or on the missing disk",
             false => "damaged",
@@ -40,13 +38,8 @@ impl Lost {
 
     /// All reasons.
     pub fn reasons(&self) -> String {
-        let index = self.evidence.index.iter();
         let mut why: Vec<_> = self.why.iter().map(Error::to_string).collect();
-        why.extend(self.evidence.damage.iter().map(|d| d.why.clone()));
-        why.extend(index.map(|i| {
-            let damaged = self.damaged();
-            format!("the index that leads to it is {damaged} ({i})")
-        }));
+        why.extend(self.evidence.reasons(self.damaged()));
         why.join("; ")
     }
 

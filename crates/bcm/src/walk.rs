@@ -9,7 +9,7 @@ use bcachefs_kernel::snapshots::subvolume::SubvolInum;
 use bcm_core::error::{Class, Error, Result};
 use bcm_core::listing::{Kind, join};
 use bcm_core::names::{escape, escape_host, shorten};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::path::Path;
 
@@ -64,6 +64,13 @@ pub trait Tree {
     /// Why @file cannot be trusted though all of it could be read.
     fn evidence(&self, file: File<'_>) -> Evidence;
 
+    /// What there is against the entry @name of directory @dir: whether what it
+    /// leads to knows of it (trust.rs).
+    fn names_back(&self, dir: File<'_>, name: &[u8]) -> Evidence;
+
+    /// Whether a change of the length of @file was cut off.
+    fn cut_off(&self, file: SubvolInum) -> Evidence;
+
     /// Whether what the image says of the entries of @dir is damaged: some may
     /// be missing, or lead to something else.
     fn doubtful_names(&self, dir: SubvolInum) -> bool;
@@ -73,7 +80,7 @@ pub trait Tree {
         pieces(file.1.bi_size, self.piece()).try_for_each(|range| sink(&self.read(file, range)?))
     }
 
-    /// A symlink's target.
+    /// A symlink's target: all of it, or an error.
     fn readlink(&self, inum: SubvolInum, bi: &InodeUnpacked) -> Result<Vec<u8>>;
 
     /// Seconds and nanoseconds of @t, an inode time in the filesystem's units.
@@ -104,26 +111,51 @@ pub fn leaf(path: &[Vec<u8>]) -> &[u8] {
     path.last().map_or(&[], Vec::as_slice)
 }
 
-/// The inode @path names, from the root.
-pub fn resolve(img: &dyn Tree, path: &[Vec<u8>]) -> Result<(SubvolInum, InodeUnpacked)> {
-    let mut inum = SubvolInum::ROOT;
-    let mut bi = img.inode(inum)?;
+/// Where a path leads.
+pub struct Way {
+    pub inum: SubvolInum,
+    pub inode: InodeUnpacked,
+    /// What there is against the entries on the way.
+    pub entries: Evidence,
+}
+
+/// The inode @path names, from the root, whatever there is against the entries
+/// on the way.
+pub fn follow(img: &dyn Tree, path: &[Vec<u8>]) -> Result<Way> {
+    let mut way = Way {
+        inum: SubvolInum::ROOT,
+        inode: img.inode(SubvolInum::ROOT)?,
+        entries: Evidence::default(),
+    };
+    // after a wrong entry nobody knows what is there
+    let none = |way: &Way, to: &[Vec<u8>], what: &str| match way.entries.refused() {
+        Err(e) => of(to, e),
+        Ok(()) => Error::new(Class::NotFound, format!("{}: {what}", shown(to))),
+    };
     for (i, name) in path.iter().enumerate() {
-        if Kind::from_mode(mode(&bi)) != Some(Kind::Dir) {
-            return Err(Error::new(
-                Class::NotFound,
-                format!("{}: not a directory", shown(&path[..i])),
-            ));
+        if Kind::from_mode(mode(&way.inode)) != Some(Kind::Dir) {
+            return Err(none(&way, &path[..i], "not a directory"));
         }
-        inum = img.lookup(inum, &bi, name)?.ok_or_else(|| {
-            Error::new(
-                Class::NotFound,
-                format!("{}: no such file or directory", shown(&path[..=i])),
-            )
-        })?;
-        bi = img.inode(inum)?;
+        let dir = (way.inum, &way.inode);
+        let inum = img
+            .lookup(dir.0, dir.1, name)?
+            .ok_or_else(|| none(&way, &path[..=i], "no such file or directory"))?;
+        let inode = img.inode(inum)?;
+        let entry = img.names_back(dir, name);
+        way = Way {
+            inum,
+            inode,
+            entries: way.entries.and(entry),
+        };
     }
-    Ok((inum, bi))
+    Ok(way)
+}
+
+/// follow(), but an error if there is anything against an entry on the way.
+pub fn resolve(img: &dyn Tree, path: &[Vec<u8>]) -> Result<(SubvolInum, InodeUnpacked)> {
+    let way = follow(img, path)?;
+    way.entries.refused().map_err(|e| of(path, e))?;
+    Ok((way.inum, way.inode))
 }
 
 pub fn kind(bi: &InodeUnpacked) -> Result<Kind> {
@@ -150,6 +182,8 @@ pub struct Entry {
     pub kind: Kind,
     /// The kind that its directory says it has.
     pub listed: Option<Kind>,
+    /// What there is against the entry itself.
+    pub entry: Evidence,
 }
 
 /// The entry @e, at @path, of directory @dir.
@@ -168,6 +202,7 @@ fn child(img: &dyn Tree, (dir, dir_u): File<'_>, e: &Listed, path: Vec<u8>) -> R
         inum,
         kind: kind(&inode)?,
         listed: e.kind,
+        entry: img.names_back((dir, dir_u), &e.name),
         inode,
     })
 }
@@ -180,6 +215,8 @@ const MAX_PATH: usize = 32_767;
 /// first in byte order. One that cannot be read, or that @visit cannot, is
 /// noted in @report and the walk goes on; but there is none without @top. Each
 /// directory is entered once: one reached twice is damage, not a reason to loop.
+/// One with something against its entry, which is for @visit to say, is entered
+/// last, and only if no other entry led to it.
 /// The paths of deep ones would take memory by the square of the depth, so the
 /// walk ends at MAX_PATH. The paths of the entries that could not be
 /// read are given back.
@@ -194,7 +231,8 @@ pub fn walk(
     let mut unread = Vec::new();
     let mut seen = HashSet::from([(top.0.subvol, top.0.inum)]);
     let mut stack = vec![(Vec::new(), top.0, top.1)];
-    while let Some((dir_path, dir, dir_u)) = stack.pop() {
+    let mut later = VecDeque::new();
+    while let Some((dir_path, dir, dir_u)) = stack.pop().or_else(|| next(&mut later, &mut seen)) {
         let (entries, read) = img.readdir(dir, &dir_u);
         if dir_path.is_empty() && entries.is_empty() {
             return read.map(|()| unread).map_err(|e| of(at, e));
@@ -215,15 +253,15 @@ pub fn walk(
                     ));
                 }
                 visit(&e)?;
-                if recursive && e.kind == Kind::Dir {
-                    if !seen.insert((e.inum.subvol, e.inum.inum)) {
-                        return Err(Error::new(
-                            Class::Read,
-                            "a directory reached twice: the image is damaged",
-                        ));
-                    }
-                    subdirs.push((e.path, e.inum, e.inode));
+                if !recursive || e.kind != Kind::Dir {
+                    return Ok(());
                 }
+                if e.entry.verdict().is_some() {
+                    later.push_back(e);
+                    return Ok(());
+                }
+                enter(&mut seen, &e)?;
+                subdirs.push((e.path, e.inum, e.inode));
                 Ok(())
             });
             if visited.is_err() {
@@ -234,6 +272,30 @@ pub fn walk(
         stack.extend(subdirs.into_iter().rev());
     }
     Ok(unread)
+}
+
+/// The next of the directories left for @later that is not @seen yet.
+fn next(
+    later: &mut VecDeque<Entry>,
+    seen: &mut HashSet<(u32, u64)>,
+) -> Option<(Vec<u8>, SubvolInum, InodeUnpacked)> {
+    while let Some(e) = later.pop_front() {
+        if enter(seen, &e).is_ok() {
+            return Some((e.path, e.inum, e.inode));
+        }
+    }
+    None
+}
+
+/// Refuses the directory @e if it is one of those @seen.
+fn enter(seen: &mut HashSet<(u32, u64)>, e: &Entry) -> Result<()> {
+    match seen.insert((e.inum.subvol, e.inum.inum)) {
+        true => Ok(()),
+        false => Err(Error::new(
+            Class::Read,
+            "a directory reached twice: the image is damaged",
+        )),
+    }
 }
 
 /// The path from the root of @rel, below the directory @at, whole and escaped.

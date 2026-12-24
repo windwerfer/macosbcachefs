@@ -17,6 +17,7 @@ mod report;
 mod rescue;
 #[cfg(test)]
 mod test_tree;
+mod trust;
 mod unlock;
 mod walk;
 
@@ -139,6 +140,9 @@ fn reading(
 
 fn entry(img: &dyn Tree, path: Vec<u8>, inum: SubvolInum, bi: &InodeUnpacked) -> Result<Entry> {
     let kind = kind(bi)?;
+    if let Some(doubt) = img.cut_off(inum).damage {
+        return Err(Error::new(Class::Read, doubt.why));
+    }
     let (mtime_sec, mtime_nsec) = img.time(bi.bi_mtime);
     let target = match kind {
         Kind::Symlink => Some(img.readlink(inum, bi)?),
@@ -164,10 +168,12 @@ fn list(
 ) -> Result<()> {
     let (inum, bi) = resolve(img, path)?;
     if kind(&bi).map_err(|e| of(path, e))? != Kind::Dir {
-        let line = entry(img, leaf(path).to_vec(), inum, &bi)?.line();
+        let line = entry(img, leaf(path).to_vec(), inum, &bi);
+        let line = line.map_err(|e| of(path, e))?.line();
         return write_out(out, format!("{line}\n").as_bytes());
     }
     walk(img, path, (inum, bi), recursive, report, &mut |e| {
+        e.entry.refused()?;
         let line = entry(img, e.path.clone(), e.inum, &e.inode)?.line();
         write_out(out, format!("{line}\n").as_bytes())
     })
@@ -206,7 +212,11 @@ fn cat(img: &dyn Tree, path: &[Vec<u8>], max_output: u64, out: &mut dyn Write) -
         Kind::File => {
             let advice = advice(img.damaged(), "this size may be wrong; if it looks right");
             within_limit(&shown(path), bi.bi_size, max_output, &advice)?;
-            img.read_file((inum, &bi), &mut |d| write_out(out, d))
+            img.read_file((inum, &bi), &mut |d| write_out(out, d))?;
+            match img.evidence((inum, &bi)).damage {
+                Some(doubt) => Err(of(path, Error::new(Class::Read, doubt.why))),
+                None => Ok(()),
+            }
         }
         k => Err(Error::new(
             Class::Usage,
@@ -278,6 +288,65 @@ mod tests {
             )
         );
         assert!(said.contains("bcm: not read, in all: 2."));
+    }
+
+    #[test]
+    fn an_entry_that_its_inode_does_not_know_is_not_listed_as_right() {
+        let img = TestTree::new()
+            .dir("a")
+            .dir("a/b")
+            .file("a/b/f", b"1")
+            .file("g", b"1")
+            .loop_to("again", "a/b")
+            .loop_to("h", "g")
+            .wrong_entry("again")
+            .wrong_entry("h");
+        let (code, paths, said) = listed(&img);
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(paths, ["a", "g", "a/b", "a/b/f"]);
+        assert!(said.contains("bcm: not read: /again: its inode names another place"));
+        assert!(said.contains("bcm: not read: /h: its inode names another place"));
+
+        let path = |p: &str| p.split('/').map(|c| c.into()).collect::<Vec<Vec<u8>>>();
+        let cat = |p| cat(&img, &path(p), 9, &mut Vec::new());
+        assert_eq!(cat("a/b/f"), Ok(()));
+        // also what is below it, or is not there
+        for wrong in ["h", "again/f", "again/none", "h/none"] {
+            let e = cat(wrong).unwrap_err();
+            assert_eq!(e.class, Class::Read, "{wrong}: {}", e.msg);
+        }
+        let list = |p| ended(|report| list(&img, &path(p), false, &mut Vec::new(), report));
+        assert_eq!((list("a/b").0, list("again").0, list("h").0), (0, 6, 6));
+    }
+
+    #[test]
+    fn a_file_whose_change_was_cut_off_is_neither_listed_nor_read_as_right() {
+        let img = TestTree::new()
+            .file("f", b"12")
+            .file("g", b"1")
+            .cut_off_file("f");
+        let (code, paths, said) = listed(&img);
+        assert_eq!((code, paths), (6, vec!["g".to_owned()]), "{said}");
+        assert!(said.contains("bcm: not read: /f: a change of its length was cut off"));
+
+        let mut out = Vec::new();
+        let e = cat(&img, &[b"f".to_vec()], 9, &mut out).unwrap_err();
+        assert_eq!((e.class, &out[..]), (Class::Read, &b"12"[..]));
+        assert_eq!(cat(&img, &[b"g".to_vec()], 9, &mut out), Ok(()));
+    }
+
+    #[test]
+    fn a_link_whose_target_is_lost_is_not_listed_as_right() {
+        let img = TestTree::new()
+            .symlink("counted", b"to")
+            .doubtful("counted", 512)
+            .symlink("empty", b"")
+            .symlink("good", b"to")
+            .symlink("zeroes", b"\0\0");
+        let (code, paths, said) = listed(&img);
+        assert_eq!((code, paths.len()), (6, 1), "{said}");
+        assert!(paths[0].starts_with("good"), "{paths:?}");
+        assert!(said.contains("bcm: not read, in all: 3."), "{said}");
     }
 
     #[test]

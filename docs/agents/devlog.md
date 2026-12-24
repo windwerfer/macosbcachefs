@@ -25,3 +25,5 @@ One short entry per finished piece of work, append-only, oldest first.
   `scripts/test-reader.sh` and CI jobs.
 - 2026-12-24, goal 2: `bcm export` has a writer of its own that also works on macOS: below open directories, links, modes,
   times, and names the target refuses left out alone ([G10](../gaps.md), [G14](../gaps.md)). Not built or run yet.
+- 2026-12-24, goal 2: the reader checks each entry against its inode, files with a change that was cut off, the targets
+  of symlinks and failed reads of a disk ([choices](choices.md), [G15](../gaps.md)). Not compiled or run yet.
