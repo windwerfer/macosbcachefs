@@ -6,7 +6,11 @@ gives it. Not for them: a real device, small edits, the quick checks before a co
 
 ## GitHub
 
-`.github/workflows/ci.yml` runs on each push to `main` or a `test/` branch, on pull requests, and by hand:
+`.github/workflows/ci.yml` runs on each push to `main` or a `test/` branch, on pull requests, and by hand. **Use it
+sparingly** ([decision](decisions.md), 2026-12-24): collect changes and push them together; what needs only Linux runs on the
+cloud computer first; long runs (fuzzing, stress tests, many damaged images) never run there. A push of documents alone starts
+nothing, a newer push stops the older run, and only `main` uses all four Macs, everything else two.
+
 
 - the quick checks (`scripts/check-all.sh`);
 - the engine on Linux with upstream's tests (`scripts/build-linux.sh`);

@@ -6,7 +6,7 @@ The owner's decisions, dated, newest first. An entry is never edited; a new one 
 - Builds and long tests run at the lowest priority, one at a time, through `scripts/heavy.sh`; output goes to `/var/tmp`,
   not to `/tmp`. This replaces "or `/tmp`" of 2026-12-21.
 - The project is public on GitHub. The manager pushes `main` after the checks passed; workers never push.
-- The tests also run on GitHub's macOS computers.
+- The tests also run on GitHub's macOS computers, sparingly: they are lent to us for free.
 - The repository holds what helps anybody who wants to use or develop it. How our own agents and computers are set up stays
   outside.
 
