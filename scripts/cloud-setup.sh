@@ -31,7 +31,6 @@ for t in curl git; do command -v "$t" > /dev/null || fail "no $t: this script ex
 ADDRESSES=(
   http://archive.ubuntu.com/ubuntu/dists/noble/Release
   http://security.ubuntu.com/ubuntu/dists/noble-security/Release
-  "$(sed -n 's/^url=//p' "$HERE/UPSTREAM")"
   # A release's file is on another host, which the answer leads to
   https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.x86_64.tar.xz
   https://static.rust-lang.org/rustup/release-stable.toml
@@ -44,8 +43,11 @@ for u in "${ADDRESSES[@]}"; do
   # 429: the host answers, but asks for fewer requests.
   [[ "$answer" =~ ^(200|429)\  ]] || { h=${answer#*//}; blocked+=("${h%%/*} (${answer%% *})"); }
 done
+# Asked by git: a container's proxy can refuse a repository's web page and still serve git.
+upstream=$(sed -n 's/^url=//p' "$HERE/UPSTREAM")
+GIT_TERMINAL_PROMPT=0 timeout 60 git ls-remote -q "$upstream" HEAD > /dev/null 2>&1 || blocked+=("git: $upstream")
 [[ ${#blocked[@]} -eq 0 ]] || fail "addresses blocked or not answering: ${blocked[*]}"
-say "all ${#ADDRESSES[@]} addresses answer"
+say "all $((${#ADDRESSES[@]} + 1)) addresses answer"
 
 # 2. The repository at COMMIT. docs-check.sh wants the hook on; apply-patches.sh wants an identity.
 export GIT_TERMINAL_PROMPT=0
