@@ -18,6 +18,7 @@ Reads a bcachefs image file, read-only.
   bcm cat [limit] <image> <path>      a file's contents, to stdout
   bcm export [limit] [--rescue [--all]] <image> <dir> [path]
                                       the tree below path (default: all), into dir
+                                      (not on macOS yet)
   bcm subvolumes <image>              every subvolume and snapshot: ID, flags,
                                       the subvolume it was made from, the one
                                       it lives in, and its path

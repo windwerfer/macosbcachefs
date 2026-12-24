@@ -69,6 +69,18 @@ fn exit_code(r: Result<()>, err: &mut dyn Write) -> i32 {
     }
 }
 
+/// Refuses `export` on @os if that is macOS: out.rs writes by whole paths and by
+/// other systems' rules for names, which is not safe on APFS.
+fn can_export(os: &str) -> Result<()> {
+    match os {
+        "macos" => Err(Error::new(
+            Class::HostIo,
+            "export: not supported on macOS yet; nothing was written",
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn dispatch(c: Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     match c {
         Command::Help => write_out(out, format!("{}\n", cli::USAGE).as_bytes()),
@@ -105,14 +117,17 @@ fn dispatch(c: Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> 
             max_output,
             rescue,
             all,
-        } => reading(&source, err, |img, report| {
-            let how = How {
-                max_output,
-                rescue,
-                all,
-            };
-            export(img, &create, &path, &dir, how, report)
-        }),
+        } => {
+            can_export(std::env::consts::OS)?;
+            reading(&source, err, |img, report| {
+                let how = How {
+                    max_output,
+                    rescue,
+                    all,
+                };
+                export(img, &create, &path, &dir, how, report)
+            })
+        }
         Command::Subvolumes { source } => reading(&source, err, |img, _| {
             for s in img.subvolumes()? {
                 write_out(out, format!("{}\n", s.line()).as_bytes())?;
@@ -327,6 +342,18 @@ mod tests {
         let (code, out, err) = run_args(&["frobnicate"]);
         assert_eq!((code, out.as_str()), (2, ""));
         assert!(err.starts_with("bcm: unknown command"));
+    }
+
+    #[test]
+    fn export_names_itself_and_is_refused_on_macos() {
+        assert_eq!(can_export("linux"), Ok(()));
+        let e = can_export("macos").unwrap_err();
+        assert_eq!(e.class, Class::HostIo);
+        assert!(e.msg.starts_with("export: not supported on macOS yet"));
+
+        let (code, _, err) = run_args(&["export", "bcm-test-no-such-image.img", "out"]);
+        assert_eq!(code, 3);
+        assert_eq!(cfg!(target_os = "macos"), err.contains("on macOS yet"));
     }
 
     #[test]

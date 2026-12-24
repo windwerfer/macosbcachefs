@@ -1,7 +1,7 @@
 # Architecture
 
 What exists today: `os/macos_user`, which compiles for both Mac architectures and has not run on a Mac
-([works](works.md)). The front ends are still a plan.
+([works](works.md)), and the command-line reader `bcm`, which is still winbcachefs's in most parts. The mount is a plan.
 
 ```text
 front ends (command line, later the mount)  ->  fs/ (engine)  ->  crate::os  ->  os/macos_user  ->  macOS
@@ -12,6 +12,11 @@ front ends (command line, later the mount)  ->  fs/ (engine)  ->  crate::os  -> 
 - **`os/macos_user/`** holds everything macOS-specific below the engine. The engine never learns about
   macOS.
 - **Front ends** live in `crates/`. Names, attributes and everything a Mac user sees are their job.
+- **`crates/`** is one workspace: `bcm`, the reader, and `bcm-core`, its logic that needs no filesystem. They began as
+  a copy of winbcachefs's `bcw`. `crates/ORIGIN` pairs the files, and `scripts/import-reader.sh COMMIT` merges the
+  sibling's later changes: so keep its file names and the order of functions, and put code for macOS in new files.
+  `scripts/import-reader.sh --name NAME` renames the program. On macOS `export` refuses to run until it has a
+  writer of its own.
 - The Linux build of the same engine is the reference: same image, same result.
 
 ## The OS layer, module by module
