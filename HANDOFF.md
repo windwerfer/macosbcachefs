@@ -10,6 +10,8 @@ Current state only, at most 60 lines. History is in the [devlog](docs/agents/dev
     run showed three failing tests: one fixed there, two (a name APFS accepts, holes in files) belong to `writer`.
   - `writer`, on top of `reader`: export to a Mac's disk, below open directories.
   - `images`, on top of `reader`: tests with real disk images, `scripts/images/`.
+- `writer` and `images` end in a commit "WIP": their workers were cut off, nothing of it is built or reviewed. Brief a worker
+  to look through each and finish it (the image tests also wait for `scripts/cloud-setup.sh`'s libblkid 2.40.1 or newer).
 - `main` is pushed only in batches; branches `test/*` run on two Macs, `cloud/*` start nothing on GitHub and are for the
   cloud computer ([how](docs/agents/cloud-jobs.md)).
 
