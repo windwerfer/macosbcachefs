@@ -49,6 +49,7 @@ jobs:
   # Real links with Apple's linker and real runs. Apple Silicon: macos-15, macos-26.
   macos:
     name: Engine on ${{ matrix.os }}, link and tests
+    needs: checks # no Mac is started for a push that fails the quick checks
     runs-on: ${{ matrix.os }}
     # Above the three test programs' own limit (test-macos.sh), so that a hang is reported by name first.
     timeout-minutes: 75
