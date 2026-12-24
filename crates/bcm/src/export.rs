@@ -3,34 +3,25 @@
 
 use crate::doubt::Verdict;
 use crate::ending::Good;
+use crate::host::{Dirs, Host, Id, Spot, id_of, refuses_name, set_link_time, set_mode, set_time};
 use crate::lost::{Lost, saved_name};
-use crate::out::{Create, Nowhere, Out, free, gone, host_time, is_full, named, removed, written};
+use crate::out::{Nowhere, Out, free, gone, is_full, removed, written};
 use crate::report::Report;
 use crate::rescue::{Stepped, salvage};
-use crate::walk::{Entry, Listed, Tree, below, host_shown, kind, of, pieces, resolve, shown, walk};
+use crate::walk::{
+    Entry, Listed, Tree, below, host_shown, kind, mode, of, pieces, resolve, shown, walk,
+};
 use crate::{advice, host, within_limit};
 use bcm_core::error::{Class, Error, Result};
 use bcm_core::listing::{Kind, join};
-use bcm_core::names::escape;
-use bcm_core::winname;
+use bcm_core::names::{escape, shorten};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
+use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-
-/// A name the host can hold: checked by winname first, so it is UTF-8.
-fn host_name(name: &[u8]) -> Result<&str> {
-    std::str::from_utf8(name)
-        .map_err(|_| Error::new(Class::Name, format!("{}: not UTF-8", escape(name))))
-}
-
-fn host_path(root: &Path, rel: &[u8]) -> Result<PathBuf> {
-    let mut p = root.to_path_buf();
-    for c in rel.split(|&b| b == b'/') {
-        p.push(host_name(c)?);
-    }
-    Ok(p)
-}
 
 /// How to export.
 #[derive(Clone, Copy)]
@@ -51,19 +42,21 @@ impl How {
     }
 }
 
-/// The tree below @path, into @dir. Every name is checked before anything is
-/// written: a name Windows cannot hold stops the export whole, unmangled.
-/// Symlinks and special files are not written yet (phase 2), and each one is
-/// said. What cannot be read is noted in @report, and the rest is exported; at
+/// The tree below @path, into @dir. A name that the target does not take, or
+/// holds for the same as one before it, is left out alone, with all below it, and
+/// said. Special files are left out, and each one is said. What cannot be read is
+/// noted in @report, and the rest is exported; at
 /// the end all that is not there, or not whole, goes to a list.
 /// A damaged file is not exported, or to be rescued under the name of a part.
+/// Links come last, so that nothing is ever written with one in place; the modes
+/// and times of directories after them.
 /// The sizes of all files are checked first too: more than @max_output exports
 /// nothing, but of a damaged image a single file with more is left out, as its
 /// size may be the damage. If only what is not good is to be saved, that alone
 /// counts, and what is past the limit is left out.
 pub fn export(
     img: &dyn Tree,
-    create: &Create<'_>,
+    target: &dyn Host,
     path: &[Vec<u8>],
     dir: &Path,
     how: How,
@@ -83,7 +76,6 @@ pub fn export(
         plan.push(e.clone());
         Ok(())
     })?;
-    check_names(&plan)?;
     let all = plan.iter().map(|e| &e.path).chain(&unread);
     let names = all.map(|p| folded(p)).collect();
     let damaged = report.any_unread() || img.damaged();
@@ -107,33 +99,53 @@ pub fn export(
     );
     within_limit(&shown(path), total, max_output, &advice)?;
 
-    std::fs::create_dir_all(dir).map_err(|e| host(host_shown(dir), &e))?;
+    let open = Dirs::below(dir).map_err(|e| host(host_shown(dir), &e))?;
     let doubted = doubted_above(img, path, report);
     let mut export = Export {
         img,
-        create,
+        target,
         at: path,
         dir,
         how,
+        open,
         names,
         doubted,
+        inside: inside(&plan),
+        folders: HashMap::new(),
+        ours: HashMap::new(),
+        made: Vec::new(),
         files: Good::default(),
         room: max_output,
     };
     let mut stopped = None;
-    let done = plan.iter().try_for_each(|e| {
+    let links = plan.iter().filter(|e| e.kind == Kind::Symlink);
+    let mut in_order = plan.iter().filter(|e| e.kind != Kind::Symlink).chain(links);
+    let done = in_order.try_for_each(|e| {
         let done = export.entry(e, report);
         if done.is_err() {
             stopped = Some(below(path, &e.path));
         }
         done
     });
-    report.ended(export.files, how.rescue, stopped, |text| {
+    export.finish_folders(report);
+    let files = export.files;
+    report.ended(files, how.rescue, stopped, |text| {
         // also those that could not be read: @text names them as not there
         let (entries, _) = img.readdir(top, &top_u);
-        write_list(create, dir, &entries, text)
+        export.write_list(&entries, text)
     });
     done
+}
+
+/// How many entries of @plan are below each of its directories, which come before
+/// what is in them.
+fn inside(plan: &[Entry]) -> HashMap<&[u8], u64> {
+    let mut inside = HashMap::new();
+    for e in plan.iter().rev() {
+        let below = inside.get(&*e.path).copied().unwrap_or(0);
+        *inside.entry(parent(&e.path)).or_insert(0) += 1 + below;
+    }
+    inside
 }
 
 /// Why a file of @size bytes is left out, with @room left of the limit @max.
@@ -164,70 +176,13 @@ fn parent(path: &[u8]) -> &[u8] {
     &path[..end.unwrap_or(0)]
 }
 
-/// @text in a new file in @dir, under a name that none of @entries has, those the
-/// image has there; a file that is there is left alone. The name.
-fn write_list(create: &Create<'_>, dir: &Path, entries: &[Listed], text: &str) -> Result<String> {
-    let names: HashSet<_> = entries.iter().map(|e| folded(&e.name)).collect();
-    for n in 1..=MAX_FREE_NAMES {
-        let name = match n {
-            1 => "bcm-skipped.txt".into(),
-            n => format!("bcm-skipped-{n}.txt"),
-        };
-        if names.contains(&name) {
-            continue;
-        }
-        let path = dir.join(&name);
-        let said = |e| host(host_shown(&path), &e);
-        let out = match create(&path) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            out => out.map_err(said)?,
-        };
-        return match written(out, |out| out.write(text.as_bytes())) {
-            Ok(_) => Ok(name),
-            Err(e) => Err(said(removed(&path, e))),
-        };
-    }
-    Err(Error::new(
-        Class::HostIo,
-        format!(
-            "{}: bcm-skipped.txt and {} names like it are taken",
-            host_shown(dir),
-            MAX_FREE_NAMES - 1
-        ),
-    ))
+/// The last name of @path.
+fn last(path: &[u8]) -> &[u8] {
+    path.rsplit(|&b| b == b'/').next().unwrap_or(path)
 }
 
-/// Refuses a @plan with a name Windows cannot hold: the first one, in the
-/// order of the walk.
-fn check_names(plan: &[Entry]) -> Result<()> {
-    let mut dirs: Vec<(&[u8], Vec<&[u8]>)> = Vec::new();
-    let mut index: HashMap<&[u8], usize> = HashMap::new();
-    for e in plan {
-        let (parent, name) = match e.path.iter().rposition(|&b| b == b'/') {
-            Some(i) => (&e.path[..i], &e.path[i + 1..]),
-            None => (&e.path[..0], &e.path[..]),
-        };
-        let i = *index.entry(parent).or_insert_with(|| {
-            dirs.push((parent, Vec::new()));
-            dirs.len() - 1
-        });
-        dirs[i].1.push(name);
-    }
-    for (parent, names) in dirs {
-        if let Some((name, problem)) = winname::first_problem(names) {
-            return Err(Error::new(
-                Class::Name,
-                format!(
-                    "{}: {problem}; nothing was exported",
-                    shown(&[join(parent, &name)])
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// @path as Windows compares names, near enough: winname's own way.
+/// @path with small letters: near enough to how a Mac compares names to choose one
+/// that no entry of the image will want.
 fn folded(path: &[u8]) -> String {
     String::from_utf8_lossy(path).to_lowercase()
 }
@@ -241,120 +196,360 @@ fn ends_the_export(e: &io::Error) -> bool {
 
 /// A name for a part of a file, and as it is told.
 struct Place {
-    path: PathBuf,
+    spot: Spot,
     told: String,
 }
 
-/// Why a file was not exported whole.
-enum Failed {
+/// Why an entry was not exported whole.
+enum Failed<'a> {
     /// It is not known to be good: why, and whether what could be read is kept.
     Bad(Verdict, bool, String),
     /// The host does not take it.
     Host(io::Error),
+    /// The host does not take its name, or has it already for another entry: why.
+    Name(String),
     /// It is good, and good files are not wanted.
     LeftOut,
     /// There is no room for it in the output limit: why.
     TooLarge(String),
     /// It is whole, but under the name of a part, this one.
     Unnamed(io::Error, PathBuf),
+    /// This directory above it could not be made.
+    Folder(&'a Entry, Box<Failed<'a>>),
+    /// A directory above it was left out, and that is said.
+    Above,
+}
+
+type Done<'a, T> = std::result::Result<T, Failed<'a>>;
+
+/// What became of a directory of the image.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Folder {
+    There,
+    /// Not there, and made only once something is saved in it.
+    Absent,
+    /// Left out, and all below it.
+    Gone,
 }
 
 struct Export<'a> {
     img: &'a dyn Tree,
-    create: &'a Create<'a>,
+    target: &'a dyn Host,
     at: &'a [Vec<u8>],
     dir: &'a Path,
     how: How,
+    open: Dirs,
     /// Every path found in the image, folded(), exported or not.
     names: HashSet<String>,
     /// The directories whose names cannot be trusted, and all below them.
     doubted: HashSet<Vec<u8>>,
+    /// How many entries are below each directory.
+    inside: HashMap<&'a [u8], u64>,
+    /// The directories met so far.
+    folders: HashMap<&'a [u8], (Folder, &'a Entry)>,
+    /// What this export made, and the directories it writes into.
+    ours: HashMap<Id, &'a [u8]>,
+    /// The directories it made, each after the one it is in.
+    made: Vec<&'a Entry>,
     files: Good,
     /// What may still be written, if only files that are not good are saved.
     room: u64,
 }
 
-impl Export<'_> {
+impl<'a> Export<'a> {
     /// @e exported, skipped, or noted in @report; an error ends the export.
-    fn entry(&mut self, e: &Entry, report: &mut Report<'_>) -> Result<()> {
-        let to = host_path(self.dir, &e.path)?;
-        let written = match e.kind {
-            Kind::Dir => {
-                self.names_of(e, report);
-                // else only what a file needs is made
-                match self.how.good() {
-                    true => std::fs::create_dir(&to),
-                    false => Ok(()),
+    fn entry(&mut self, e: &'a Entry, report: &mut Report<'_>) -> Result<()> {
+        if e.kind == Kind::Dir {
+            self.names_of(e, report);
+        }
+        let done = match e.kind {
+            _ if self.folder(parent(&e.path)) == Folder::Gone => {
+                if e.kind == Kind::Dir {
+                    self.folders.insert(&e.path, (Folder::Gone, e));
                 }
+                Ok(())
             }
-            Kind::File => match self.file(e, &to, report) {
-                Ok(unchecked) => {
-                    self.files.copied += 1;
-                    self.files.unchecked += u64::from(unchecked);
-                    Ok(())
-                }
-                Err(Failed::LeftOut) => {
-                    self.files.left_out += 1;
-                    Ok(())
-                }
-                Err(Failed::Host(e)) => Err(e),
-                Err(Failed::TooLarge(why)) => {
-                    report.too_large(&below(self.at, &e.path), why);
-                    Ok(())
-                }
-                Err(Failed::Bad(verdict, kept, why)) => {
-                    if kept {
-                        self.room = self.room.saturating_sub(e.inode.bi_size);
-                    }
-                    report.bad_file(&below(self.at, &e.path), verdict, kept, why);
-                    Ok(())
-                }
-                Err(Failed::Unnamed(why, part)) => {
-                    report.unwritten(
-                        &below(self.at, &e.path),
-                        format_args!(
-                            "all of it is in {}, which could not be renamed: {why}",
-                            host_shown(&part)
-                        ),
-                    );
-                    Ok(())
-                }
-            },
-            k => {
-                // it can be a file, if its inode is damaged; not if its
-                // directory says the same of it
-                let mut lost = self.lost();
-                let sure = e.listed == Some(k);
-                if let Some(verdict) = self.suspect(e, &mut lost).filter(|_| !sure) {
-                    report.bad_file(&below(self.at, &e.path), verdict, false, lost.skipped());
-                    return Ok(());
-                }
-                if !self.how.good() {
-                    return Ok(());
-                }
-                report.unsupported(
-                    &below(self.at, &e.path),
-                    match k {
-                        Kind::Symlink => "a symlink",
-                        _ => "a special file",
-                    },
-                );
+            Kind::Dir => self.directory(e),
+            Kind::File => self.file(e, report).map(|unchecked| {
+                self.files.copied += 1;
+                self.files.unchecked += u64::from(unchecked);
+            }),
+            Kind::Symlink => self.link(e, report),
+            _ => {
+                self.special(e, report);
                 Ok(())
             }
         };
-        match written {
-            Err(why) if ends_the_export(&why) => {
-                let mut e = host(host_shown(&to), &why);
-                if why.kind() == io::ErrorKind::AlreadyExists {
-                    e.msg += "; nothing is overwritten, so export into an empty folder";
+        done.or_else(|why| self.failed(e, why, report))
+    }
+
+    /// Why @e was not exported, noted; an error if that ends the export.
+    fn failed(&mut self, e: &Entry, why: Failed<'_>, report: &mut Report<'_>) -> Result<()> {
+        let path = below(self.at, &e.path);
+        match why {
+            Failed::Above => {}
+            Failed::Folder(dir, why) => return self.failed(dir, *why, report),
+            Failed::LeftOut => self.files.left_out += 1,
+            Failed::TooLarge(why) => report.too_large(&path, why),
+            Failed::Bad(verdict, kept, why) => {
+                if kept {
+                    self.room = self.room.saturating_sub(e.inode.bi_size);
                 }
-                Err(e)
+                report.bad_file(&path, verdict, kept, why);
             }
-            Err(why) => {
-                report.unwritten(&below(self.at, &e.path), host(host_shown(&to), &why));
+            Failed::Name(why) => report.refused_name(&path, why + &self.with_all_in(e)),
+            Failed::Unnamed(why, part) => report.unwritten(
+                &path,
+                format_args!(
+                    "all of it is in {}, which could not be renamed: {why}",
+                    host_shown(&part)
+                ),
+            ),
+            Failed::Host(why) => {
+                let mut said = host(host_shown(&self.path(&e.path)), &why);
+                if ends_the_export(&why) {
+                    if why.kind() == io::ErrorKind::AlreadyExists {
+                        said.msg += "; nothing is overwritten, so export into an empty folder";
+                    }
+                    return Err(said);
+                }
+                if why.kind() == io::ErrorKind::PermissionDenied && !self.how.good() {
+                    said.msg += "; allow writing to its folder, or export with --rescue --all \
+                                 into an empty one";
+                }
+                report.unwritten(&path, said.msg + &self.with_all_in(e));
+            }
+        }
+        Ok(())
+    }
+
+    /// What goes with @e if that is left out.
+    fn with_all_in(&self, e: &Entry) -> String {
+        match self.inside.get(&*e.path) {
+            Some(n) if e.kind == Kind::Dir => {
+                format!("; what is in it, {n} in all, is left out too")
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Where @path is on the host, to be shown.
+    fn path(&self, path: &[u8]) -> PathBuf {
+        self.dir.join(OsStr::from_bytes(path))
+    }
+
+    /// Where @path is to be made: the directory it is in is there.
+    fn spot(&mut self, path: &[u8]) -> io::Result<Spot> {
+        Ok(Spot {
+            dir: self.open.open(self.target, parent(path))?,
+            name: last(path).to_vec(),
+            path: self.path(path),
+        })
+    }
+
+    /// What became of the directory @path. One never met is none of the image's.
+    fn folder(&self, path: &[u8]) -> Folder {
+        match self.folders.get(path) {
+            Some((folder, _)) => *folder,
+            None if path.is_empty() => Folder::There,
+            None => Folder::Gone,
+        }
+    }
+
+    /// Why @spot could not be made, if the call for that gave @e.
+    fn refused(&self, spot: &Spot, e: io::Error) -> Failed<'a> {
+        if refuses_name(&e) {
+            return Failed::Name(format!("the target does not take this name: {e}"));
+        }
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            let there = self.target.id(spot.dir.as_fd(), &spot.name).ok();
+            if let Some(first) = there.and_then(|id| self.ours.get(&id)) {
+                return self.same_name(first);
+            }
+        }
+        Failed::Host(e)
+    }
+
+    fn same_name(&self, first: &[u8]) -> Failed<'a> {
+        let first = shorten(below(self.at, first));
+        Failed::Name(format!("in the target this is the same name as {first}"))
+    }
+
+    /// The directory @e made. If only what a file needs is made, it is looked for:
+    /// an export before can have made it.
+    fn directory(&mut self, e: &'a Entry) -> Done<'a, ()> {
+        let folder = match self.how.good() {
+            true => self.make(e).map(|()| Folder::There),
+            false if self.folder(parent(&e.path)) == Folder::Absent => Ok(Folder::Absent),
+            false => self.look_for(e),
+        };
+        let now = *folder.as_ref().unwrap_or(&Folder::Gone);
+        self.folders.insert(&e.path, (now, e));
+        folder.map(drop)
+    }
+
+    fn look_for(&mut self, e: &'a Entry) -> Done<'a, Folder> {
+        let spot = self.spot(&e.path).map_err(Failed::Host)?;
+        match self.target.id(spot.dir.as_fd(), &spot.name) {
+            Ok(id) => self.enter(e, id).map(|()| Folder::There),
+            Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(Folder::Absent),
+            Err(why) => Err(self.refused(&spot, why)),
+        }
+    }
+
+    /// The directory with this @id is @e's, unless it is another's.
+    fn enter(&mut self, e: &'a Entry, id: Id) -> Done<'a, ()> {
+        match self.ours.get(&id) {
+            Some(first) => Err(self.same_name(first)),
+            None => {
+                self.ours.insert(id, &e.path);
                 Ok(())
             }
-            Ok(()) => Ok(()),
+        }
+    }
+
+    fn make(&mut self, e: &'a Entry) -> Done<'a, ()> {
+        let spot = self.spot(&e.path).map_err(Failed::Host)?;
+        let made = self.target.make_dir(spot.dir.as_fd(), &spot.name);
+        let there = |e: &io::Error| e.kind() == io::ErrorKind::AlreadyExists;
+        match made {
+            Ok(()) => self.made.push(e),
+            Err(why) if there(&why) && !self.how.good() => {}
+            Err(why) => return Err(self.refused(&spot, why)),
+        }
+        let id = self.target.id(spot.dir.as_fd(), &spot.name);
+        self.enter(e, id.map_err(Failed::Host)?)
+    }
+
+    /// The directory @path made, and those above it, as far as they are not there.
+    fn need(&mut self, mut path: &'a [u8]) -> Done<'a, ()> {
+        let mut absent = Vec::new();
+        while let Some(&(Folder::Absent, e)) = self.folders.get(path) {
+            absent.push(e);
+            path = parent(path);
+        }
+        if self.folder(path) == Folder::Gone {
+            return Err(Failed::Above);
+        }
+        for e in absent.into_iter().rev() {
+            let made = self.make(e);
+            let now = match made {
+                Ok(()) => Folder::There,
+                Err(_) => Folder::Gone,
+            };
+            self.folders.insert(&e.path, (now, e));
+            made.map_err(|why| Failed::Folder(e, Box::new(why)))?;
+        }
+        Ok(())
+    }
+
+    /// The directories made get their modes and times, now that nothing more is
+    /// made in them: the deepest first, as one can be closed to its owner too.
+    fn finish_folders(&mut self, report: &mut Report<'_>) {
+        for e in std::mem::take(&mut self.made).into_iter().rev() {
+            match self.open.open(self.target, &e.path) {
+                Ok(dir) => self.attributes(e, &*dir, report),
+                Err(why) => self.no_attribute(e, "mode and time", &why, report),
+            }
+        }
+    }
+
+    /// What is neither a file, a directory nor a link.
+    fn special(&mut self, e: &Entry, report: &mut Report<'_>) {
+        // it can be a file, if its inode is damaged; not if its directory says the
+        // same of it
+        let mut lost = self.lost();
+        let sure = e.listed == Some(e.kind);
+        let path = below(self.at, &e.path);
+        if let Some(verdict) = self.suspect(e, &mut lost).filter(|_| !sure) {
+            report.bad_file(&path, verdict, false, lost.skipped());
+        } else if self.how.good() {
+            report.unsupported(&path, "a special file");
+        }
+    }
+
+    /// The link @e, to whatever it leads to. One that is not known to be good is
+    /// like such a file; but what is known to be damaged leads nowhere, so it is
+    /// never saved.
+    fn link(&mut self, e: &'a Entry, report: &mut Report<'_>) -> Done<'a, ()> {
+        let read = self.img.readlink(e.inum, &e.inode);
+        let mut lost = self.lost();
+        self.suspect(e, &mut lost);
+        let to = match read {
+            Ok(to) => to,
+            Err(why) => {
+                lost.why = Some(why);
+                Vec::new()
+            }
+        };
+        match lost.verdict() {
+            None if !self.how.good() => return Err(Failed::LeftOut),
+            None => {}
+            Some(Verdict::Unverified) if self.how.rescue => {
+                return Err(self.save_link(e, &to, &lost, report));
+            }
+            Some(_) => return Err(bad(&lost, |why| why)),
+        }
+        let spot = self.spot(&e.path).map_err(Failed::Host)?;
+        match self.target.link(&to, spot.dir.as_fd(), &spot.name) {
+            Err(why) if refuses_name(&why) => Err(Failed::Name(format!(
+                "the target does not take this name, or not a link to a path of {} bytes: {why}",
+                to.len()
+            ))),
+            Err(why) => Err(self.refused(&spot, why)),
+            Ok(()) => {
+                self.files.links += 1;
+                self.link_made(e, &spot, report);
+                Ok(())
+            }
+        }
+    }
+
+    /// The link @e to @to saved under the name of one that cannot be verified, as
+    /// @lost says; what to report.
+    fn save_link(
+        &mut self,
+        e: &'a Entry,
+        to: &[u8],
+        lost: &Lost,
+        report: &mut Report<'_>,
+    ) -> Failed<'a> {
+        let spot = match self.need(parent(&e.path)) {
+            Ok(()) => self.spot(&e.path),
+            Err(why) => return why,
+        };
+        let spot = match spot {
+            Ok(spot) => spot,
+            Err(why) => return Failed::Host(why),
+        };
+        let taken = |e: &io::Error| e.kind() == io::ErrorKind::AlreadyExists;
+        let mut saved = Err(io::ErrorKind::AlreadyExists.into());
+        for place in self.places(e, &spot, Verdict::Unverified) {
+            let made = self.target.link(to, spot.dir.as_fd(), &place.spot.name);
+            saved = made.map(|()| place);
+            if !saved.as_ref().is_err_and(taken) {
+                break;
+            }
+        }
+        match saved {
+            Ok(place) => {
+                self.link_made(e, &place.spot, report);
+                let kept = lost.kept(e.inode.bi_size, &place.told);
+                Failed::Bad(Verdict::Unverified, true, kept)
+            }
+            Err(why) if !taken(&why) && ends_the_export(&why) => Failed::Host(why),
+            Err(why) => bad(lost, |lost| format!("{lost}; not saved: {why}")),
+        }
+    }
+
+    fn link_made(&mut self, e: &'a Entry, spot: &Spot, report: &mut Report<'_>) {
+        let dir = spot.dir.as_fd();
+        if let Ok(id) = self.target.id(dir, &spot.name) {
+            self.ours.insert(id, &e.path);
+        }
+        let time = self.img.time(e.inode.bi_mtime);
+        if let Err(why) = set_link_time(dir, &spot.name, time) {
+            self.no_attribute(e, "time", &why, report);
         }
     }
 
@@ -391,17 +586,12 @@ impl Export<'_> {
         lost.verdict()
     }
 
-    /// The file @e at @to. A small one is read first, and written at once under
+    /// The file @e. A small one is read first, and written at once under
     /// its name, without the time a rename takes. Any other has a name that says
     /// it is a part until it is whole; it keeps that if bcm is killed, or if
     /// something is missing and what there is was asked for. Otherwise nothing is
     /// left of it. Whether it has data without a checksum.
-    fn file(
-        &self,
-        e: &Entry,
-        to: &Path,
-        report: &mut Report<'_>,
-    ) -> std::result::Result<bool, Failed> {
+    fn file(&mut self, e: &'a Entry, report: &mut Report<'_>) -> Done<'a, bool> {
         let file = (e.inum, &e.inode);
         if e.inode.bi_size <= self.img.piece() {
             let mut data = Vec::new();
@@ -417,10 +607,11 @@ impl Export<'_> {
             match lost.any() {
                 false if !self.how.good() => return Err(Failed::LeftOut),
                 false => {
-                    let out = (self.create)(to).map_err(Failed::Host)?;
+                    let to = self.spot(&e.path).map_err(Failed::Host)?;
+                    let out = self.create(&to)?;
                     let f = written(out, |out| out.write(&data));
-                    let f = f.map_err(|e| Failed::Host(removed(to, e)))?;
-                    self.set_time(e, &f, to, report);
+                    let f = f.map_err(|e| Failed::Host(removed(self.target, &to, e)))?;
+                    self.file_made(e, &f, report);
                     return Ok(lost.evidence.unchecked);
                 }
                 true if !self.how.rescue => return Err(bad(&lost, |why| why)),
@@ -436,13 +627,27 @@ impl Export<'_> {
                 let why = past_limit(size, self.room, self.how.max_output);
                 return Err(Failed::TooLarge(why));
             }
-            let dir = to.parent().unwrap_or(self.dir);
-            std::fs::create_dir_all(dir).map_err(Failed::Host)?;
+            self.need(parent(&e.path))?;
         }
-        match self.part_file(e, to).map_err(Failed::Host)? {
-            Some((at, out)) => self.in_pieces(e, to, (at, out), report),
-            None => self.at_once(e, to, report),
+        let to = self.spot(&e.path).map_err(Failed::Host)?;
+        match self.part_file(e, &to)? {
+            Some(part) => self.in_pieces(e, &to, part, report),
+            None => self.at_once(e, &to, report),
         }
+    }
+
+    /// A new file under its own name.
+    fn create(&self, to: &Spot) -> Done<'a, Box<dyn Out>> {
+        let made = self.target.create(to.dir.as_fd(), &to.name);
+        made.map_err(|e| self.refused(to, e))
+    }
+
+    /// @f, all of it written, is what is made of @e.
+    fn file_made(&mut self, e: &'a Entry, f: &File, report: &mut Report<'_>) {
+        if let Ok(id) = id_of(f) {
+            self.ours.insert(id, &e.path);
+        }
+        self.attributes(e, f, report);
     }
 
     /// Whether @e is not known to be good. Read only if nothing else says so, and
@@ -465,23 +670,23 @@ impl Export<'_> {
         suspect() || unreadable() || suspect()
     }
 
-    /// The file @e to @out, the new file at @at, which gets the name @to if
+    /// The file @e to @out, the new file at @place, which gets the name @to if
     /// nothing is missing.
     fn in_pieces(
-        &self,
-        e: &Entry,
-        to: &Path,
+        &mut self,
+        e: &'a Entry,
+        to: &Spot,
         (place, out): (Place, Box<dyn Out>),
         report: &mut Report<'_>,
-    ) -> std::result::Result<bool, Failed> {
-        let (size, at) = (e.inode.bi_size, &place.path);
+    ) -> Done<'a, bool> {
+        let (size, at, rescue) = (e.inode.bi_size, &place.spot, self.how.rescue);
         let mut lost = self.lost();
-        let worthless = |lost: &Lost| match self.how.rescue {
+        let worthless = |lost: &Lost| match rescue {
             true => lost.why.is_some() && lost.unread == size,
             false => lost.any(),
         };
         let f = written(out, |out| {
-            self.copy(e, self.how.rescue, &mut lost, out)?;
+            self.copy(e, rescue, &mut lost, out)?;
             // finish() sets the length, which can fill a disk without sparse files
             match worthless(&lost) {
                 true => Err(io::ErrorKind::InvalidData.into()),
@@ -490,7 +695,9 @@ impl Export<'_> {
         });
         let f = match f {
             Ok(f) => f,
-            Err(_) if worthless(&lost) => return Err(bad(&lost, |why| gone(at, why))),
+            Err(_) if worthless(&lost) => {
+                return Err(bad(&lost, |why| gone(self.target, at, why)));
+            }
             Err(why) if is_full(&why) && (lost.any() || self.suspect(e, &mut lost).is_some()) => {
                 let no_room = |lost: String| {
                     format!(
@@ -498,30 +705,26 @@ impl Export<'_> {
                          the target ({why})"
                     )
                 };
-                return Err(bad(&lost, |why| gone(at, no_room(why))));
+                return Err(bad(&lost, |why| gone(self.target, at, no_room(why))));
             }
-            Err(why) => return Err(Failed::Host(removed(at, why))),
+            Err(why) => return Err(Failed::Host(removed(self.target, at, why))),
         };
-        if let Some(verdict) = lost.verdict() {
-            self.set_time(e, &f, at, report);
-            drop(f);
-            let place = self.unverified(e, to, place, verdict);
-            return Err(Failed::Bad(verdict, true, lost.kept(size, &place.told)));
-        }
-        self.set_time(e, &f, to, report);
+        self.file_made(e, &f, report);
         drop(f);
-        named(at, to).map_err(|why| Failed::Unnamed(why, at.clone()))?;
-        Ok(lost.evidence.unchecked)
+        if let Some(verdict) = lost.verdict() {
+            let told = self.unverified(e, to, place, verdict);
+            return Err(Failed::Bad(verdict, true, lost.kept(size, &told)));
+        }
+        match self.target.rename(to.dir.as_fd(), &at.name, &to.name) {
+            Ok(()) => Ok(lost.evidence.unchecked),
+            Err(why) if refuses_name(&why) => Err(self.refused(to, removed(self.target, at, why))),
+            Err(why) => Err(Failed::Unnamed(why, place.spot.path)),
+        }
     }
 
     /// The file @e at @to, as it can have no other name. It is read once before
     /// it is made: a damaged one is not kept.
-    fn at_once(
-        &self,
-        e: &Entry,
-        to: &Path,
-        report: &mut Report<'_>,
-    ) -> std::result::Result<bool, Failed> {
+    fn at_once(&mut self, e: &'a Entry, to: &Spot, report: &mut Report<'_>) -> Done<'a, bool> {
         let whole = |out: &mut dyn Out| {
             let mut lost = self.lost();
             self.copy(e, false, &mut lost, out).map(|()| lost)
@@ -536,7 +739,7 @@ impl Export<'_> {
         if lost.any() {
             return Err(bad(&lost, not_kept));
         }
-        let out = (self.create)(to).map_err(Failed::Host)?;
+        let out = self.create(to)?;
         let mut lost = self.lost();
         let f = written(out, |out| {
             lost = whole(out)?;
@@ -547,11 +750,11 @@ impl Export<'_> {
         });
         match f {
             Ok(f) => {
-                self.set_time(e, &f, to, report);
+                self.file_made(e, &f, report);
                 Ok(lost.evidence.unchecked)
             }
-            Err(_) if lost.any() => Err(bad(&lost, |why| gone(to, not_kept(why)))),
-            Err(why) => Err(Failed::Host(removed(to, why))),
+            Err(_) if lost.any() => Err(bad(&lost, |why| gone(self.target, to, not_kept(why)))),
+            Err(why) => Err(Failed::Host(removed(self.target, to, why))),
         }
     }
 
@@ -581,41 +784,45 @@ impl Export<'_> {
         Ok(())
     }
 
-    /// A file whose time cannot be set is whole all the same: it is said.
-    fn set_time(&self, e: &Entry, f: &File, to: &Path, report: &mut Report<'_>) {
-        let (sec, nsec) = self.img.time(e.inode.bi_mtime);
-        match host_time(sec, nsec) {
-            Some(t) => {
-                if let Err(why) = f.set_modified(t) {
-                    report.unwritten(
-                        &below(self.at, &e.path),
-                        format_args!("exported, but its time could not be set: {why}"),
-                    );
-                }
-            }
-            None => report.say(format_args!(
-                "{}: mtime {sec}.{nsec:09} is out of this host's range; not set",
-                host_shown(to)
-            )),
+    /// The mode and the time of @e, which @made is. Without them it is whole all the
+    /// same: it is said.
+    fn attributes(&self, e: &Entry, made: impl AsFd, report: &mut Report<'_>) {
+        if let Err(why) = set_mode(&made, mode(&e.inode)) {
+            self.no_attribute(e, "mode", &why, report);
         }
+        if let Err(why) = set_time(&made, self.img.time(e.inode.bi_mtime)) {
+            self.no_attribute(e, "time", &why, report);
+        }
+    }
+
+    fn no_attribute(&self, e: &Entry, what: &str, why: &io::Error, report: &mut Report<'_>) {
+        report.unwritten(
+            &below(self.at, &e.path),
+            format_args!("exported, but its {what} could not be set: {why}"),
+        );
     }
 
     /// The names beside @to for what is saved of @e, but for those that an entry
     /// of the image has.
-    fn places(&self, e: &Entry, to: &Path, verdict: Verdict) -> impl Iterator<Item = Place> {
-        let dir = to.parent().unwrap_or(self.dir).to_path_buf();
-        // an Entry's name is UTF-8: host_path() has looked
-        let name = to.file_name().unwrap_or_default().to_string_lossy();
-        let name = name.into_owned();
+    fn places(&self, e: &Entry, to: &Spot, verdict: Verdict) -> impl Iterator<Item = Place> {
+        // what is not UTF-8 is given as list prints it: a Mac takes no other
+        let name = match std::str::from_utf8(&to.name) {
+            Ok(name) => name.to_owned(),
+            Err(_) => escape(&to.name),
+        };
         let above = parent(&e.path);
         (1..=MAX_FREE_NAMES).filter_map(move |n| {
             let this = saved_name(&name, verdict, n);
-            let taken = self.names.contains(&folded(&join(above, this.as_bytes())));
-            (!taken).then(|| {
+            let path = join(above, this.as_bytes());
+            (!self.names.contains(&folded(&path))).then(|| {
                 let shown = host_shown(Path::new(&this));
                 let first = host_shown(Path::new(&saved_name(&name, verdict, 1)));
                 Place {
-                    path: dir.join(&this),
+                    spot: Spot {
+                        dir: to.dir.clone(),
+                        name: this.into_bytes(),
+                        path: self.path(&path),
+                    },
                     told: match n {
                         1 => shown,
                         _ => format!("{shown} ({first} is taken)"),
@@ -625,43 +832,82 @@ impl Export<'_> {
         })
     }
 
-    /// Where the file @e is, all of it written to @part, once it has the name for
+    /// The name of the file @e, all of it written to @part, once it has the one for
     /// @verdict. If that cannot be given it keeps the one it has.
-    fn unverified(&self, e: &Entry, to: &Path, part: Place, verdict: Verdict) -> Place {
+    fn unverified(&self, e: &Entry, to: &Spot, part: Place, verdict: Verdict) -> String {
         if verdict == Verdict::Damaged {
-            return part;
+            return part.told;
         }
         for place in self.places(e, to, verdict) {
-            match named(&part.path, &place.path) {
-                Ok(()) => return place,
+            let dir = to.dir.as_fd();
+            match self.target.rename(dir, &part.spot.name, &place.spot.name) {
+                Ok(()) => return place.told,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(_) => break,
             }
         }
-        part
+        part.told
     }
 
     /// A new file for the parts of @e beside @to, under a name no entry of the
     /// image has. None if there can be none, as on a disk that takes only short
     /// names. An error if @to is taken, before all of @e is read for nothing.
-    fn part_file(&self, e: &Entry, to: &Path) -> io::Result<Option<(Place, Box<dyn Out>)>> {
+    fn part_file(&self, e: &Entry, to: &Spot) -> Done<'a, Option<(Place, Box<dyn Out>)>> {
         // the good file of an export before does no harm: @to is not made
         if self.how.good() {
-            free(to)?;
+            free(self.target, to).map_err(|e| self.refused(to, e))?;
         }
         for place in self.places(e, to, Verdict::Damaged) {
-            match (self.create)(&place.path) {
+            match self.target.create(to.dir.as_fd(), &place.spot.name) {
                 Ok(out) => return Ok(Some((place, out))),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                // no name helps against that
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    return Err(Failed::Host(e));
+                }
                 Err(_) => return Ok(None),
             }
         }
         Ok(None)
     }
+
+    /// @text in a new file in the target, under a name that none of @entries has,
+    /// those the image has there; a file that is there is left alone. The name.
+    fn write_list(&mut self, entries: &[Listed], text: &str) -> Result<String> {
+        let names: HashSet<_> = entries.iter().map(|e| folded(&e.name)).collect();
+        for n in 1..=MAX_FREE_NAMES {
+            let name = match n {
+                1 => "bcm-skipped.txt".into(),
+                n => format!("bcm-skipped-{n}.txt"),
+            };
+            if names.contains(&name) {
+                continue;
+            }
+            let path = self.path(name.as_bytes());
+            let said = |e| host(host_shown(&path), &e);
+            let spot = self.spot(name.as_bytes()).map_err(said)?;
+            let out = match self.target.create(spot.dir.as_fd(), &spot.name) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                out => out.map_err(said)?,
+            };
+            return match written(out, |out| out.write(text.as_bytes())) {
+                Ok(_) => Ok(name),
+                Err(e) => Err(said(removed(self.target, &spot, e))),
+            };
+        }
+        Err(Error::new(
+            Class::HostIo,
+            format!(
+                "{}: bcm-skipped.txt and {} names like it are taken",
+                host_shown(self.dir),
+                MAX_FREE_NAMES - 1
+            ),
+        ))
+    }
 }
 
 /// Nothing of a file is exported; @say adds to why.
-fn bad(lost: &Lost, say: impl FnOnce(String) -> String) -> Failed {
+fn bad<'a>(lost: &Lost, say: impl FnOnce(String) -> String) -> Failed<'a> {
     // only what has a verdict comes here
     let verdict = lost.verdict().unwrap_or(Verdict::Damaged);
     Failed::Bad(verdict, false, say(lost.skipped()))
@@ -675,9 +921,11 @@ const MAX_FREE_NAMES: u32 = 100;
 mod tests {
     use super::*;
     use crate::ended;
-    use crate::out::create;
-    use crate::test_tree::{PIECE, Scratch, TestTree, disk_with};
+    use crate::host::System;
+    use crate::test_tree::{AppleLike, Making, PIECE, Scratch, TestTree, disk_with};
     use std::cell::RefCell;
+    use std::os::fd::BorrowedFd;
+    use std::os::unix::fs::{MetadataExt, symlink};
     use std::time::{Duration, UNIX_EPOCH};
 
     const WHOLE: How = How {
@@ -692,16 +940,16 @@ mod tests {
     };
 
     /// An export of @img to @to: the exit code, and what it said.
-    fn exported_by(create: &Create<'_>, img: &TestTree, to: &Scratch) -> (i32, String) {
-        ended(|report| export(img, create, &[], &to.0, WHOLE, report))
+    fn exported_by(host: &dyn Host, img: &TestTree, to: &Scratch) -> (i32, String) {
+        ended(|report| export(img, host, &[], &to.0, WHOLE, report))
     }
 
     fn rescued(img: &TestTree, to: &Scratch) -> (i32, String) {
-        ended(|report| export(img, &create, &[], &to.0, RESCUE, report))
+        ended(|report| export(img, &System, &[], &to.0, RESCUE, report))
     }
 
     fn exported(img: &TestTree, to: &Scratch) -> (i32, String) {
-        exported_by(&create, img, to)
+        exported_by(&System, img, to)
     }
 
     /// @said a line each, without the `bcm: ` that all but the last words have.
@@ -920,8 +1168,8 @@ mod tests {
         }
     }
 
-    /// create(), but that a file's length cannot be set.
-    fn no_room_at_the_end(path: &Path) -> io::Result<Box<dyn Out>> {
+    /// A new file whose length cannot be set, if it is a part.
+    fn no_room_at_the_end(at: BorrowedFd<'_>, name: &[u8]) -> io::Result<Box<dyn Out>> {
         struct Full(Box<dyn Out>);
         impl Out for Full {
             fn write(&mut self, data: &[u8]) -> io::Result<()> {
@@ -932,9 +1180,10 @@ mod tests {
                 Err(io::ErrorKind::StorageFull.into())
             }
         }
-        match path.extension().is_some_and(|e| e == "incomplete") {
-            true => Ok(Box::new(Full(create(path)?))),
-            false => create(path),
+        let out = System.create(at, name)?;
+        match name.ends_with(b".incomplete") {
+            true => Ok(Box::new(Full(out))),
+            false => Ok(out),
         }
     }
 
@@ -947,8 +1196,16 @@ mod tests {
             .doubtful("c", 0)
             .file("z", b"1");
         let to = Scratch::new("no-room");
-        let (code, said) =
-            ended(|report| export(&img, &no_room_at_the_end, &[], &to.0, RESCUE, report));
+        let (code, said) = ended(|report| {
+            export(
+                &img,
+                &Making(no_room_at_the_end),
+                &[],
+                &to.0,
+                RESCUE,
+                report,
+            )
+        });
         assert_eq!(code, 6, "{said}");
         assert_eq!(to.holds(), ["bcm-skipped.txt", "z"]);
         let lines = lines(&said);
@@ -1017,7 +1274,7 @@ mod tests {
         ] {
             let path: Vec<_> = at.split('/').map(|c| c.as_bytes().to_vec()).collect();
             let to = Scratch::new("names-above");
-            let (code, said) = ended(|report| export(img, &create, &path, &to.0, WHOLE, report));
+            let (code, said) = ended(|report| export(img, &System, &path, &to.0, WHOLE, report));
             assert_eq!(code, 6, "{said}");
             assert_eq!(to.holds(), ["bcm-skipped.txt"]);
         }
@@ -1041,33 +1298,35 @@ mod tests {
         assert_eq!(code, 6, "{said}");
         let lines = lines(&said);
         assert_eq!(lines[0], "not read: /a: damaged: its extents are wrong");
-        assert_eq!(lines[1], "not supported: /b: a symlink");
+        assert_eq!(lines[1], "not read: /b: damaged: reading file data: EIO");
         assert_eq!(lines[2], format!("not read: /d: {DOUBTFUL_NAMES}"));
         assert_eq!(lines[3], "Export finished with errors.");
         assert_eq!(to.holds(), ["bcm-skipped.txt", "d/", "e/", "e/f", "g"]);
     }
 
     #[test]
-    fn a_symlink_is_none_of_the_files_that_cannot_be_verified() {
-        let img = || TestTree::new().file("a", b"1").bad_symlink("l");
+    fn a_special_file_is_none_of_the_files_that_cannot_be_verified() {
+        let img = || TestTree::new().file("a", b"1").pipe("p");
         for (img, code) in [
             (img(), 0),
-            (img().unverified("l"), 0),
-            (img().doubtful("l", 0), 0),
+            (img().unverified("p"), 0),
+            (img().doubtful("p", 0), 0),
             (img().doubtful_dir(""), 6),
         ] {
-            let (got, said) = exported(&img, &Scratch::new("symlinks"));
+            let to = Scratch::new("special");
+            let (got, said) = exported(&img, &to);
             assert_eq!(got, code, "{said}");
-            assert!(said.contains("bcm: not supported: /l: a symlink\n"));
+            assert!(said.contains("bcm: not supported: /p: a special file\n"));
             assert!(
-                said.contains("\n  1 symlink or special file left out: not supported yet"),
+                said.contains("\n  1 special file (a pipe, socket or device) left out"),
                 "{said}"
             );
-            assert!(!said.contains(" /l: the index"), "{said}");
+            assert!(!said.contains(" /p: the index"), "{said}");
+            assert!(!to.holds().contains(&"p".to_owned()));
         }
         // its directory calls it a file: that is what may be lost
-        let img = img().unverified("l").listed_as_file("l");
-        let (code, said) = exported(&img, &Scratch::new("no-symlink"));
+        let img = img().unverified("p").listed_as_file("p");
+        let (code, said) = exported(&img, &Scratch::new("no-special"));
         assert_eq!(code, 6, "{said}");
         assert!(said.contains("\n  1 file skipped that cannot be verified: "));
     }
@@ -1082,7 +1341,7 @@ mod tests {
             .unchecked("b")
             .file("c", b"3");
         let to = Scratch::new("unchecked-one-read");
-        let (_, said) = exported_by(&no_part, &img, &to);
+        let (_, said) = exported_by(&Making(no_part), &img, &to);
         assert!(said.contains("\n  2 files have no checksums, "), "{said}");
         let to = Scratch::new("unchecked");
         let (code, said) = exported(&img, &to);
@@ -1111,7 +1370,7 @@ mod tests {
             .without_a_disk();
         for how in [WHOLE, RESCUE] {
             let to = Scratch::new("no-disk");
-            ended(|report| export(&img, &create, &[], &to.0, how, report));
+            ended(|report| export(&img, &System, &[], &to.0, how, report));
             let list = list(&to);
             assert_eq!(list.len(), 3);
             for line in list {
@@ -1211,7 +1470,7 @@ mod tests {
             all: false,
             ..RESCUE
         };
-        let (code, said) = ended(|report| export(&img, &create, &[], &to.0, how, report));
+        let (code, said) = ended(|report| export(&img, &System, &[], &to.0, how, report));
         assert_eq!(code, 6, "{said}");
         assert_eq!(to.holds(), ["bcm-skipped.txt", "f", "f.incomplete"]);
         assert_eq!(to.read("f"), b"mine");
@@ -1227,7 +1486,7 @@ mod tests {
         let img = TestTree::new()
             .file("a", b"1")
             .file_cut("b", b"two", 0)
-            .bad_symlink("l")
+            .symlink("l", b"a")
             .dir("d")
             .file("d/good", &large)
             .file_bad("d/bad", &large, 512, &[3])
@@ -1241,7 +1500,7 @@ mod tests {
             if before > 0 {
                 exported(&img, &to);
             }
-            let rescue = || ended(|report| export(&img, &create, &[], &to.0, ONLY, report));
+            let rescue = || ended(|report| export(&img, &System, &[], &to.0, ONLY, report));
             if before == 2 {
                 rescue();
             }
@@ -1283,10 +1542,10 @@ mod tests {
                  2 damaged files skipped\n  1 file saved with .unverified in its name: "
             ));
             assert!(
-                said.contains("\n  3 good files left out: --rescue --all copies them too\n"),
+                said.contains("\n  4 good files left out: --rescue --all copies them too\n"),
                 "{said}"
             );
-            assert!(!said.contains("not supported"), "{said}");
+            assert_eq!(to.holds().contains(&"l -> a".to_owned()), before > 0);
         }
     }
 
@@ -1308,7 +1567,7 @@ mod tests {
             max_output: 1 << 20,
             ..RESCUE
         };
-        let (code, said) = ended(|report| export(&img, &create, &[], &to.0, how, report));
+        let (code, said) = ended(|report| export(&img, &System, &[], &to.0, how, report));
         assert_eq!(code, 6, "{said}");
         assert_eq!(
             to.holds(),
@@ -1343,20 +1602,16 @@ mod tests {
         assert_eq!(to.holds().len(), 4);
     }
 
-    /// create(), which tells every path, and makes a file at @taken with it.
-    fn while_somebody_makes<'a>(
-        made: &'a RefCell<Vec<String>>,
-        taken: Option<PathBuf>,
-    ) -> impl Fn(&Path) -> io::Result<Box<dyn Out>> + 'a {
-        move |path| {
-            let out = create(path)?;
+    /// The system, which tells every name, and makes a file at @taken with it.
+    fn while_somebody_makes(made: &RefCell<Vec<String>>, taken: Option<PathBuf>) -> impl Host {
+        Making(move |at: BorrowedFd<'_>, name: &[u8]| {
+            let out = System.create(at, name)?;
             if let Some(taken) = &taken {
                 std::fs::write(taken, b"somebody's")?;
             }
-            let name = path.file_name().unwrap().to_str().unwrap();
-            made.borrow_mut().push(name.into());
+            made.borrow_mut().push(escape(name));
             Ok(out)
-        }
+        })
     }
 
     #[test]
@@ -1446,8 +1701,11 @@ mod tests {
             .file("a", b"1")
             .file("f", &[7; 3 * PIECE])
             .file("z", b"1");
-        let stuck =
-            |path: &Path| -> io::Result<Box<dyn Out>> { Ok(Box::new(Stuck(create(path)?, 0))) };
+        let stuck = Making(
+            |at: BorrowedFd<'_>, name: &[u8]| -> io::Result<Box<dyn Out>> {
+                Ok(Box::new(Stuck(System.create(at, name)?, 0)))
+            },
+        );
         let _ = ended(|report| export(&img, &stuck, &[], dir.as_ref(), WHOLE, report));
     }
 
@@ -1488,7 +1746,7 @@ mod tests {
                 rescue,
                 all: rescue,
             };
-            ended(|report| export(img, &create, &[], &to.0, how, report))
+            ended(|report| export(img, &System, &[], &to.0, how, report))
         };
         for (img, unread, rescue) in [
             (img().damaged(), 0, false),
@@ -1553,7 +1811,7 @@ mod tests {
                 ..RESCUE
             };
             let to = Scratch::new("limit-rescue");
-            let (code, said) = ended(|report| export(&img, &create, &[], &to.0, how, report));
+            let (code, said) = ended(|report| export(&img, &System, &[], &to.0, how, report));
             assert_eq!(code, 6, "{said}");
             let mut held = to.holds();
             held.retain(|name| name != "bcm-skipped.txt");
@@ -1570,7 +1828,6 @@ mod tests {
         assert!(img.reads() < 200, "{}", img.reads());
     }
 
-    /// winname lets these pass: Windows holds them.
     #[test]
     fn what_a_terminal_takes_as_a_command_is_escaped_in_host_paths() {
         let name = "\u{9b}31m\u{7f}";
@@ -1579,8 +1836,8 @@ mod tests {
             .dir(name)
             .file_cut(&format!("{name}/part"), &[7; 2 * PIECE], PIECE)
             .file(&format!("{name}/there"), b"1");
-        for (create, how, line) in [
-            (&create as &Create<'_>, RESCUE, "part.incomplete, "),
+        for (host, how, line) in [
+            (&System as &dyn Host, RESCUE, "part.incomplete, "),
             (
                 &disk_with(PIECE, io::ErrorKind::StorageFull),
                 WHOLE,
@@ -1588,7 +1845,7 @@ mod tests {
             ),
         ] {
             let to = Scratch::new("control");
-            let (_, said) = ended(|report| export(&img, create, &[], &to.0, how, report));
+            let (_, said) = ended(|report| export(&img, host, &[], &to.0, how, report));
             assert!(said.contains(shown) && said.contains(line), "{said}");
             assert!(!said.contains(['\u{9b}', '\u{7f}']), "{said}");
         }
@@ -1599,11 +1856,11 @@ mod tests {
         assert!(!said.contains(['\u{9b}', '\u{7f}']), "{said}");
     }
 
-    /// create() on a disk that takes no name of a part, as one of short names.
-    fn no_part(path: &Path) -> io::Result<Box<dyn Out>> {
-        match path.to_string_lossy().contains(".incomplete") {
+    /// A new file on a disk that takes no name of a part, as one of short names.
+    fn no_part(at: BorrowedFd<'_>, name: &[u8]) -> io::Result<Box<dyn Out>> {
+        match name.ends_with(b".incomplete") {
             true => Err(io::ErrorKind::InvalidFilename.into()),
-            false => create(path),
+            false => System.create(at, name),
         }
     }
 
@@ -1622,12 +1879,11 @@ mod tests {
         ] {
             let to = Scratch::new("no-part");
             let made = RefCell::new(Vec::<String>::new());
-            let make = |path: &Path| {
-                let out = no_part(path)?;
-                let name = path.file_name().unwrap().to_str().unwrap();
-                made.borrow_mut().push(name.to_owned());
+            let make = Making(|at: BorrowedFd<'_>, name: &[u8]| {
+                let out = no_part(at, name)?;
+                made.borrow_mut().push(escape(name));
                 Ok(out)
-            };
+            });
             let (code, said) = ended(|report| export(&img, &make, &[], &to.0, how, report));
             assert_eq!(code, 6, "{said}");
             assert_eq!(to.holds(), ["bcm-skipped.txt", "y"]);
@@ -1690,7 +1946,7 @@ mod tests {
             let lines = lines(&said);
             assert!(lines[0].starts_with("not read: /b: "), "{said}");
             assert!(lines[1].starts_with(&format!("Export stopped at /c: {c}: ")));
-            assert!(lines[1].ends_with(". What comes after it was not copied."));
+            assert!(lines[1].ends_with(". What comes after it was not copied; links come last."));
             assert_eq!(lines[2], "  1 file copied");
             assert!(
                 lines[4].starts_with("  (the list of them could not be written: "),
@@ -1724,7 +1980,7 @@ mod tests {
         let text = list(&to);
         assert_eq!(
             text[0],
-            "The export stopped at /y: what comes after it is not listed."
+            "The export stopped at /y: what comes after it is not listed; links come last."
         );
         assert_eq!(text.len(), 102);
         assert!(text[101].starts_with("not read: /f100: "));
@@ -1747,27 +2003,26 @@ mod tests {
         assert_eq!(to.read("b"), b"mine");
     }
 
-    /// Windows holds this name, Linux does not: 255 bytes are its limit.
-    #[cfg(not(windows))]
+    /// Too long for a Mac too, whether it counts bytes or characters.
     #[test]
-    fn a_name_the_target_refuses_does_not_end_the_export() {
+    fn a_name_that_is_too_long_is_left_out() {
         let to = Scratch::new("name");
         let img = TestTree::new()
             .file("a", b"1")
-            .file(&"\u{e9}".repeat(200), b"2")
+            .file(&"\u{e9}".repeat(300), b"2")
             .file_cut("b", b"3", 0);
         let (code, said) = exported(&img, &to);
-        assert_eq!(code, 3, "{said}");
+        assert_eq!(code, 6, "{said}");
         assert_eq!(to.holds(), ["a", "bcm-skipped.txt"]);
         let lines = lines(&said);
-        assert!(lines[1].starts_with("not written: /\u{e9}"), "{said}");
+        assert!(lines[1].starts_with("left out: /\u{e9}"), "{said}");
         assert_eq!(
             lines[2..],
             [
                 "Export finished with errors.",
                 "  1 file copied",
                 "  1 damaged file skipped",
-                "  1 problem with writing to the target",
+                "  1 entry left out with all in it: the target does not take its name, or not twice",
                 "  (list: bcm-skipped.txt)",
                 "To save what can be read of the skipped file, run it again with --rescue.",
             ]
@@ -1845,10 +2100,10 @@ mod tests {
     }
 
     #[test]
-    fn r3_links_do_not_hide_the_files_that_could_not_be_read() {
-        let to = Scratch::new("links");
+    fn r3_special_files_do_not_hide_the_files_that_could_not_be_read() {
+        let to = Scratch::new("pipes");
         let links = (0..150).fold(TestTree::new().dir("bin").dir("home"), |img, i| {
-            img.bad_symlink(&format!("bin/l{i:03}"))
+            img.pipe(&format!("bin/p{i:03}"))
         });
         let img = links
             .file_cut("home/a", b"1", 0)
@@ -1858,11 +2113,11 @@ mod tests {
         let list = list(&to);
         assert!(list[0].starts_with("not read: /home/a: "), "{said}");
         assert!(list[1].starts_with("not read: /home/b: "), "{said}");
-        assert_eq!(list[2], "not supported: /bin/l000: a symlink");
+        assert_eq!(list[2], "not supported: /bin/p000: a special file");
         assert_eq!(list.len(), 152);
         assert!(said.contains(
             "\n  2 damaged files skipped\n  \
-             150 symlinks or special files left out: not supported yet\n  \
+             150 special files (pipes, sockets, devices) left out\n  \
              (list: bcm-skipped.txt)\n"
         ));
     }
@@ -1883,54 +2138,391 @@ mod tests {
     #[test]
     fn a_kind_that_is_not_supported_is_counted_and_no_error() {
         let to = Scratch::new("skipped");
-        let img = TestTree::new().file("a", b"1").bad_symlink("l");
+        let img = TestTree::new().file("a", b"1").pipe("p");
         let (code, said) = exported(&img, &to);
         assert_eq!(code, 0);
         assert_eq!(
             lines(&said),
             [
-                "not supported: /l: a symlink",
+                "not supported: /p: a special file",
                 "Export finished. 1 file copied.",
-                "  1 symlink or special file left out: not supported yet",
+                "  1 special file (a pipe, socket or device) left out",
             ]
         );
         assert_eq!(to.holds(), ["a"]);
     }
 
     #[test]
-    fn an_unreadable_top_or_a_name_windows_cannot_hold_exports_nothing() {
-        for (name, img, want, line) in [
-            (
-                "top",
-                TestTree::new().cut_dir(""),
-                6,
-                "/: reading a directory: EIO",
-            ),
-            (
-                "bad-name",
-                TestTree::new()
-                    .file("a", b"1")
-                    .file("b:", b"2")
-                    .no_inode("c"),
-                7,
-                "/b:: contains ':', which export cannot write yet; nothing was exported",
-            ),
-        ] {
-            let to = Scratch::new(name);
-            let (code, said) = exported(&img, &to);
-            assert_eq!(code, want, "{said}");
-            assert_eq!(lines(&said).last(), Some(&line));
-            assert!(!to.0.exists());
+    fn an_unreadable_top_exports_nothing() {
+        let to = Scratch::new("top");
+        let (code, said) = exported(&TestTree::new().cut_dir(""), &to);
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(lines(&said).last(), Some(&"/: reading a directory: EIO"));
+        assert!(!to.0.exists());
+    }
+
+    /// Everything another export would be right to leave alone: the mode and time
+    /// of @path in @to.
+    fn attributes(to: &Scratch, path: &str) -> (u32, i64) {
+        let m = to.0.join(path).symlink_metadata().unwrap();
+        (m.mode() & 0o7777, m.mtime())
+    }
+
+    #[test]
+    fn modes_and_times_are_set_but_no_right_of_somebody_else() {
+        let to = Scratch::new("modes");
+        let large = data(2 * PIECE);
+        let img = TestTree::new()
+            .dir("d")
+            .perm("d", 0o3555)
+            .dir("d/closed")
+            .perm("d/closed", 0)
+            .file("d/closed/f", b"1")
+            .perm("d/closed/f", 0o4755)
+            .symlink("d/closed/l", b"f")
+            .file("d/large", &large)
+            .perm("d/large", 0o2440)
+            .dir("open")
+            .perm("open", 0o777)
+            .symlink("open/l", b"nowhere");
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 0, "{said}");
+        assert_eq!(
+            said,
+            "bcm: Export finished. 2 files copied.\n  2 links copied\n"
+        );
+        assert_eq!(attributes(&to, "d"), (0o555, 1));
+        assert_eq!(attributes(&to, "d/closed"), (0, 1));
+        assert_eq!(attributes(&to, "d/large"), (0o440, 1));
+        assert_eq!(attributes(&to, "open"), (0o777, 1));
+        assert_eq!(attributes(&to, "open/l").1, 1);
+        to.unlock();
+        assert_eq!(attributes(&to, "d/closed/f"), (0o755, 1));
+        assert!(to.read("d/large") == large);
+    }
+
+    #[test]
+    fn an_export_that_stopped_gives_its_folders_their_modes() {
+        let to = Scratch::new("stopped-modes");
+        let img = TestTree::new()
+            .dir("d")
+            .perm("d", 0o750)
+            .file("d/a", &[1; PIECE]);
+        let (code, _) = exported_by(&disk_with(0, io::ErrorKind::StorageFull), &img, &to);
+        assert_eq!(code, 3);
+        assert_eq!(attributes(&to, "d"), (0o750, 1));
+    }
+
+    #[test]
+    fn links_are_written_as_they_are() {
+        let to = Scratch::new("links");
+        let targets: [&[u8]; 6] = [
+            b"/etc/passwd",
+            b"../../out",
+            b"nowhere",
+            b"d",
+            b"..",
+            b"a//b/./c ",
+        ];
+        let img = targets
+            .iter()
+            .enumerate()
+            .fold(TestTree::new().dir("d"), |img, (i, t)| {
+                img.symlink(&format!("l{i}"), t)
+            });
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 0, "{said}");
+        for (i, t) in targets.iter().enumerate() {
+            let is = std::fs::read_link(to.0.join(format!("l{i}"))).unwrap();
+            assert_eq!(is.as_os_str().as_bytes(), *t);
         }
     }
 
     #[test]
-    fn host_paths_follow_the_image_path() {
-        let p = host_path(Path::new("out"), b"a/b c").unwrap_or_default();
-        assert_eq!(p, Path::new("out").join("a").join("b c"));
+    fn a_link_too_long_for_the_target_is_left_out_alone() {
+        let to = Scratch::new("long-link");
+        let img = TestTree::new()
+            .symlink("a", &[b'x'; 5000])
+            .symlink("b", b"f")
+            .file("f", b"1");
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 7, "{said}");
+        assert_eq!(to.holds(), ["b -> f", "bcm-skipped.txt", "f"]);
+        assert!(list(&to)[0].starts_with(
+            "left out: /a: the target does not take this name, or not a link to a path of 5000 \
+             bytes: "
+        ));
+    }
+
+    #[test]
+    fn r1_r2_a_link_that_is_not_known_to_be_good_is_not_written_as_one() {
+        let img = TestTree::new()
+            .symlink("a", b"good")
+            .bad_symlink("b")
+            .symlink("c", b"wrong")
+            .doubtful("c", 0)
+            .symlink("d.x", b"maybe")
+            .unverified("d.x");
+        let to = Scratch::new("bad-links");
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(to.holds(), ["a -> good", "bcm-skipped.txt"]);
+        assert!(said.contains("\n  1 link copied\n  2 damaged files skipped\n  1 file skipped "));
+
+        let to = Scratch::new("bad-links-rescue");
+        let (code, said) = rescued(&img, &to);
+        assert_eq!(code, 6, "{said}");
         assert_eq!(
-            host_path(Path::new("out"), b"a/\xff").map_err(|e| e.class),
-            Err(Class::Name)
+            to.holds(),
+            ["a -> good", "bcm-skipped.txt", "d.unverified.x -> maybe"]
         );
+    }
+
+    #[test]
+    fn nothing_is_written_through_a_link_of_the_image_s() {
+        let outside = Scratch::new("outside");
+        std::fs::create_dir(&outside.0).unwrap();
+        let out = outside.0.as_os_str().as_bytes();
+        let img = TestTree::new()
+            .symlink("A", out)
+            .dir("a")
+            .file("a/f", b"1")
+            .dir("a/d")
+            .file("a/d/large", &data(3 * PIECE));
+        for host in [&System as &dyn Host, &AppleLike] {
+            let to = Scratch::new("through");
+            let (code, said) = exported_by(host, &img, &to);
+            let mut held = to.holds();
+            held.retain(|p| p.starts_with("a/"));
+            assert_eq!(held, ["a/", "a/d/", "a/d/large", "a/f"]);
+            // here a Mac, or a test on one, has only the folder
+            let link = to.0.join("A").symlink_metadata().unwrap().is_symlink();
+            assert_eq!(code, if link { 0 } else { 7 }, "{said}");
+            let same = "left out: /A: in the target this is the same name as /a\n";
+            assert_eq!(said.contains(same), !link, "{said}");
+        }
+        assert_eq!(outside.holds(), [""; 0]);
+    }
+
+    #[test]
+    fn a_rescue_goes_through_no_link_that_is_there() {
+        let (to, outside) = (Scratch::new("there-link"), Scratch::new("there-outside"));
+        for dir in [&to, &outside] {
+            std::fs::create_dir(&dir.0).unwrap();
+        }
+        symlink(&outside.0, to.0.join("d")).unwrap();
+        let img = TestTree::new()
+            .dir("d")
+            .file_bad("d/f", &data(PIECE), 512, &[1])
+            .dir("d/e")
+            .file_bad("d/e/f", &data(PIECE), 512, &[1]);
+        let how = How {
+            all: false,
+            ..RESCUE
+        };
+        let (code, said) = ended(|report| export(&img, &System, &[], &to.0, how, report));
+        assert_eq!(code, 3, "{said}");
+        assert_eq!(outside.holds(), [""; 0]);
+        assert!(said.contains("not written: /d/f: "), "{said}");
+    }
+
+    #[test]
+    fn of_names_that_are_one_in_the_target_the_first_is_written() {
+        let to = Scratch::new("same-names");
+        let large = data(2 * PIECE);
+        let img = TestTree::new()
+            .file("README", b"first")
+            .file("Readme", b"second")
+            .file("readme", &large)
+            .dir("D")
+            .file("D/x", b"1")
+            .dir("d")
+            .file("d/y", b"2")
+            .dir("d/e")
+            .symlink("d/e/l", b"x")
+            .symlink("L", b"1")
+            .symlink("l", b"2")
+            .file("z", b"last");
+        let (code, said) = exported_by(&AppleLike, &img, &to);
+        assert_eq!(code, 7, "{said}");
+        assert_eq!(
+            to.holds(),
+            ["D/", "D/x", "L -> 1", "README", "bcm-skipped.txt", "z"]
+        );
+        assert_eq!(to.read("README"), b"first");
+        assert_eq!(
+            list(&to),
+            [
+                "left out: /Readme: in the target this is the same name as /README",
+                "left out: /d: in the target this is the same name as /D; what is in it, 3 in \
+                 all, is left out too",
+                "left out: /readme: in the target this is the same name as /README",
+                "left out: /l: in the target this is the same name as /L",
+            ]
+        );
+        assert!(
+            said.contains("\n  4 entries left out with all in them: "),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_text_is_left_out_where_the_target_wants_text() {
+        let img = TestTree::new()
+            .file_named(b"a\xff", b"1")
+            .file_named(b"b\xff", &data(2 * PIECE))
+            .file("c", b"3");
+        let to = Scratch::new("not-text");
+        let (code, said) = exported_by(&AppleLike, &img, &to);
+        assert_eq!(code, 7, "{said}");
+        assert_eq!(to.holds(), ["bcm-skipped.txt", "c"]);
+        let list = list(&to);
+        for (line, name) in list.iter().zip(["a", "b"]) {
+            let start = format!("left out: /{name}\\xff: the target does not take this name: ");
+            assert!(line.starts_with(&start), "{line}");
+        }
+        assert_eq!(list.len(), 2);
+    }
+
+    /// Whatever this system does with such names, it does one of two things.
+    #[test]
+    fn each_name_is_written_as_it_is_or_left_out_and_named() {
+        let names: [&[u8]; 9] = [
+            b"README",
+            b"Readme",
+            b"a:b",
+            b"back\\slash",
+            b"not\xfftext",
+            "\u{e9}".as_bytes(),
+            "e\u{301}".as_bytes(),
+            "..\u{2215}x".as_bytes(),
+            b"CON",
+        ];
+        let to = Scratch::new("each-name");
+        let img = names
+            .iter()
+            .fold(TestTree::new(), |img, n| img.file_named(n, n));
+        let (code, said) = exported(&img, &to);
+        let there: HashMap<Vec<u8>, Vec<u8>> = std::fs::read_dir(&to.0)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| {
+                (
+                    e.file_name().as_bytes().into(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        let mut left_out = 0;
+        for n in names {
+            let named = said.contains(&format!("left out: /{}: ", escape(n)));
+            assert_eq!(
+                there.get(n).map(|d| d == n),
+                (!named).then_some(true),
+                "{said}"
+            );
+            left_out += usize::from(named);
+        }
+        assert_eq!(code, if left_out == 0 { 0 } else { 7 }, "{said}");
+        assert_eq!(
+            there.len(),
+            names.len() - left_out + usize::from(left_out != 0)
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(left_out, 0, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_leads_elsewhere_is_left_out() {
+        let to = Scratch::new("elsewhere");
+        let up = Scratch::new("elsewhere-up");
+        let img = TestTree::new()
+            .file_named(b"..", b"1")
+            .file_named(b".", b"1")
+            .file_named(b"", b"1")
+            .file_named(b"nul\0", b"1")
+            .file_named(b"../elsewhere-up", b"1")
+            .file_named(b"/etc", b"1")
+            .file("z", b"1");
+        let (code, said) = exported(&img, &to);
+        assert_ne!(code, 0, "{said}");
+        assert_eq!(to.holds(), ["bcm-skipped.txt", "z"]);
+        assert!(!up.0.exists());
+    }
+
+    #[test]
+    fn a_tree_deeper_than_any_path_is_written_whole() {
+        const DEPTH: usize = 60;
+        let to = Scratch::new("deep");
+        let name = "n".repeat(200);
+        let (mut img, mut path) = (TestTree::new(), String::new());
+        for _ in 0..DEPTH {
+            path += &name;
+            img = img.dir(&path);
+            path += "/";
+        }
+        let img = img
+            .file(&format!("{path}small"), b"1")
+            .file(&format!("{path}large"), &data(2 * PIECE))
+            .symlink(&format!("{path}link"), b"small");
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 0, "{said}");
+        let mut dirs = Dirs::below(&to.0).unwrap();
+        let end = dirs.open(&System, path.trim_end_matches('/').as_bytes());
+        let end = end.unwrap();
+        for name in [&b"small"[..], b"large", b"link"] {
+            assert!(System.id(end.as_fd(), name).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_rescue_into_a_folder_that_cannot_be_written_says_what_to_do() {
+        let to = Scratch::new("closed");
+        let img = TestTree::new()
+            .dir("d")
+            .perm("d", 0o555)
+            .file_bad("d/f", &data(3 * PIECE), 512, &[1])
+            .file("z", b"1");
+        assert_eq!(exported(&img, &to).0, 6);
+        let how = How {
+            all: false,
+            ..RESCUE
+        };
+        let (code, said) = ended(|report| export(&img, &System, &[], &to.0, how, report));
+        // root can write there
+        if to.holds().contains(&"d/f.incomplete".to_owned()) {
+            return;
+        }
+        assert_eq!(code, 3, "{said}");
+        assert!(said.contains("allow writing to its folder, or export with --rescue --all"));
+    }
+
+    #[test]
+    fn a_rescue_saves_nothing_in_a_folder_of_another_name() {
+        let how = How {
+            all: false,
+            ..RESCUE
+        };
+        let img = TestTree::new()
+            .dir("D")
+            .file_bad("D/f", &data(PIECE), 512, &[1])
+            .dir("d")
+            .file_bad("d/f", &data(PIECE), 512, &[1])
+            .dir("d/e")
+            .file_bad("d/e/f", &data(PIECE), 512, &[1]);
+        for before in [false, true] {
+            let to = Scratch::new("same-folder");
+            if before {
+                exported_by(&AppleLike, &img, &to);
+            }
+            let (code, said) = ended(|report| export(&img, &AppleLike, &[], &to.0, how, report));
+            assert_eq!(code, 6, "{said}");
+            let mut held = to.holds();
+            held.retain(|p| !p.starts_with("bcm-"));
+            assert_eq!(held, ["D/", "D/f.incomplete"]);
+            assert_eq!(said.matches("bcm: left out: /d: ").count(), 1, "{said}");
+            assert!(!said.contains("/d/f"), "{said}");
+        }
     }
 }

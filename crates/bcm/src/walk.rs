@@ -9,7 +9,6 @@ use bcachefs_kernel::snapshots::subvolume::SubvolInum;
 use bcm_core::error::{Class, Error, Result};
 use bcm_core::listing::{Kind, join};
 use bcm_core::names::{escape, escape_host, shorten};
-use bcm_core::winname;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
@@ -168,12 +167,16 @@ fn child(img: &dyn Tree, (dir, dir_u): File<'_>, e: &Listed, path: Vec<u8>) -> R
     })
 }
 
+/// The longest path of a directory that walk() enters, in bytes. The host does not
+/// set it: Linux takes paths of 4096 at a time, a tree can be deeper.
+const MAX_PATH: usize = 32_767;
+
 /// Every entry below the directory @top, at path @at, given to @visit: depth
 /// first in byte order. One that cannot be read, or that @visit cannot, is
 /// noted in @report and the walk goes on; but there is none without @top. Each
 /// directory is entered once: one reached twice is damage, not a reason to loop.
 /// The paths of deep ones would take memory by the square of the depth, so the
-/// walk ends where Windows' paths do. The paths of the entries that could not be
+/// walk ends at MAX_PATH. The paths of the entries that could not be
 /// read are given back.
 pub fn walk(
     img: &dyn Tree,
@@ -199,7 +202,7 @@ pub fn walk(
             let mut folder = false;
             let visited = child(img, (dir, &dir_u), &listed, path).and_then(|e| {
                 folder = e.kind == Kind::Dir;
-                if recursive && e.kind == Kind::Dir && !winname::holds_path(&e.path) {
+                if recursive && e.kind == Kind::Dir && e.path.len() > MAX_PATH {
                     return Err(Error::new(
                         Class::Read,
                         "a directory whose path is too long; \

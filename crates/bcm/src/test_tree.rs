@@ -3,24 +3,32 @@
 //! target disk of limited size.
 
 use crate::doubt::{Doubt, Evidence};
-use crate::out::{Out, create};
+use crate::host::{Host, Id, System};
+use crate::out::Out;
 use crate::walk::{File as Inode, Listed, Tree};
 use bcachefs_kernel::posix::inode::InodeUnpacked;
 use bcachefs_kernel::posix::mode::umode_t;
 use bcachefs_kernel::snapshots::subvolume::SubvolInum;
 use bcm_core::error::{Class, Error, Result};
 use bcm_core::listing::Kind;
+use bcm_core::names::escape;
+use rustix::fs::{Dir, Mode, OFlags, openat};
+use rustix::io::Errno;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
+use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 const DIR: u16 = 0o040_755;
 const FILE: u16 = 0o100_644;
 const SYMLINK: u16 = 0o120_777;
+const PIPE: u16 = 0o010_644;
 
 /// A read gives this much at a time.
 pub const PIECE: usize = 4096;
@@ -218,6 +226,43 @@ impl TestTree {
         self
     }
 
+    /// A file in the root with a name that no path can have.
+    pub fn file_named(mut self, name: &[u8], data: &[u8]) -> Self {
+        self = self.file("\u{1}", data);
+        let root = self.nodes.get_mut(&SubvolInum::ROOT.inum).unwrap();
+        root.entries.last_mut().unwrap().0 = name.to_vec();
+        self
+    }
+
+    /// The mode of @path but for its kind.
+    pub fn perm(mut self, path: &str, perm: u16) -> Self {
+        let node = self.find(path);
+        let mode = &mut self.nodes.get_mut(&node).unwrap().mode;
+        *mode = *mode & 0o170_000 | perm;
+        self
+    }
+
+    pub fn pipe(self, path: &str) -> Self {
+        let mode = PIPE;
+        self.add(
+            path,
+            Node {
+                mode,
+                ..Node::default()
+            },
+        )
+    }
+
+    pub fn symlink(self, path: &str, to: &[u8]) -> Self {
+        let node = Node {
+            mode: SYMLINK,
+            size: to.len() as u64,
+            data: to.to_vec(),
+            ..Node::default()
+        };
+        self.add(path, node)
+    }
+
     /// A symlink whose target cannot be read.
     pub fn bad_symlink(self, path: &str) -> Self {
         let node = Node {
@@ -381,13 +426,77 @@ impl Out for Limited {
     }
 }
 
-/// create() on a disk with @room bytes left, and @full past them.
-pub fn disk_with(room: usize, full: io::ErrorKind) -> impl Fn(&Path) -> io::Result<Box<dyn Out>> {
+/// The system, but that its new files are what the function in it gives.
+pub struct Making<F>(pub F);
+
+impl<F: Fn(BorrowedFd<'_>, &[u8]) -> io::Result<Box<dyn Out>>> Host for Making<F> {
+    fn create(&self, at: BorrowedFd<'_>, name: &[u8]) -> io::Result<Box<dyn Out>> {
+        (self.0)(at, name)
+    }
+}
+
+/// A disk with @room bytes left, and @full past them.
+pub fn disk_with(room: usize, full: io::ErrorKind) -> impl Host {
     let room = Rc::new(Cell::new(room));
-    move |path| {
-        let out = create(path)?;
-        let room = room.clone();
-        Ok(Box::new(Limited { out, room, full }))
+    Making(
+        move |at: BorrowedFd<'_>, name: &[u8]| -> io::Result<Box<dyn Out>> {
+            let out = System.create(at, name)?;
+            let room = room.clone();
+            Ok(Box::new(Limited { out, room, full }))
+        },
+    )
+}
+
+/// A disk that finds a name whichever its case is, and takes only UTF-8.
+pub struct AppleLike;
+
+impl AppleLike {
+    /// The name in @at that @name leads to, if there is one; else itself.
+    fn led_to(at: BorrowedFd<'_>, name: &[u8]) -> io::Result<Vec<u8>> {
+        let folded = |name: &[u8]| match std::str::from_utf8(name) {
+            Ok(name) => Ok(name.to_lowercase()),
+            Err(_) => Err(Errno::ILSEQ),
+        };
+        let want = folded(name)?;
+        let how = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        for e in Dir::new(openat(at, ".", how, Mode::empty())?)? {
+            let e = e?;
+            let there = e.file_name().to_bytes();
+            if folded(there)? == want {
+                return Ok(there.to_vec());
+            }
+        }
+        Ok(name.to_vec())
+    }
+}
+
+impl Host for AppleLike {
+    fn open_dir(&self, at: BorrowedFd<'_>, name: &[u8]) -> io::Result<OwnedFd> {
+        System.open_dir(at, &Self::led_to(at, name)?)
+    }
+
+    fn make_dir(&self, at: BorrowedFd<'_>, name: &[u8]) -> io::Result<()> {
+        System.make_dir(at, &Self::led_to(at, name)?)
+    }
+
+    fn create(&self, at: BorrowedFd<'_>, name: &[u8]) -> io::Result<Box<dyn Out>> {
+        System.create(at, &Self::led_to(at, name)?)
+    }
+
+    fn link(&self, target: &[u8], at: BorrowedFd<'_>, name: &[u8]) -> io::Result<()> {
+        System.link(target, at, &Self::led_to(at, name)?)
+    }
+
+    fn rename(&self, at: BorrowedFd<'_>, from: &[u8], to: &[u8]) -> io::Result<()> {
+        System.rename(at, &Self::led_to(at, from)?, &Self::led_to(at, to)?)
+    }
+
+    fn remove(&self, at: BorrowedFd<'_>, name: &[u8]) -> io::Result<()> {
+        System.remove(at, &Self::led_to(at, name)?)
+    }
+
+    fn id(&self, at: BorrowedFd<'_>, name: &[u8]) -> io::Result<Id> {
+        System.id(at, &Self::led_to(at, name)?)
     }
 }
 
@@ -401,15 +510,20 @@ impl Scratch {
         Scratch(dir)
     }
 
-    /// Every file and directory in it, a directory with a `/`, in order.
+    /// Every entry in it, a directory with a `/`, a link with where it leads, in
+    /// order.
     pub fn holds(&self) -> Vec<String> {
         fn into(dir: &Path, at: &str, found: &mut Vec<String>) {
             for e in std::fs::read_dir(dir).into_iter().flatten() {
                 let e = e.unwrap();
-                let path = format!("{at}{}", e.file_name().to_str().unwrap());
-                if e.path().is_dir() {
+                let path = format!("{at}{}", escape(e.file_name().as_bytes()));
+                let kind = e.file_type().unwrap();
+                if kind.is_dir() {
                     found.push(format!("{path}/"));
                     into(&e.path(), &format!("{path}/"), found);
+                } else if kind.is_symlink() {
+                    let to = std::fs::read_link(e.path()).unwrap();
+                    found.push(format!("{path} -> {}", escape(to.as_os_str().as_bytes())));
                 } else {
                     found.push(path);
                 }
@@ -426,8 +540,26 @@ impl Scratch {
     }
 }
 
+impl Scratch {
+    /// Every directory in it can be read and changed again.
+    pub fn unlock(&self) {
+        fn all(dir: &Path) {
+            let _ = std::fs::set_permissions(dir, PermissionsExt::from_mode(0o700));
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    all(&e.path());
+                }
+            }
+        }
+        if self.0.is_dir() {
+            all(&self.0);
+        }
+    }
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
+        self.unlock();
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }

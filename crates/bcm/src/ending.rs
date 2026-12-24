@@ -4,10 +4,11 @@
 
 use crate::damage::{State, give_all};
 
-/// The good files of an export: those left out were not asked for.
+/// The good files and links of an export: those left out were not asked for.
 #[derive(Default, Clone, Copy)]
 pub struct Good {
     pub copied: u64,
+    pub links: u64,
     /// Those of them with data that has no checksum.
     pub unchecked: u64,
     pub left_out: u64,
@@ -19,7 +20,7 @@ pub struct Ending {
     pub good: Good,
     /// Files past the output limit.
     pub too_large: u64,
-    /// Symlinks and special files.
+    /// Special files.
     pub unsupported: u64,
     /// Files that the image does not give, or not whole.
     pub damaged: u64,
@@ -33,6 +34,8 @@ pub struct Ending {
     pub folders: u64,
     /// What the target did not take, or not as it should.
     pub unwritten: u64,
+    /// Entries left out because the target does not take their names.
+    pub names: u64,
     /// The name of the list of all that is not there, or why there is none.
     pub list: Option<Result<String, String>>,
     /// Where it stopped early.
@@ -50,7 +53,8 @@ type Kind = (u64, &'static str, &'static str);
 
 impl Ending {
     fn any_lost(&self) -> bool {
-        self.damaged + self.unverified + self.folders + self.unwritten + self.too_large != 0
+        self.damaged + self.unverified + self.folders + self.unwritten + self.too_large + self.names
+            != 0
     }
 
     /// It in words, of an image in this @state. @why is what stopped it.
@@ -58,7 +62,9 @@ impl Ending {
         let copied = count(self.good.copied, "file copied", "files copied");
         let mut text = match (&self.stopped, state) {
             (Some(path), _) => {
-                format!("Export stopped at {path}: {why}. What comes after it was not copied.")
+                format!(
+                    "Export stopped at {path}: {why}. What comes after it was not copied; links come last."
+                )
             }
             (None, State::Damaged) => "Export finished, but the image is damaged.".into(),
             (None, State::DiskMissing(given, disks)) => format!(
@@ -78,6 +84,12 @@ impl Ending {
         let whole = self.stopped.is_none() && state == State::Healthy && !self.any_lost();
         if !whole && self.good.copied != 0 {
             text += &format!("\n  {copied}");
+        }
+        if self.good.links != 0 {
+            text += &format!(
+                "\n  {}",
+                count(self.good.links, "link copied", "links copied")
+            );
         }
         if self.good.unchecked != 0 {
             text += "\n  ";
@@ -110,8 +122,8 @@ impl Ending {
             text += "\n  ";
             text += &count(
                 self.unsupported,
-                "symlink or special file left out: not supported yet",
-                "symlinks or special files left out: not supported yet",
+                "special file (a pipe, socket or device) left out",
+                "special files (pipes, sockets, devices) left out",
             );
         }
         match &self.list {
@@ -207,7 +219,7 @@ impl Ending {
         ]
     }
 
-    fn other_kinds(&self) -> [Kind; 2] {
+    fn other_kinds(&self) -> [Kind; 3] {
         [
             (
                 self.folders,
@@ -218,6 +230,12 @@ impl Ending {
                 self.unwritten,
                 "problem with writing to the target",
                 "problems with writing to the target",
+            ),
+            (
+                self.names,
+                "entry left out with all in it: the target does not take its name, or not twice",
+                "entries left out with all in them: the target does not take their names, or not \
+                 twice",
             ),
         ]
     }
@@ -374,7 +392,7 @@ mod tests {
         assert_eq!(
             end.text(State::Healthy, ""),
             "Export finished. 1200 files copied.\n  \
-             1 symlink or special file left out: not supported yet"
+             1 special file (a pipe, socket or device) left out"
         );
     }
 
@@ -383,6 +401,7 @@ mod tests {
         let mut end = Ending {
             good: Good {
                 copied: 7,
+                links: 0,
                 unchecked: 2,
                 left_out: 0,
             },
@@ -488,7 +507,7 @@ mod tests {
         };
         assert_eq!(
             end.text(State::Healthy, "out/c: no space"),
-            "Export stopped at /c: out/c: no space. What comes after it was not copied.\n  \
+            "Export stopped at /c: out/c: no space. What comes after it was not copied; links come last.\n  \
              3 files copied\n  \
              1 folder that may hold more files than were found\n  \
              2 problems with writing to the target\n  \
