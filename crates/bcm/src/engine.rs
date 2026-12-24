@@ -682,7 +682,7 @@ mod tests {
         let (e, line) = (BchError::from(Errcode::stripe_read), line!());
         let e = engine_error(Class::Read, "reading", &e);
         assert!(
-            e.msg.ends_with(&format!(" at src/engine.rs:{line}")),
+            e.msg.ends_with(&format!(" at {}:{line}", file!())),
             "{}",
             e.msg
         );
