@@ -1,0 +1,2 @@
+# For rustfmt run on a file; cargo fmt takes it from Cargo.toml.
+edition = "2024"

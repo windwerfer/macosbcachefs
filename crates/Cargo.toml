@@ -1,0 +1,37 @@
+# Our own Rust. bcachefs-tools/, which the reader links, is a workspace of its own and exists only after
+# scripts/apply-patches.sh. Run cargo from here: .cargo/config.toml counts only from the folder it runs in.
+[workspace]
+resolver = "2"
+members = ["bcm", "bcm-core"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-2.0-only"
+repository = "https://github.com/windwerfer/macosbcachefs"
+
+# As bcachefs-tools' own workspace has it: funty 2.0, bitvec's, from upstream's fork.
+[patch.crates-io]
+funty = { git = "https://github.com/koverstreet/ferrilab.git", branch = "funty-2" }
+
+# As bcachefs-tools': a panic in fs/ is not to be caught and carried on from.
+[profile.release]
+panic = "abort"
+
+# A passphrase's key takes scrypt 2^21 block mixes: many seconds unoptimised.
+[profile.dev.package]
+scrypt = { opt-level = 3 }
+salsa20 = { opt-level = 3 }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+too_many_lines = "warn"
+too_many_arguments = "deny"
