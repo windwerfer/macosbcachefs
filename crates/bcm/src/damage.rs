@@ -12,6 +12,7 @@ use bcachefs_kernel::journal::seq_blacklist_format::SbFieldJournalSeqBlacklist;
 use bcachefs_kernel::opts::OptsGiven;
 use bcachefs_kernel::os::rcu;
 use bcachefs_kernel::sb::io::read_super_silent;
+use bcachefs_kernel::sb::members::sb_member;
 use bcachefs_kernel::sb::members_format::MemberErrorType;
 use std::cell::Cell;
 use std::ffi::CString;
@@ -44,9 +45,11 @@ const TIED: [Btree; 5] = [
 
 /// Whether losing keys of @btree can change what bcm prints or writes, on a
 /// filesystem of @devices devices (../winbcachefs/docs/agents/choices.md, 2026-12-22). A
-/// btree this version doesn't know counts.
-fn matters(btree: Btree, devices: u32) -> bool {
+/// btree this version doesn't know counts. @clean: it was shut down cleanly.
+fn matters(btree: Btree, devices: u32, clean: bool) -> bool {
     match btree {
+        // the changes of files that were cut off: none after a clean shutdown
+        Btree::logged_ops => !clean,
         // the buckets' generations: a wrong one refuses the data, or takes a
         // stale cached copy for good, which is on another device than the data
         Btree::alloc | Btree::bucket_gens => devices > 1,
@@ -59,7 +62,6 @@ fn matters(btree: Btree, devices: u32) -> bool {
         | Btree::bucket_to_stripe
         | Btree::accounting
         | Btree::quotas
-        | Btree::logged_ops
         | Btree::deleted_inodes
         | Btree::snapshot_trees
         | Btree::subvolume_children
@@ -139,6 +141,21 @@ pub struct Watch {
     checksums: Cell<i64>,
     /// A file was read that has data, but there is no btree of extents.
     extents_gone: Cell<bool>,
+    /// The failed reads of each device before this open.
+    failed_before: Vec<Failed>,
+}
+
+/// A device's index, and how many reads of it failed since it was formatted.
+type Failed = (u32, u64);
+
+/// How many reads failed since @before, of the devices that are @now there.
+fn failed_since(before: &[Failed], now: &[Failed]) -> u64 {
+    now.iter()
+        .filter_map(|&(dev, count)| {
+            let &(_, old) = before.iter().find(|b| b.0 == dev)?;
+            Some(count.wrapping_sub(old))
+        })
+        .fold(0, u64::saturating_add)
 }
 
 impl Watch {
@@ -155,6 +172,7 @@ impl Watch {
             unverified: Cell::new(0),
             checksums: Cell::new(checksum_errors(fs)),
             extents_gone: Cell::new(false),
+            failed_before: failed_before(fs, devs, opts),
         };
         watch.look(fs);
         watch
@@ -224,7 +242,7 @@ impl Watch {
             || fs.flags.get(FsFlag::topology_error)
             || (0..BTREES)
                 .map(Btree)
-                .any(|b| matters(b, fs.nr_devices()) && of_all(b))
+                .any(|b| matters_to(fs, b) && of_all(b))
     }
 
     /// What is lost so far, if it can matter to what was read from @devs; if
@@ -241,11 +259,12 @@ impl Watch {
         let (given, devices) = devices_given(fs);
         let lost: Vec<Btree> = (0..BTREES)
             .map(Btree)
-            .filter(|&b| matters(b, fs.nr_devices()) && (fs.btree_lost_data(b) || lost_now(b)))
+            .filter(|&b| matters_to(fs, b) && (fs.btree_lost_data(b) || lost_now(b)))
             .collect();
         let found = Found {
             repaired: self.repaired,
             journal: self.journal.unverified,
+            failed_reads: failed_since(&self.failed_before, &failed_reads(fs)),
             other: [FsFlag::error, FsFlag::topology_error, FsFlag::emergency_ro]
                 .into_iter()
                 .any(|f| fs.flags.get(f)),
@@ -258,6 +277,7 @@ impl Watch {
         let earlier = |b: &Btree| marked & bit(*b) != 0;
         let new = found.repaired
             || found.journal != 0
+            || found.failed_reads != 0
             || found.other
             || lost.iter().any(|b| !earlier(b) || lost_now(*b));
         Some(Damage {
@@ -265,6 +285,40 @@ impl Watch {
             found,
         })
     }
+}
+
+/// matters(), for @fs.
+fn matters_to(fs: &Fs, btree: Btree) -> bool {
+    let clean = fs.flags.get(FsFlag::clean_recovery);
+    matters(btree, fs.nr_devices(), clean)
+}
+
+/// The failed reads of each device of @fs, with those before this open.
+fn failed_reads(fs: &Fs) -> Vec<Failed> {
+    fs.members()
+        .map(|ca| {
+            let count = ca.errors[MemberErrorType::read].load(Relaxed);
+            (ca.dev_idx.into(), count as u64)
+        })
+        .collect()
+}
+
+/// The failed reads of each device of @fs that the newest superblock on @devs
+/// counts: the open itself reads, and counts on in memory only. If none can be
+/// read again, those until now.
+fn failed_before(fs: &Fs, devs: &[CString], opts: &OptsGiven) -> Vec<Failed> {
+    let newest = devs
+        .iter()
+        .filter_map(|d| read_super_silent(d, &mut opts.clone()).ok())
+        .max_by_key(|h| h.sb().seq.get());
+    let on_disk = |dev| {
+        let member = sb_member(newest.as_ref()?.sb(), dev)?;
+        Some(member.errors[MemberErrorType::read].get())
+    };
+    failed_reads(fs)
+        .into_iter()
+        .map(|(dev, now)| (dev, on_disk(dev).unwrap_or(now)))
+        .collect()
 }
 
 /// How many devices of @fs were given, and how many it has.
@@ -355,6 +409,8 @@ struct Found {
     repaired: bool,
     /// Journal entries replayed with a wrong checksum.
     journal: usize,
+    /// Reads of a device that failed, though another copy may have been good.
+    failed_reads: u64,
     /// `fs/` met an inconsistency.
     other: bool,
     /// The btrees that lost data.
@@ -363,7 +419,11 @@ struct Found {
 
 impl Found {
     fn any(&self) -> bool {
-        self.repaired || self.journal != 0 || self.other || !self.btrees.is_empty()
+        self.repaired
+            || self.journal != 0
+            || self.failed_reads != 0
+            || self.other
+            || !self.btrees.is_empty()
     }
 }
 
@@ -375,6 +435,9 @@ impl fmt::Display for Found {
         }
         if self.journal != 0 {
             parts.push(format!("journal entries: {}", self.journal));
+        }
+        if self.failed_reads != 0 {
+            parts.push(format!("failed reads of a disk: {}", self.failed_reads));
         }
         if self.other && parts.is_empty() && self.btrees.is_empty() {
             parts.push("an inconsistency, see above".to_owned());
@@ -544,21 +607,43 @@ mod tests {
             Btree::stripes,
             Btree(63),
         ] {
-            assert!(matters(b, 1) && matters(b, 2), "{b}");
+            assert!(matters(b, 1, true) && matters(b, 2, true), "{b}");
         }
     }
 
     #[test]
     fn what_only_writes_and_fsck_use_does_not() {
         for b in [Btree::lru, Btree::accounting, Btree::xattrs, Btree::damage] {
-            assert!(!matters(b, 1) && !matters(b, 2), "{b}");
+            assert!(!matters(b, 1, false) && !matters(b, 2, false), "{b}");
         }
+    }
+
+    #[test]
+    fn cut_off_changes_matter_unless_it_was_shut_down_cleanly() {
+        assert!(matters(Btree::logged_ops, 1, false));
+        assert!(!matters(Btree::logged_ops, 1, true));
+    }
+
+    #[test]
+    fn only_reads_that_failed_since_the_open_count() {
+        let before = [(0, 7), (1, 0), (2, u64::MAX)];
+        assert_eq!(failed_since(&before, &before), 0, "history");
+        assert_eq!(failed_since(&before, &[(0, 7), (1, 2)]), 2);
+        assert_eq!(failed_since(&before, &[(2, 0), (0, 8)]), 2);
+        assert_eq!(failed_since(&before, &[(3, 9)]), 0, "not known before");
+        assert_eq!(failed_since(&[], &[]), 0);
+        let found = Found {
+            failed_reads: 2,
+            ..Found::default()
+        };
+        assert!(found.any());
+        assert_eq!(found.to_string(), "failed reads of a disk: 2");
     }
 
     #[test]
     fn bucket_generations_matter_where_there_can_be_a_cached_copy() {
         for b in [Btree::alloc, Btree::bucket_gens] {
-            assert!(!matters(b, 1) && matters(b, 2), "{b}");
+            assert!(!matters(b, 1, true) && matters(b, 2, true), "{b}");
         }
     }
 
@@ -613,6 +698,7 @@ mod tests {
             unverified: Cell::new(0),
             checksums: Cell::new(3),
             extents_gone: Cell::new(false),
+            failed_before: Vec::new(),
         }
     }
 
@@ -694,6 +780,7 @@ mod tests {
             journal,
             other,
             btrees: btrees.iter().map(|&b| b.to_owned()).collect(),
+            ..Found::default()
         };
         assert!(!found(false, 0, false, &[]).any());
         for (got, want) in [
