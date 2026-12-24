@@ -17,3 +17,6 @@ Known shortfalls. Numbers are never reused; a closed gap keeps its line.
 | G11 | No licence check (cargo-deny) of `crates/`; all its third-party crates are in the engine's lockfile too | open until the first green run of `quality.yml` |
 | G12 | `scripts/import-reader.sh` has no automatic test; it was tried by hand ([works](works.md)) | open |
 | G13 | Upstream's lockfile pins `ctutils` 0.4.2 and `serde_json` 1.0.150, which have published advisories (RUSTSEC-2026-0385, -0649, -0650, -0659). Our programs are built from `crates/Cargo.lock`, which has a fixed `ctutils` and no `serde_json`; only the `bcachefs` program of `build-linux.sh`, a test tool, has them | open until the upstream pin moves |
+| G15 | A wrong entry that leads to a file which remembers no name, because the one it remembered was removed, cannot be told from a right one: the image holds nothing against it | open |
+| G16 | A snapshot taken while a truncate, insert or collapse was running can hold the half-done state; the unfinished operation names only the subvolume it ran in, so the copy in the snapshot is not reported | open |
+| G17 | The checks of `trust.rs` have unit tests only; none has run on an image yet | open |

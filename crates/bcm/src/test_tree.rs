@@ -4,6 +4,7 @@
 
 use crate::doubt::{Doubt, Evidence};
 use crate::out::{Out, create};
+use crate::trust::{self, CutOff};
 use crate::walk::{File as Inode, Listed, Tree};
 use bcachefs_kernel::posix::inode::InodeUnpacked;
 use bcachefs_kernel::posix::mode::umode_t;
@@ -11,7 +12,7 @@ use bcachefs_kernel::snapshots::subvolume::SubvolInum;
 use bcm_core::error::{Class, Error, Result};
 use bcm_core::listing::Kind;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::ops::Range;
@@ -36,6 +37,7 @@ struct Node {
     doubt: Option<u64>,
     /// What leads to it is damaged.
     unverified: bool,
+    cut_off: bool,
     unchecked: bool,
     /// Where its extents are cannot be read here.
     blind: Range<usize>,
@@ -53,6 +55,8 @@ pub struct TestTree {
     next: u64,
     damaged: bool,
     disk_missing: bool,
+    /// The entries that their inodes do not know, by directory and name.
+    wrong: HashSet<(u64, Vec<u8>)>,
     reads: Cell<u64>,
     /// What cuts() says, if not the truth.
     cuts: Option<Vec<u64>>,
@@ -69,6 +73,7 @@ impl TestTree {
             next: SubvolInum::ROOT.inum + 1,
             damaged: false,
             disk_missing: false,
+            wrong: HashSet::new(),
             reads: Cell::new(0),
             cuts: None,
         }
@@ -168,6 +173,29 @@ impl TestTree {
     pub fn unverified(mut self, path: &str) -> Self {
         let file = self.find(path);
         self.nodes.get_mut(&file).unwrap().unverified = true;
+        self
+    }
+
+    /// The inode that @path leads to does not know of that entry.
+    pub fn wrong_entry(mut self, path: &str) -> Self {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let dir = self.find(dir);
+        self.wrong.insert((dir, name.into()));
+        self
+    }
+
+    /// A change of the length of @path was cut off.
+    pub fn cut_off_file(mut self, path: &str) -> Self {
+        let file = self.find(path);
+        self.nodes.get_mut(&file).unwrap().cut_off = true;
+        self
+    }
+
+    /// A symlink at @path whose inode has the data @target.
+    pub fn link_to(mut self, path: &str, target: &[u8]) -> Self {
+        self = self.file(path, target);
+        let link = self.find(path);
+        self.nodes.get_mut(&link).unwrap().mode = SYMLINK;
         self
     }
 
@@ -346,15 +374,31 @@ impl Tree for TestTree {
             index: node.unverified.then(|| "inodes".into()),
             unchecked: node.unchecked,
         }
+        .and(self.cut_off(file.0))
+    }
+
+    fn names_back(&self, dir: Inode<'_>, name: &[u8]) -> Evidence {
+        match self.wrong.contains(&(dir.0.inum, name.to_vec())) {
+            true => trust::wrong_entry(),
+            false => Evidence::default(),
+        }
+    }
+
+    fn cut_off(&self, file: SubvolInum) -> Evidence {
+        let mut files = CutOff::default();
+        if self.nodes[&file.inum].cut_off {
+            files.add(file.subvol, file.inum);
+        }
+        files.evidence(file)
     }
 
     fn doubtful_names(&self, dir: SubvolInum) -> bool {
         self.nodes[&dir.inum].doubtful_names
     }
 
-    fn readlink(&self, inum: SubvolInum, _: &InodeUnpacked) -> Result<Vec<u8>> {
-        let node = self.node(inum)?;
-        unless(node.fails, "reading file data").map(|()| node.data.clone())
+    fn readlink(&self, inum: SubvolInum, bi: &InodeUnpacked) -> Result<Vec<u8>> {
+        unless(self.node(inum)?.fails, "reading file data")?;
+        trust::link(self, (inum, bi))
     }
 
     fn time(&self, _: u64) -> (i64, u32) {

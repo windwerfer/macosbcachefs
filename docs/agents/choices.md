@@ -4,6 +4,18 @@ Engineering choices agents made on their own, dated, newest first, one or two li
 
 - 2026-12-25: `heavy.sh` limits each process to 6 GiB of memory of its own (`ulimit -d`), so that a job that grows too far
   fails and the computer stays usable. Mapped files are not counted: big images are read in blocks.
+- 2026-12-24: An entry of a directory is right only if its inode names it back (`trust.rs`), by the rules of the engine's
+  own fsck in `fs/posix/`: `check_inode_dirent_inode()`, `check_dirent_inode_dirent()`, `__check_dirent_target()`. A file
+  with several names remembers one: another is right if the remembered one leads to the same inode. `list` and `cat`
+  refuse what a wrong entry leads to; `export` takes a folder's contents by its right entry, and by a wrong one only as
+  not verified.
+- 2026-12-24: A file with an unfinished truncate, insert or collapse in the `logged_ops` btree counts as damaged; an
+  operation that only has to be forgotten does not. That btree matters for all files if the filesystem was not shut
+  down cleanly. At most 65536 such files are kept; past that no other is verified.
+- 2026-12-24: A symlink's target is an error if it is empty, shorter than its inode says, or holds a NUL, also a last one:
+  a lost extent reads as zeroes.
+- 2026-12-24: A read of a disk that failed since the open is damage (exit 6), also if another copy was good. What the
+  superblock on the disk counted before is history.
 - 2026-12-24: The reader is called `bcm` for now, after `winbcachefs`'s `bcw`; `scripts/import-reader.sh --name` changes it.
 - 2026-12-24: `crates/` is one workspace with one lockfile, at the engine's versions. clippy is in `lint.sh`, so the quick
   checks need the engine clone.

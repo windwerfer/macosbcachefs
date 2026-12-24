@@ -23,3 +23,5 @@ One short entry per finished piece of work, append-only, oldest first.
   The set-up was tried in an Ubuntu 24.04 folder; nothing has run on GitHub or a Mac yet.
 - 2026-12-24, goal 2: `winbcachefs`'s reader imported as `bcm`, with a script that merges later changes, lints,
   `scripts/test-reader.sh` and CI jobs.
+- 2026-12-24, goal 2: the reader checks each entry against its inode, files with a change that was cut off, the targets
+  of symlinks and failed reads of a disk ([choices](choices.md), [G15](../gaps.md)). Not compiled or run yet.

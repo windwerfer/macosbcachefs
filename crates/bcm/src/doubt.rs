@@ -2,8 +2,10 @@
 //! What a file's extents say of damage that a read does not show: a lost or
 //! misplaced one reads as a hole.
 
+use bcm_core::error::{Class, Error, Result};
+
 /// Why a file that could be read is damaged all the same.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Doubt {
     pub why: String,
     /// The most bytes that can be missing.
@@ -102,7 +104,7 @@ impl Extents {
 }
 
 /// What the image shows against a file that could be read.
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Evidence {
     /// Something is wrong with the file itself.
     pub damage: Option<Doubt>,
@@ -114,6 +116,58 @@ pub struct Evidence {
 }
 
 impl Evidence {
+    /// That what is read from @btree cannot be believed.
+    pub fn of_the_index(btree: &str) -> Self {
+        Evidence {
+            index: Some(btree.into()),
+            ..Evidence::default()
+        }
+    }
+
+    /// Both together.
+    pub fn and(self, other: Evidence) -> Self {
+        let damage = match (self.damage, other.damage) {
+            (Some(a), Some(b)) => Some(Doubt {
+                why: format!("{}; {}", a.why, b.why),
+                missing: a.missing.saturating_add(b.missing),
+            }),
+            (a, b) => a.or(b),
+        };
+        Evidence {
+            damage,
+            index: self.index.or(other.index),
+            unchecked: self.unchecked || other.unchecked,
+        }
+    }
+
+    pub fn verdict(&self) -> Option<Verdict> {
+        match (&self.damage, &self.index) {
+            (Some(_), _) => Some(Verdict::Damaged),
+            (None, Some(_)) => Some(Verdict::Unverified),
+            (None, None) => None,
+        }
+    }
+
+    /// All reasons; @damaged is what to call the index.
+    pub fn reasons(&self, damaged: &str) -> Vec<String> {
+        let index = self.index.iter();
+        let mut why: Vec<_> = self.damage.iter().map(|d| d.why.clone()).collect();
+        why.extend(index.map(|i| format!("the index that leads to it is {damaged} ({i})")));
+        why
+    }
+
+    /// An error, if there is anything.
+    pub fn refused(&self) -> Result<()> {
+        match self.verdict() {
+            Some(_) => Err(Error::new(
+                Class::Read,
+                self.reasons("damaged, or not all of it could be read")
+                    .join("; "),
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Whether its inode, which says what kind of file it is, may be wrong.
     pub fn of_the_inode(&self) -> bool {
         self.damage.is_some() || self.index.as_deref() == Some("inodes")
@@ -227,6 +281,29 @@ mod tests {
             got.why,
             "4096 bytes with a checksum are marked as never written"
         );
+    }
+
+    #[test]
+    fn two_pieces_of_evidence_are_kept_both() {
+        let damaged = |why: &str, missing| Evidence {
+            damage: Some(Doubt {
+                why: why.into(),
+                missing,
+            }),
+            ..Evidence::default()
+        };
+        let index = Evidence::of_the_index("dirents");
+        assert_eq!(Evidence::default().verdict(), None);
+        assert_eq!(Evidence::default().refused(), Ok(()));
+        assert_eq!(index.verdict(), Some(Verdict::Unverified));
+        assert_eq!(index.refused().unwrap_err().class, Class::Read);
+
+        let both = damaged("a", u64::MAX).and(damaged("b", 1)).and(index);
+        assert_eq!(both.verdict(), Some(Verdict::Damaged));
+        assert_eq!(both.damage.as_ref().unwrap().missing, u64::MAX);
+        let said = both.refused().unwrap_err().msg;
+        assert!(said.starts_with("a; b; the index that leads to it is "));
+        assert!(said.ends_with(" (dirents)"), "{said}");
     }
 
     #[test]

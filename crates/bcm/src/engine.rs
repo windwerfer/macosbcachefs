@@ -5,6 +5,7 @@
 
 use crate::damage::{Damage, Watch, devices_given, missing_devices};
 use crate::doubt::{Doubt, Evidence, Extent, Extents, Said};
+use crate::trust::{self, CutOff, Named};
 use crate::walk::{File, Listed, Tree, host_shown};
 use crate::{host, origin, unlock};
 use bcachefs_kernel::btree::bkey::{BkeySC, BkeyV, POS_MIN, pos, spos};
@@ -16,15 +17,19 @@ use bcachefs_kernel::data::{
     ptrs::{BkeyVPtrs, Ptrs},
     read::{self, Rbio},
 };
-use bcachefs_kernel::errcode::BchError;
+use bcachefs_kernel::errcode::{BchError, Found};
 use bcachefs_kernel::format::{Bpos, Btree, CsumType, DegradedAction, ErrorAction};
-use bcachefs_kernel::fs::{Fs, OpenFs};
+use bcachefs_kernel::fs::{Fs, FsFlag, OpenFs};
 use bcachefs_kernel::opts::OptsGiven;
 use bcachefs_kernel::os::bio::{BioBox, BioSubmit, Buffer, io_buf};
 use bcachefs_kernel::os::rcu::GraceDomain;
 use bcachefs_kernel::os::workqueue::Queue;
+use bcachefs_kernel::posix::dirent_format::DirentTarget;
 use bcachefs_kernel::posix::inode::{self, InodeUnpacked};
 use bcachefs_kernel::posix::inode_format::InodeFlags;
+use bcachefs_kernel::posix::logged_ops_format::{
+    LoggedOpFinsert, LoggedOpFinsertState, LoggedOpTruncate, LoggedOpsInum,
+};
 use bcachefs_kernel::posix::{dirent, namei, str_hash};
 use bcachefs_kernel::snapshots::format::{Subvolume, SubvolumeState};
 use bcachefs_kernel::snapshots::subvolume::{self, SubvolInum};
@@ -37,6 +42,7 @@ use bcachefs_kernel::util::task::{Join, WaitSync, waiter};
 use bcm_core::cli::Source;
 use bcm_core::error::{Class, Error, Result};
 use bcm_core::listing::{Kind, Subvol, SubvolState};
+use std::cell::OnceCell;
 use std::ffi::CString;
 use std::ops::{ControlFlow, Range, RangeInclusive};
 use std::path::Path;
@@ -121,6 +127,8 @@ pub struct Image {
     fs: OpenFs,
     devs: Vec<CString>,
     watch: Watch,
+    /// Read when first asked for.
+    cut_off: OnceCell<CutOff>,
 }
 
 impl Image {
@@ -154,7 +162,12 @@ impl Image {
         let fs = OpenFs::open(devs.iter().map(|d| d.as_c_str()), &mut opts, key.as_ref())
             .map_err(not_opened)?;
         let watch = Watch::new(&fs, &devs, &read_only_opts());
-        Ok(Image { fs, devs, watch })
+        Ok(Image {
+            fs,
+            devs,
+            watch,
+            cut_off: OnceCell::new(),
+        })
     }
 
     pub fn fs(&self) -> &Fs {
@@ -369,6 +382,71 @@ impl Image {
         Ok(out)
     }
 
+    /// The files with an operation that recovery would finish, which this reader
+    /// does not do. One that only has to be forgotten is none.
+    fn read_cut_off(&self) -> CutOff {
+        let mut files = CutOff::default();
+        let trans = bcachefs_kernel::btree_trans!(self.fs());
+        let ops = u64::from(LoggedOpsInum::LOGGED_OPS_INUM_logged_ops.0);
+        let (start, flags) = (pos(ops, 0), BtreeIterFlags::empty());
+        let mut iter = BtreeIter::new(&trans, Btree::logged_ops, start, flags);
+        let read = iter.for_each_max(&trans, pos(ops, u64::MAX), |_, _, k| {
+            let file = if let Some(op) = k.arm::<LoggedOpTruncate>() {
+                Some((op.v().subvol.get(), op.v().inum.get()))
+            } else if let Some(op) = k.arm::<LoggedOpFinsert>() {
+                let done = op.v().state.get() == LoggedOpFinsertState::LOGGED_OP_FINSERT_finish;
+                (!done).then(|| (op.v().subvol.get(), op.v().inum.get()))
+            } else {
+                None
+            };
+            Ok(
+                match file.is_none_or(|(subvol, inum)| files.add(subvol, inum)) {
+                    true => ControlFlow::Continue(()),
+                    false => ControlFlow::Break(()),
+                },
+            )
+        });
+        // a filesystem that was shut down cleanly has none
+        if self.noted(read).is_err() && !self.fs().flags.get(FsFlag::clean_recovery) {
+            files.incomplete();
+        }
+        files
+    }
+
+    /// What the inode that @name in @dir leads to says of that entry, and the
+    /// place that it remembers.
+    fn named(
+        &self,
+        dir: SubvolInum,
+        hash: &str_hash::HashInfo<'_>,
+        name: &[u8],
+    ) -> std::result::Result<(Named, trust::Place), BchError> {
+        let trans = bcachefs_kernel::btree_trans!(self.fs());
+        let flags = BtreeIterFlags::empty();
+        trans.lockrestart_do(|t| {
+            let mut iter = BtreeIter::uninit(t.trans());
+            let k = dirent::lookup_key(t, &mut iter, dir, hash, OsStr::from_bytes(name), flags)?;
+            let at = (k.k.p.inode, k.k.p.offset);
+            let target = dirent::Dirent::from(k).target();
+            let inum = dirent::lookup_target(t, dir, k)?;
+            let mut snapshot = subvolume::lookup_live(t, inum.subvol)?.snapshot();
+            let bi = inode::find_by_inum_snapshot(t, inum.inum, snapshot, flags)?;
+            let by_number = matches!(target, DirentTarget::Inode { .. });
+            let mut named = trust::named(at, by_number, &bi);
+            if named == Named::IfRemembered {
+                let mut iter = BtreeIter::uninit(t.trans());
+                let k = namei::inode_get_dirent(t, &mut iter, &bi, &mut snapshot).found()?;
+                let same = k
+                    .and_then(dirent::Dirent::new)
+                    .is_some_and(|d| namei::dirent_points_to_inode(d, &bi));
+                if same {
+                    named = Named::Right;
+                }
+            }
+            Ok((named, (bi.bi_dir, bi.bi_dir_offset)))
+        })
+    }
+
     /// What the extents of @inum show against what its inode @bi says, and whether
     /// any has no checksum; those of shared data it points to are added to @keys.
     fn extents(
@@ -572,11 +650,38 @@ impl Tree for Image {
             let bad = |k: &&(Btree, _)| origin::damaged(self.fs(), k.0, &k.1);
             keys.iter().find(bad).map(|k| k.0.to_string())
         };
-        Evidence {
+        let extents = Evidence {
             damage: damage.filter(|_| self.damaged()),
             index,
             unchecked,
+        };
+        extents.and(self.cut_off(inum))
+    }
+
+    fn names_back(&self, (dir, dir_u): File<'_>, name: &[u8]) -> Evidence {
+        let unknown = || Evidence::of_the_index("dirents");
+        let Ok(hash) = str_hash::hash_info_init(self.fs(), dir_u) else {
+            return unknown();
+        };
+        match self.noted(self.named(dir, &hash, name)) {
+            Ok((Named::Right, _)) => Evidence::default(),
+            Ok((Named::Wrong, _)) => trust::wrong_entry(),
+            // the entry it remembers is not there, or was lost
+            Ok((Named::IfRemembered, (dir, offset))) => {
+                let entry = spos(dir, offset, 0)..=spos(dir, offset, u32::MAX);
+                match origin::damaged(self.fs(), Btree::dirents, &entry) {
+                    true => unknown(),
+                    false => trust::wrong_entry(),
+                }
+            }
+            Err(_) => unknown(),
         }
+    }
+
+    fn cut_off(&self, file: SubvolInum) -> Evidence {
+        self.cut_off
+            .get_or_init(|| self.read_cut_off())
+            .evidence(file)
     }
 
     fn doubtful_names(&self, dir: SubvolInum) -> bool {
@@ -588,18 +693,9 @@ impl Tree for Image {
             || origin::damaged(self.fs(), Btree::subvolumes, &subvol)
     }
 
-    /// A symlink's target: its data up to the first NUL, as fusemount's
-    /// readlink().
     fn readlink(&self, inum: SubvolInum, bi: &InodeUnpacked) -> Result<Vec<u8>> {
         check_symlink_size(bi.bi_size)?;
-        let mut out = Vec::new();
-        self.read_file((inum, bi), &mut |d| {
-            out.extend_from_slice(d);
-            Ok(())
-        })?;
-        let end = out.iter().position(|&b| b == 0).unwrap_or(out.len());
-        out.truncate(end);
-        Ok(out)
+        trust::link(self, (inum, bi))
     }
 
     /// Seconds and nanoseconds of @t, an inode time in the filesystem's units.

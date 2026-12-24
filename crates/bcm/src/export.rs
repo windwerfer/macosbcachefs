@@ -7,7 +7,7 @@ use crate::lost::{Lost, saved_name};
 use crate::out::{Create, Nowhere, Out, free, gone, host_time, is_full, named, removed, written};
 use crate::report::Report;
 use crate::rescue::{Stepped, salvage};
-use crate::walk::{Entry, Listed, Tree, below, host_shown, kind, of, pieces, resolve, shown, walk};
+use crate::walk::{Entry, Listed, Tree, below, follow, host_shown, kind, of, pieces, shown, walk};
 use crate::{advice, host, within_limit};
 use bcm_core::error::{Class, Error, Result};
 use bcm_core::listing::{Kind, join};
@@ -70,7 +70,8 @@ pub fn export(
     report: &mut Report<'_>,
 ) -> Result<()> {
     let max_output = how.max_output;
-    let (top, top_u) = resolve(img, path)?;
+    let way = follow(img, path)?;
+    let (top, top_u) = (way.inum, way.inode);
     if kind(&top_u).map_err(|e| of(path, e))? != Kind::Dir {
         return Err(Error::new(
             Class::Usage,
@@ -147,7 +148,10 @@ fn past_limit(size: u64, room: u64, max: u64) -> String {
 /// The directory @path, as the first of an Export's @doubted, if the image
 /// cannot be trusted on where it is or what it holds.
 fn doubted_above(img: &dyn Tree, path: &[Vec<u8>], report: &mut Report<'_>) -> HashSet<Vec<u8>> {
-    let bad = |n: usize| resolve(img, &path[..n]).is_ok_and(|(dir, _)| img.doubtful_names(dir));
+    let bad = |n: usize| {
+        follow(img, &path[..n])
+            .is_ok_and(|way| way.entries.verdict().is_some() || img.doubtful_names(way.inum))
+    };
     if !(0..=path.len()).any(bad) {
         return HashSet::new();
     }
@@ -366,7 +370,10 @@ impl Export<'_> {
             let empty = self.img.readdir(e.inum, &e.inode).0.is_empty();
             empty && self.img.evidence((e.inum, &e.inode)).of_the_inode()
         };
-        if !above && (self.img.doubtful_names(e.inum) || file()) {
+        let entry = e.entry.reasons(self.lost().damaged()).join("; ");
+        if !above && !entry.is_empty() {
+            report.unread_folder(&below(self.at, &e.path), entry);
+        } else if !above && (self.img.doubtful_names(e.inum) || file()) {
             report.unread_folder(&below(self.at, &e.path), DOUBTFUL_NAMES);
         } else if !above {
             return;
@@ -384,7 +391,8 @@ impl Export<'_> {
 
     /// Whether something but its reads is against @e; what to @lost.
     fn suspect(&self, e: &Entry, lost: &mut Lost) -> Option<Verdict> {
-        lost.evidence = self.img.evidence((e.inum, &e.inode));
+        let file = self.img.evidence((e.inum, &e.inode));
+        lost.evidence = file.and(e.entry.clone());
         if self.doubted.contains(parent(&e.path)) {
             lost.evidence.index.get_or_insert("names".into());
         }
@@ -784,6 +792,64 @@ mod tests {
             "\n  1 damaged file skipped\n  \
              2 folders that may hold more files than were found\n  (list: bcm-skipped.txt)\n"
         ));
+    }
+
+    #[test]
+    fn what_a_wrong_entry_leads_to_is_exported_only_by_the_right_one() {
+        let to = Scratch::new("wrong-entry");
+        let img = TestTree::new()
+            .dir("z")
+            .file("z/f", b"1")
+            .loop_to("a", "z")
+            .wrong_entry("a")
+            .file("g", b"2")
+            .loop_to("h", "g")
+            .wrong_entry("h");
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(to.holds(), ["a/", "bcm-skipped.txt", "g", "z/", "z/f"]);
+        let list = list(&to);
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert!(list[0].starts_with("not read: /a: its inode names another place"));
+        assert!(list[1].starts_with("not read: /h: damaged: its inode names another place"));
+    }
+
+    #[test]
+    fn what_is_below_a_wrong_entry_is_not_verified_also_from_there() {
+        let img = TestTree::new()
+            .dir("d")
+            .file("d/f.x", b"1")
+            .wrong_entry("d");
+        let to = Scratch::new("below-wrong");
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(to.holds(), ["bcm-skipped.txt", "d/"]);
+
+        let to = Scratch::new("below-wrong-rescue");
+        let (code, said) = rescued(&img, &to);
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(to.holds(), ["bcm-skipped.txt", "d/", "d/f.unverified.x"]);
+
+        let to = Scratch::new("from-wrong");
+        let (code, said) =
+            ended(|report| export(&img, &create, &[b"d".to_vec()], &to.0, WHOLE, report));
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(to.holds(), ["bcm-skipped.txt"]);
+    }
+
+    #[test]
+    fn a_file_whose_change_was_cut_off_is_not_exported_as_good() {
+        let img = TestTree::new()
+            .file("f", b"1")
+            .file("g", b"2")
+            .cut_off_file("f");
+        let to = Scratch::new("cut-off");
+        assert_eq!(exported(&img, &to).0, 6);
+        assert_eq!(to.holds(), ["bcm-skipped.txt", "g"]);
+
+        let to = Scratch::new("cut-off-rescue");
+        assert_eq!(rescued(&img, &to).0, 6);
+        assert_eq!(to.holds(), ["bcm-skipped.txt", "f.incomplete", "g"]);
     }
 
     /// @len bytes, none of them zero.
