@@ -17,8 +17,10 @@ Engineering choices agents made on their own, dated, newest first, one or two li
 - 2026-12-24: A file with an unfinished truncate, insert or collapse in the `logged_ops` btree counts as damaged; an
   operation that only has to be forgotten does not. That btree matters for all files if the filesystem was not shut
   down cleanly. At most 65536 such files are kept; past that no other is verified.
-- 2026-12-24: A symlink's target is an error if it is empty, shorter than its inode says, or holds a NUL, also a last one:
-  a lost extent reads as zeroes.
+- 2026-12-24: A symlink's target is an error if it is empty, shorter than its inode says, or holds a NUL. A single NUL
+  that ends it is accepted and left out: a lost extent reads as zeroes throughout, so none hides behind that one.
+- 2026-12-24: A folder with something against its entry is exported without its mode and time, as the user's alone: its
+  inode may be another folder's. A special file with a wrong entry is an error, not only one of a kind left out.
 - 2026-12-24: A read of a disk that failed since the open is damage (exit 6), also if another copy was good. What the
   superblock on the disk counted before is history.
 - 2026-12-24: The reader is called `bcm` for now, after `winbcachefs`'s `bcw`; `scripts/import-reader.sh --name` changes it.

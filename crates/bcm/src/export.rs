@@ -456,9 +456,14 @@ impl<'a> Export<'a> {
     }
 
     /// The directories made get their modes and times, now that nothing more is
-    /// made in them: the deepest first, as one can be closed to its owner too.
+    /// made in them: the deepest first, as one can be closed to its owner too. One
+    /// with something against its entry stays the user's alone: its inode may be
+    /// that of another.
     fn finish_folders(&mut self, report: &mut Report<'_>) {
         for e in std::mem::take(&mut self.made).into_iter().rev() {
+            if e.entry.verdict().is_some() {
+                continue;
+            }
             match self.open.open(self.target, &e.path) {
                 Ok(dir) => self.attributes(e, &*dir, report),
                 Err(why) => self.no_attribute(e, "mode and time", &why, report),
@@ -468,10 +473,10 @@ impl<'a> Export<'a> {
 
     /// What is neither a file, a directory nor a link.
     fn special(&mut self, e: &Entry, report: &mut Report<'_>) {
-        // it can be a file, if its inode is damaged; not if its directory says the
-        // same of it
+        // it can be a file, if its inode is damaged or another's; not if its
+        // directory says the same of it
         let mut lost = self.lost();
-        let sure = e.listed == Some(e.kind);
+        let sure = e.listed == Some(e.kind) && e.entry.verdict().is_none();
         let path = below(self.at, &e.path);
         if let Some(verdict) = self.suspect(e, &mut lost).filter(|_| !sure) {
             report.bad_file(&path, verdict, false, lost.skipped());
@@ -2396,6 +2401,109 @@ mod tests {
             to.holds(),
             ["a -> good", "bcm-skipped.txt", "d.unverified.x -> maybe"]
         );
+    }
+
+    #[test]
+    fn r1_a_link_with_a_lost_target_or_a_wrong_entry_is_never_written() {
+        let img = TestTree::new()
+            .symlink("counted", b"to")
+            .doubtful("counted", 512)
+            .symlink("cut", b"to\0\0")
+            .symlink("cut-off", b"to")
+            .cut_off_file("cut-off")
+            .symlink("empty", b"")
+            .symlink("ended", b"to\0")
+            .symlink("good", b"to")
+            .symlink("lost", b"\0\0")
+            .loop_to("wrong", "good")
+            .wrong_entry("wrong");
+        for rescue in [false, true] {
+            let to = Scratch::new("lost-links");
+            let (code, said) = match rescue {
+                true => rescued(&img, &to),
+                false => exported(&img, &to),
+            };
+            assert_eq!(code, 6, "{said}");
+            assert_eq!(
+                to.holds(),
+                ["bcm-skipped.txt", "ended -> to", "good -> to"],
+                "{said}"
+            );
+            let list = list(&to);
+            assert_eq!(list.len(), 6, "{list:?}");
+            assert_eq!(
+                list[0],
+                "not read: /counted: damaged: its extents are wrong"
+            );
+            assert!(list[5].starts_with("not read: /wrong: damaged: its inode names another"));
+        }
+    }
+
+    #[test]
+    fn r2_what_is_in_a_folder_with_a_wrong_entry_is_saved_as_not_verified() {
+        let img = TestTree::new()
+            .dir("d")
+            .perm("d", 0o777)
+            .wrong_entry("d")
+            .symlink("d/l", b"to")
+            .file("d/large", &data(2 * PIECE))
+            .dir("d/sub")
+            .symlink("d/sub/l", b"to")
+            .dir("good")
+            .perm("good", 0o777);
+        let to = Scratch::new("wrong-folder");
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(to.holds(), ["bcm-skipped.txt", "d/", "d/sub/", "good/"]);
+        assert_eq!(attributes(&to, "good"), (0o777, 1));
+        let (mode, time) = attributes(&to, "d");
+        assert_eq!(mode, 0o700, "its inode may be another folder's");
+        assert_ne!(time, 1);
+
+        let saved = [
+            "bcm-skipped.txt",
+            "d/",
+            "d/l.unverified -> to",
+            "d/large.unverified",
+            "d/sub/",
+            "d/sub/l.unverified -> to",
+        ];
+        for all in [true, false] {
+            let to = Scratch::new("wrong-folder-rescue");
+            let how = How { all, ..RESCUE };
+            let (code, said) = ended(|report| export(&img, &System, &[], &to.0, how, report));
+            assert_eq!(code, 6, "{said}");
+            let mut held = to.holds();
+            held.retain(|p| p != "good/");
+            assert_eq!(held, saved, "{said}");
+            assert_eq!(attributes(&to, "d").0, 0o700);
+        }
+    }
+
+    #[test]
+    fn r2_a_large_file_that_is_cut_off_or_has_a_wrong_entry_leaves_no_part() {
+        let large = data(3 * PIECE);
+        let img = TestTree::new()
+            .file("cut-off", &large)
+            .cut_off_file("cut-off")
+            .file("wrong", &large)
+            .wrong_entry("wrong")
+            .pipe("wrong-pipe")
+            .wrong_entry("wrong-pipe");
+        let to = Scratch::new("large-doubt");
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(to.holds(), ["bcm-skipped.txt"]);
+        assert_eq!(list(&to).len(), 3, "{said}");
+
+        let to = Scratch::new("large-doubt-rescue");
+        let (code, said) = rescued(&img, &to);
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(
+            to.holds(),
+            ["bcm-skipped.txt", "cut-off.incomplete", "wrong.incomplete"]
+        );
+        assert!(to.read("wrong.incomplete") == large);
     }
 
     #[test]

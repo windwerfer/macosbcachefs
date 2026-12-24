@@ -40,6 +40,8 @@ impl Lost {
     pub fn reasons(&self) -> String {
         let mut why: Vec<_> = self.why.iter().map(Error::to_string).collect();
         why.extend(self.evidence.reasons(self.damaged()));
+        // what a link's target could not be read for can be evidence too
+        why.dedup();
         why.join("; ")
     }
 

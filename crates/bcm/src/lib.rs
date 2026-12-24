@@ -341,11 +341,12 @@ mod tests {
             .symlink("counted", b"to")
             .doubtful("counted", 512)
             .symlink("empty", b"")
+            .symlink("ended", b"to\0")
             .symlink("good", b"to")
             .symlink("zeroes", b"\0\0");
         let (code, paths, said) = listed(&img);
-        assert_eq!((code, paths.len()), (6, 1), "{said}");
-        assert!(paths[0].starts_with("good"), "{paths:?}");
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(paths, ["ended -> to", "good -> to"]);
         assert!(said.contains("bcm: not read, in all: 3."), "{said}");
     }
 

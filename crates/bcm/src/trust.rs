@@ -121,16 +121,19 @@ pub fn link(img: &dyn Tree, file: File<'_>) -> Result<Vec<u8>> {
     }
 }
 
-/// @data as the target of a symlink whose inode says @size. Lost data reads as
-/// zeroes, and no target holds one.
-fn target(data: Vec<u8>, size: u64) -> Result<Vec<u8>> {
-    let lost = data.is_empty() || (data.len() as u64) < size || data.contains(&0);
-    match lost {
-        true => Err(Error::new(
+/// @data as the target of a symlink whose inode says @size. No target holds a
+/// zero, but one can end it; lost data reads as zeroes throughout.
+fn target(mut data: Vec<u8>, size: u64) -> Result<Vec<u8>> {
+    let whole = data.len() as u64 == size;
+    if data.last() == Some(&0) {
+        data.pop();
+    }
+    match whole && !data.is_empty() && !data.contains(&0) {
+        true => Ok(data),
+        false => Err(Error::new(
             Class::Read,
             "the target of this symlink is lost, or part of it",
         )),
-        false => Ok(data),
     }
 }
 
@@ -247,13 +250,17 @@ mod tests {
     fn a_target_that_is_lost_or_cut_is_an_error() {
         let of = |data: &[u8], size| target(data.to_vec(), size);
         assert_eq!(of(b"a/b", 3), Ok(b"a/b".to_vec()));
+        assert_eq!(of(b"a/b\0", 4), Ok(b"a/b".to_vec()), "one that ends it");
         for (data, size) in [
             (&b""[..], 0),
             (b"", 3),
             (b"a/", 3),
             (b"\0\0\0", 3),
             (b"a\0b", 3),
-            (b"a/b\0", 4),
+            (b"\0", 1),
+            (b"a/b\0", 5),
+            (b"a/b\0\0", 5),
+            (b"a\0b\0", 4),
         ] {
             let e = of(data, size).unwrap_err();
             assert_eq!(e.class, Class::Read, "{data:?}");
