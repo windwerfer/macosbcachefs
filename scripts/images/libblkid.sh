@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # `bcachefs format` refuses a libblkid older than 2.40.1, and Ubuntu 24.04 has 2.39.3. Where the system's is too old,
 # this builds a newer one, once, below /var/tmp/macbcachefs, and prints the folder to put into LD_LIBRARY_PATH;
-# elsewhere it does and prints nothing. The build needs what scripts/cloud-setup.sh installs.
+# elsewhere it does and prints nothing. The build needs the packages of scripts/images/apt-packages.txt.
+# The way is androidbcachefs's (scripts/cloud-setup.sh there).
 # usage: scripts/images/libblkid.sh
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)

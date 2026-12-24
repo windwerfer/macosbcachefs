@@ -32,13 +32,14 @@ New or wiped, as root in the container (Ubuntu 24.04, x86_64), with this reposit
 
 COMMIT is the full sha, already on GitHub. The script refuses to run anywhere else. It tries every address it needs
 and names the blocked ones: tell the owner, who can allow them; never work around a block. Then it checks out
-COMMIT, installs the packages and the pinned Rust, builds the engine clone and prints the versions. It can be run again.
+COMMIT, installs the packages and the pinned Rust, builds the engine clone, gets the generator
+of the [test images](../test-images.md), builds the libblkid it needs, and prints the versions. It can be run again.
 
 If the patches or the pin differ between two commits, `apply-patches.sh` stops it: look for work worth keeping in
 `bcachefs-tools/` there, remove that folder, run it again.
 
 Its last line gives the `PATH` for later jobs. `scripts/build-macos.sh`, `scripts/build-linux.sh`,
-`scripts/test-reader.sh` and `scripts/check-all.sh` run there as they are.
+`scripts/test-reader.sh`, `scripts/check-all.sh` and those in `scripts/images/` run there as they are.
 
 ## Giving it a job
 
