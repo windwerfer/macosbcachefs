@@ -91,10 +91,13 @@ t = tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]
 print(t["channel"], ",".join(t["components"]), ",".join(t["targets"]))')
 rustup -q toolchain install "$rust" --no-self-update --profile minimal -c "$components" -t "$targets"
 
-# 5. The patched engine and the sources of its dependencies.
+# 5. The patched engine and the sources of its dependencies and the reader's.
 scripts/apply-patches.sh
-cd bcachefs-tools
-cargo fetch --locked --quiet
+for workspace in bcachefs-tools crates; do
+  # From inside: the .cargo/ there counts
+  cd "$REPO/$workspace"
+  cargo fetch --locked --quiet
+done
 
 # 6. The summary, from the folder the builds run in.
 [[ "$(rustc -V)" = "rustc $rust "* ]] || fail "the builds would use $(rustc -V), not $rust: is RUSTUP_TOOLCHAIN set?"
