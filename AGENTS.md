@@ -79,6 +79,7 @@ Siblings in the parent folder: `winbcachefs` and `androidbcachefs` (same engine,
 | The command-line reader: its unit tests on Linux; it and its tests compile for both Macs. Slow, so not in `check-all.sh` | `scripts/test-reader.sh` |
 | The tests of the engine library, its errno and its futex crate, and of the reader, linked and run natively on a Mac (macOS 14.4 or newer) | `scripts/test-macos.sh` |
 | The quick checks, the Linux build, the reader's tests and the Mac tests on GitHub's computers, for each push ([cloud jobs](docs/agents/cloud-jobs.md)) | `.github/workflows/ci.yml` |
+| On `main`: SonarCloud with clippy and coverage, known vulnerabilities and licences of the libraries, CodeQL | `.github/workflows/quality.yml` |
 
 Each new check gets a row here in the commit that adds it, and a place in `scripts/check-all.sh`.
 

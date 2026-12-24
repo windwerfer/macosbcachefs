@@ -1,0 +1,88 @@
+# Supply-chain policy for the crates here, which link the engine in bcachefs-tools/ (scripts/apply-patches.sh first).
+# After winbcachefs: upstream's crates have no licence field in their manifests (their files are SPDX GPL-2.0, as
+# bcachefs-tools/COPYING), and fs/ pins git dependencies.
+# Run in crates/: cargo deny --all-features --locked check
+
+[graph]
+all-features = true
+
+[advisories]
+# Vulnerabilities always fail. Yanked crates warn; unmaintained notices are
+# left to `cargo audit`, which prints them as warnings.
+yanked = "warn"
+unmaintained = "none"
+unsound = "all"
+ignore = []
+
+[licenses]
+allow = [
+    "GPL-2.0-only",
+    "GPL-2.0-or-later",
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "0BSD",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+# upstream's path dependencies carry no version; ours (bcm-core) is a path too
+wildcards = "allow"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    "https://github.com/koverstreet/nestify.git",
+    "https://github.com/koverstreet/g2p.git",
+    "https://github.com/koverstreet/ferrilab.git",
+    "https://github.com/Rust-for-Linux/pin-init",
+]
+
+[[licenses.clarify]]
+crate = "bcachefs-kernel"
+expression = "GPL-2.0-only"
+license-files = []
+
+[[licenses.clarify]]
+crate = "bcachefs-errno"
+expression = "GPL-2.0-only"
+license-files = []
+
+[[licenses.clarify]]
+crate = "bcachefs-futex"
+expression = "GPL-2.0-only"
+license-files = []
+
+[[licenses.clarify]]
+crate = "bcachefs-shim"
+expression = "GPL-2.0-only"
+license-files = []
+
+[[licenses.clarify]]
+crate = "bcachefs-vstructs"
+expression = "GPL-2.0-only"
+license-files = []
+
+[[licenses.clarify]]
+crate = "bcachefs-cstruct-macros"
+expression = "GPL-2.0-only"
+license-files = []
+
+[[licenses.clarify]]
+crate = "pin-init"
+expression = "GPL-2.0-only"
+license-files = []
+
+[[licenses.clarify]]
+crate = "pin-init-internal"
+expression = "GPL-2.0-only"
+license-files = []

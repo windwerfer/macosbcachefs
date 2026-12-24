@@ -14,5 +14,5 @@ Known shortfalls. Numbers are never reused; a closed gap keeps its line.
 | G8 | On macOS nothing keeps another program from writing to a disk while we read it: `BLK_OPEN_EXCL` claims nothing | open |
 | G9 | No check in the repository links for macOS; a one-time link in a scratch folder worked ([works](works.md)) | closed 2026-12-24: `scripts/test-macos.sh` links with Apple's linker |
 | G10 | `bcm export` refuses to run on macOS until it has its own writer | open, goal 2 |
-| G11 | No licence check (cargo-deny) of `crates/`; all its third-party crates are in the engine's lockfile too | open |
+| G11 | No licence check (cargo-deny) of `crates/`; all its third-party crates are in the engine's lockfile too | open until the first green run of `quality.yml` |
 | G12 | `scripts/import-reader.sh` has no automatic test; it was tried by hand ([works](works.md)) | open |

@@ -1,5 +1,9 @@
 # macosbcachefs
 
+[![CI](https://github.com/windwerfer/macosbcachefs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/windwerfer/macosbcachefs/actions/workflows/ci.yml)
+[![Quality](https://github.com/windwerfer/macosbcachefs/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/windwerfer/macosbcachefs/actions/workflows/quality.yml)
+[![SonarCloud quality gate](https://sonarcloud.io/api/project_badges/measure?project=windwerfer_macosbcachefs&metric=alert_status)](https://sonarcloud.io/project/overview?id=windwerfer_macosbcachefs)
+
 A read-only reader for [bcachefs](https://bcachefs.org) filesystems on macOS. **Nothing usable yet.**
 
 It will be a userspace port of [bcachefs-tools](https://github.com/koverstreet/bcachefs-tools): the same
