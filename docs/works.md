@@ -19,6 +19,18 @@ GitHub's computers, `ci.yml` run 51669181983 at 0bc2e65, and 51669550224 (a test
 **Not proved:** a raw disk, a passphrase at a terminal, reading a bcachefs image, macOS 15 on Apple Silicon (that job was
 cancelled), the RCU stress test.
 
+## Taking the sibling's changes to the reader (2026-12-24)
+
+In the Linux dev container, git 2.56.1, `scripts/import-reader.sh` in a scratch clone, from `winbcachefs` d3ee0f7:
+
+- To a later commit on a branch, with `--any-branch`: both changed files merged without a conflict, exit 0;
+  without the option refused, exit 1.
+- With a line of ours changed in the same place: one conflict, marked and named, the other file merged, exit 1.
+- To a commit with a new file: refused with nothing changed; done once `crates/ORIGIN` names the file.
+- After `--name bcx` no `bcm` is left in `crates/`, rustfmt has no complaint, and the same merge works.
+
+**Not proved:** that a merged or renamed tree builds.
+
 ## The errno table (2026-12-24): built and run since, see above with the engine
 
 In the Linux dev container, Rust 1.100.0, `patches/0014`: the table's four portable tests pass, compiled with a bare
