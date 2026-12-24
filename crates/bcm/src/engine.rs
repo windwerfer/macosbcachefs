@@ -24,7 +24,6 @@ use bcachefs_kernel::opts::OptsGiven;
 use bcachefs_kernel::os::bio::{BioBox, BioSubmit, Buffer, io_buf};
 use bcachefs_kernel::os::rcu::GraceDomain;
 use bcachefs_kernel::os::workqueue::Queue;
-use bcachefs_kernel::posix::dirent_format::DirentTarget;
 use bcachefs_kernel::posix::inode::{self, InodeUnpacked};
 use bcachefs_kernel::posix::inode_format::InodeFlags;
 use bcachefs_kernel::posix::logged_ops_format::{
@@ -433,12 +432,11 @@ impl Image {
             let mut iter = BtreeIter::uninit(t.trans());
             let k = dirent::lookup_key(t, &mut iter, dir, hash, OsStr::from_bytes(name), flags)?;
             let at = (k.k.p.inode, k.k.p.offset);
-            let target = dirent::Dirent::from(k).target();
+            let d_type = dirent::Dirent::from(k).d_type();
             let inum = dirent::lookup_target(t, dir, k)?;
             let mut snapshot = subvolume::lookup_live(t, inum.subvol)?.snapshot();
             let bi = inode::find_by_inum_snapshot(t, inum.inum, snapshot, flags)?;
-            let by_number = matches!(target, DirentTarget::Inode { .. });
-            let mut named = trust::named(at, by_number, &bi);
+            let mut named = trust::named(at, d_type, &bi);
             if named == Named::IfRemembered {
                 let mut iter = BtreeIter::uninit(t.trans());
                 let k = namei::inode_get_dirent(t, &mut iter, &bi, &mut snapshot).found()?;
@@ -672,6 +670,7 @@ impl Tree for Image {
         match self.noted(self.named(dir, &hash, name)) {
             Ok((Named::Right, _)) => Evidence::default(),
             Ok((Named::Wrong, _)) => trust::wrong_entry(),
+            Ok((Named::OtherKind, _)) => trust::other_kind(),
             // the entry it remembers is not there, or was lost
             Ok((Named::IfRemembered, (dir, offset))) => {
                 let entry = spos(dir, offset, 0)..=spos(dir, offset, u32::MAX);

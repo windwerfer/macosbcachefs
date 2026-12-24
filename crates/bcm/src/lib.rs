@@ -320,6 +320,25 @@ mod tests {
     }
 
     #[test]
+    fn what_its_directory_calls_something_else_is_neither_listed_nor_read_as_right() {
+        let img = TestTree::new()
+            .dir("d")
+            .listed_as("d", Kind::File)
+            .file("d/f", b"1")
+            .file("f", b"1")
+            .listed_as("f", Kind::Symlink)
+            .file("g", b"1");
+        let (code, paths, said) = listed(&img);
+        assert_eq!((code, paths), (6, vec!["g".to_owned()]), "{said}");
+        assert!(said.contains("bcm: not read: /f: its directory and its inode disagree"));
+        for path in [&[b"f".to_vec()][..], &[b"d".to_vec(), b"f".to_vec()]] {
+            let mut out = Vec::new();
+            let e = cat(&img, path, 9, &mut out).unwrap_err();
+            assert_eq!((e.class, out.len()), (Class::Read, 0), "{}", e.msg);
+        }
+    }
+
+    #[test]
     fn a_file_whose_change_was_cut_off_is_neither_listed_nor_read_as_right() {
         let img = TestTree::new()
             .file("f", b"12")

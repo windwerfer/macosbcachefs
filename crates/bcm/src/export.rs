@@ -1365,7 +1365,7 @@ mod tests {
         let img = TestTree::new()
             .bad_symlink("a")
             .doubtful("a", 0)
-            .listed_as_file("a")
+            .listed_as("a", Kind::File)
             .bad_symlink("b")
             .dir("d")
             .doubtful("d", 0)
@@ -1376,10 +1376,9 @@ mod tests {
         let (code, said) = exported(&img, &to);
         assert_eq!(code, 6, "{said}");
         let lines = lines(&said);
-        assert_eq!(
-            lines[1],
-            "not read: /a: damaged: reading file data: EIO; its extents are wrong"
-        );
+        assert!(lines[1].starts_with(
+            "not read: /a: damaged: reading file data: EIO; its extents are wrong; its directory "
+        ));
         assert_eq!(lines[2], "not read: /b: damaged: reading file data: EIO");
         assert_eq!(lines[0], format!("not read: /d: {DOUBTFUL_NAMES}"));
         assert_eq!(lines[3], "Export finished with errors.");
@@ -1407,10 +1406,32 @@ mod tests {
             assert!(!to.holds().contains(&"p".to_owned()));
         }
         // its directory calls it a file: that is what may be lost
-        let img = img().unverified("p").listed_as_file("p");
+        let img = img().unverified("p").listed_as("p", Kind::File);
         let (code, said) = exported(&img, &Scratch::new("no-special"));
         assert_eq!(code, 6, "{said}");
-        assert!(said.contains("\n  1 file skipped that cannot be verified: "));
+        assert!(said.contains("\n  1 damaged file skipped\n"), "{said}");
+    }
+
+    #[test]
+    fn what_its_directory_calls_something_else_is_not_exported_as_good() {
+        let img = TestTree::new()
+            .dir("d")
+            .listed_as("d", Kind::File)
+            .file("d/f", b"1")
+            .file("f", b"to")
+            .listed_as("f", Kind::Symlink)
+            .file("good", b"1")
+            .symlink("l", b"to")
+            .listed_as("l", Kind::File);
+        let to = Scratch::new("other-kind");
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(to.holds(), ["bcm-skipped.txt", "d/", "good"]);
+        for name in ["d", "f", "l"] {
+            let line = format!("not read: /{name}: ");
+            let named = |l: &String| l.starts_with(&line) && l.contains("disagree on what it is");
+            assert!(list(&to).iter().any(named), "{said}");
+        }
     }
 
     #[test]

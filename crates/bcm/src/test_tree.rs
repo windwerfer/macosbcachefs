@@ -199,10 +199,10 @@ impl TestTree {
         self
     }
 
-    /// Its directory says that @path is a file.
-    pub fn listed_as_file(mut self, path: &str) -> Self {
+    /// Its directory says that @path is a @kind.
+    pub fn listed_as(mut self, path: &str, kind: Kind) -> Self {
         let file = self.find(path);
-        self.nodes.get_mut(&file).unwrap().listed = Some(Kind::File);
+        self.nodes.get_mut(&file).unwrap().listed = Some(kind);
         self
     }
 
@@ -422,6 +422,17 @@ impl Tree for TestTree {
     }
 
     fn names_back(&self, dir: Inode<'_>, name: &[u8]) -> Evidence {
+        let mut entries = self.nodes[&dir.0.inum].entries.iter();
+        let inum = entries.find(|e| e.0 == name).map(|e| e.1);
+        let other = inum
+            .and_then(|inum| self.nodes.get(&inum))
+            .is_some_and(|n| {
+                n.listed
+                    .is_some_and(|k| Some(k) != Kind::from_mode(n.mode.into()))
+            });
+        if other {
+            return trust::other_kind();
+        }
         match self.wrong.contains(&(dir.0.inum, name.to_vec())) {
             true => trust::wrong_entry(),
             false => Evidence::default(),

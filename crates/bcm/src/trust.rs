@@ -5,6 +5,7 @@
 
 use crate::doubt::{Doubt, Evidence};
 use crate::walk::{File, Tree};
+use bcachefs_kernel::posix::dirent::DType;
 use bcachefs_kernel::posix::inode::InodeUnpacked;
 use bcachefs_kernel::posix::inode_format::InodeFlags;
 use bcachefs_kernel::snapshots::subvolume::SubvolInum;
@@ -20,19 +21,22 @@ pub type Place = (u64, u64);
 pub enum Named {
     Right,
     Wrong,
+    /// The entry says that it leads to something of another kind.
+    OtherKind,
     /// It is right if the entry at the place the inode remembers leads to the
     /// same inode: a file with more than one name remembers one of them.
     IfRemembered,
 }
 
-/// What the inode @bi says of the entry @at, which leads to it @by_number, or
-/// else by its subvolume. The rules are those of fsck in the engine's fs/posix/:
+/// What the inode @bi says of the entry @at, which says that it leads to a
+/// @d_type: an inode by its number, or a subvolume, whose root is a directory.
+/// The rules are those of fsck in the engine's fs/posix/:
 /// check_inode_dirent_inode() in check_inodes.rs, check_dirent_inode_dirent()
-/// and __check_dirent_target() in namei.rs.
-pub fn named(at: Place, by_number: bool, bi: &InodeUnpacked) -> Named {
+/// and __check_dirent_target() in namei.rs, there also for the kinds.
+pub fn named(at: Place, d_type: DType, bi: &InodeUnpacked) -> Named {
     let root = bi.bi_subvol != 0;
-    if by_number && root {
-        return Named::Wrong;
+    if d_type != bi.d_type() || (root && !bi.is_dir()) {
+        return Named::OtherKind;
     }
     if (bi.bi_dir, bi.bi_dir_offset) == at {
         return Named::Right;
@@ -55,6 +59,13 @@ pub fn named(at: Place, by_number: bool, bi: &InodeUnpacked) -> Named {
 /// Against an entry that its inode does not know.
 pub fn wrong_entry() -> Evidence {
     against("its inode names another place as its own, so this name may lead to the wrong file")
+}
+
+/// Against an entry whose inode is of another kind.
+pub fn other_kind() -> Evidence {
+    against(
+        "its directory and its inode disagree on what it is, a file, a folder or something else",
+    )
 }
 
 fn against(why: &str) -> Evidence {
@@ -159,43 +170,68 @@ mod tests {
     const FILE: u16 = 0o100_644;
     const LINK: u16 = 0o120_777;
 
+    /// named(), for an entry of the kind that @bi has.
+    fn same_kind(at: Place, bi: &InodeUnpacked) -> Named {
+        named(at, bi.d_type(), bi)
+    }
+
+    #[test]
+    fn an_entry_and_its_inode_are_of_one_kind() {
+        for (d_type, mode) in [
+            (DType::dir, FILE),
+            (DType::subvol, DIR),
+            (umode_t(LINK).d_type(), FILE),
+            (umode_t(FILE).d_type(), DIR),
+            (umode_t(FILE).d_type(), LINK),
+        ] {
+            let bi = inode(mode, AT, 0);
+            assert_eq!(named(AT, d_type, &bi), Named::OtherKind);
+            assert_eq!(same_kind(AT, &bi), Named::Right);
+        }
+        let no_folder = InodeUnpacked {
+            bi_subvol: 2,
+            ..inode(FILE, AT, 0)
+        };
+        assert_eq!(same_kind(AT, &no_folder), Named::OtherKind);
+    }
+
     #[test]
     fn an_entry_that_its_inode_remembers_is_right() {
         for mode in [DIR, FILE, LINK] {
-            assert_eq!(named(AT, true, &inode(mode, AT, 0)), Named::Right);
+            assert_eq!(same_kind(AT, &inode(mode, AT, 0)), Named::Right);
         }
-        assert_eq!(named(AT, true, &inode(FILE, AT, 3)), Named::Right);
+        assert_eq!(same_kind(AT, &inode(FILE, AT, 3)), Named::Right);
     }
 
     #[test]
     fn a_file_with_one_name_has_no_other() {
         for mode in [FILE, LINK] {
-            assert_eq!(named(AT, true, &inode(mode, ELSEWHERE, 0)), Named::Wrong);
+            assert_eq!(same_kind(AT, &inode(mode, ELSEWHERE, 0)), Named::Wrong);
         }
         // the same name in another directory
         let there = (4097, AT.1);
-        assert_eq!(named(AT, true, &inode(FILE, there, 0)), Named::Wrong);
+        assert_eq!(same_kind(AT, &inode(FILE, there, 0)), Named::Wrong);
     }
 
     #[test]
     fn a_directory_has_one_name_whatever_it_counts() {
         for (remembered, nlink) in [(ELSEWHERE, 0), (ELSEWHERE, 5), ((0, 0), 0)] {
             let dir = inode(DIR, remembered, nlink);
-            assert_eq!(named(AT, true, &dir), Named::Wrong);
+            assert_eq!(same_kind(AT, &dir), Named::Wrong);
         }
     }
 
     #[test]
     fn another_name_of_a_hard_linked_file_depends_on_the_one_it_remembers() {
         let file = inode(FILE, ELSEWHERE, 1);
-        assert_eq!(named(AT, true, &file), Named::IfRemembered);
+        assert_eq!(same_kind(AT, &file), Named::IfRemembered);
     }
 
     #[test]
     fn the_name_that_is_left_after_the_remembered_one_was_removed_is_right() {
         for nlink in [0, 1] {
             let file = inode(FILE, (0, 0), nlink);
-            assert_eq!(named(AT, true, &file), Named::Right);
+            assert_eq!(same_kind(AT, &file), Named::Right);
         }
     }
 
@@ -203,7 +239,7 @@ mod tests {
     fn a_removed_file_has_no_name() {
         let mut file = inode(FILE, (0, 0), 0);
         file.set_flag(InodeFlags::unlinked, true);
-        assert_eq!(named(AT, true, &file), Named::Wrong);
+        assert_eq!(same_kind(AT, &file), Named::Wrong);
     }
 
     #[test]
@@ -213,9 +249,9 @@ mod tests {
             bi_parent_subvol: 1,
             ..inode(DIR, at, 0)
         };
-        assert_eq!(named(AT, false, &root(AT)), Named::Right);
-        assert_eq!(named(AT, false, &root(ELSEWHERE)), Named::Wrong);
-        assert_eq!(named(AT, true, &root(AT)), Named::Wrong);
+        assert_eq!(same_kind(AT, &root(AT)), Named::Right);
+        assert_eq!(same_kind(AT, &root(ELSEWHERE)), Named::Wrong);
+        assert_eq!(named(AT, DType::dir, &root(AT)), Named::OtherKind);
     }
 
     const fn file(subvol: u32, inum: u64) -> SubvolInum {
