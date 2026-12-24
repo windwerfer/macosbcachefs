@@ -29,9 +29,9 @@ impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Problem::NotUtf8 => f.write_str("not UTF-8"),
-            Problem::ReservedChar(c) => write!(f, "contains {c:?}, reserved on Windows"),
+            Problem::ReservedChar(c) => write!(f, "contains {c:?}, which export cannot write yet"),
             Problem::TrailingDotOrSpace => f.write_str("ends in a dot or a space"),
-            Problem::DeviceName => f.write_str("is a Windows device name"),
+            Problem::DeviceName => f.write_str("is a name export cannot write yet"),
             Problem::TooLong => f.write_str("is longer than 255 UTF-16 units"),
             Problem::Special => f.write_str("is empty, `.` or `..`"),
             Problem::CaseCollision(other) => write!(

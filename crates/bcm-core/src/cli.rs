@@ -27,7 +27,7 @@ limit: --max-output BYTES (default 64 GiB) or --no-limit: the most cat or export
 writes, counting holes; past it nothing is written. Of a damaged image export
 leaves out a file that is larger alone, as its size may be the damage, and names
 it. With --rescue alone only what is saved counts. Export writes holes and
-zero blocks sparse where the host can (not on Windows yet). It never overwrites
+zero blocks sparse where the host can. It never overwrites
 a file: one that is there already ends it, and so does a full disk.
 
 What a damaged image does not give is left out: list and export name it on
@@ -49,11 +49,11 @@ A large file that export was writing when it was killed is NAME.incomplete too.
 An encrypted filesystem's passphrase is asked for on the console, or read as one
 line from a pipe or file on stdin; --passphrase-file reads it from FILE.
 
-An image on several files is given as a list, separated as in PATH (`;` on
-Windows, `:` elsewhere). Paths inside the image are /-separated; write a byte as \\xHH and a backslash as \\\\.
+An image on several files is given as a list, separated by `:` as in
+PATH. Paths inside the image are /-separated; write a byte as \\xHH and a backslash as \\\\.
 Exit codes: 0 ok, 2 usage, 3 host I/O, 4 image refused, 5 not found, 6 read error,
 or the image is damaged and files may be missing or wrong in what was read (stderr says
-so), 7 a name Windows cannot hold (export), 8 over the output limit: nothing written.
+so), 7 a name export cannot write yet, 8 over the output limit: nothing written.
 If several apply: that of the error that ended the command early; else 3, a file that
 could not be written; else 6.";
 

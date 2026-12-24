@@ -202,7 +202,7 @@ pub fn walk(
                 if recursive && e.kind == Kind::Dir && !winname::holds_path(&e.path) {
                     return Err(Error::new(
                         Class::Read,
-                        "a directory whose path is longer than Windows can hold; \
+                        "a directory whose path is too long; \
                          neither it nor what is in it is given",
                     ));
                 }
