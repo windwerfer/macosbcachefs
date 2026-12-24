@@ -1,0 +1,18 @@
+# Where bcm's answer may differ from the image's truth, and why. check.py fails on any other difference, and on a line
+# here that no longer occurs. Tab-separated; WHEN is what the volume that is exported to does (check.py tries it):
+#   any            always
+#   refuses-bytes  refuses a name that is not UTF-8 (APFS)
+#   ignores-case   takes names that differ only in case for one (APFS, unless formatted otherwise)
+#   short-links    refuses a link target of 4095 bytes (macOS: 1023 at most)
+# WHEN	ROW	COMMAND	DIFFERENCE	REASON
+any	*	export	not supported	gap G10: export has no writer for macOS yet, so no export is checked anywhere
+any	v1.40-plain	export	missing special-fifo	a FIFO is not copied
+any	multi-2dev	export	missing special-fifo	a FIFO is not copied
+any	encrypted	export	missing special-fifo	a FIFO is not copied
+any	future-minor-ok	export	missing special-fifo	a FIFO is not copied
+refuses-bytes	names	export	missing n/bad-utf8-\xff\xfe	the name is not UTF-8
+refuses-bytes	names	export	missing n/trunc-\xe2\x82	the name is not UTF-8
+ignores-case	names	export	missing n/Readme	the same name as README, which comes first
+refuses-bytes,ignores-case	names	export	exit 7	names were left out
+short-links	symlinks	export	missing symlinks/long-target	its target is too long
+short-links	symlinks	export	exit 7	a link was left out
