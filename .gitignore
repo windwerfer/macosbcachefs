@@ -6,3 +6,4 @@ target/
 .DS_Store
 /clippy-report.json
 /lcov.info
+__pycache__/

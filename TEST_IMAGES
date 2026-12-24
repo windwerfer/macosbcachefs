@@ -1,4 +1,4 @@
-# Pinned bcachefs-test-images: the generator of the test images, with its manifests (docs/contracts/test-images.md).
+# Pinned bcachefs-test-images: the generator of the test images, with its manifests (docs/test-images.md).
 # scripts/images/fetch.sh gets it. The commit must be on GitHub.
 sha=2807d7e774e3d1277470c10c70704b5bf642c362
 short=2807d7e

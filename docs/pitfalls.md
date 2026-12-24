@@ -37,6 +37,12 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
 - **How much space a hole takes is up to the file system:** a test of allocated blocks passed on Linux and failed on macOS 26
   on Apple Silicon. Test that the zeroes were not written, not what `st_blocks` says.
 - **A program may have only 256 files open by default,** so tests that hold many directories open can fail each other.
+## Test images
+- **`bcachefs format` refuses a libblkid older than 2.40.1**, when it runs, not when it is built; Ubuntu 24.04 has
+  2.39.3. Nothing else needs the newer one. `scripts/images/libblkid.sh` builds it where it is missing, and only
+  the generator runs with it.
+- **The row `unclean` depends on the computer's speed:** the generator kills a format after 0.4 seconds, and
+  fails if that had already finished. Record it; a faster computer needs a change in `bcachefs-test-images`.
 
 ## Testing on Macs
 

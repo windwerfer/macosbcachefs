@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Checks bcm on the images of a bundle (docs/contracts/test-images.md).
+"""Checks bcm on real bcachefs images (docs/test-images.md).
 
-  check.py check  BUNDLE BCM           every answer against the generator's manifests and the answers from Linux
-  check.py damage BUNDLE BCM           copies of the readable images, cut short or with flipped bits
-  check.py record BUNDLE BCM BCACHEFS  on Linux, for bundle.sh: check, and record the answers in the bundle
+  check.py bundle OUT BCM BCACHEFS --profile P...  on Linux, for bundle.sh: build the images, pack them into OUT, check
+                                                   bcm on them, record its answers in OUT
+  check.py check-bundle BUNDLE BCM                 on any computer: every answer against the generator's manifests and
+                                                   the recorded ones; runs no program but bcm
 
 Exit codes: 0 all right, 1 a failure (each is named), 2 usage. Standard library only, Python 3.9 or newer, no root.
-The manifests are read, and the damage is made, by the modules of bcachefs-test-images: scripts/images/fetch.sh.
+The manifests are read by the modules of bcachefs-test-images, which scripts/images/fetch.sh gets.
 """
 
 import argparse
@@ -17,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import resource
 import shutil
 import signal
 import subprocess
@@ -26,10 +28,12 @@ import zlib
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
-GENERATOR = "/var/tmp/macbcachefs/test-images"  # scripts/lib.sh: IMAGES_REPO
+OURS = "/var/tmp/macbcachefs"  # scripts/lib.sh: OUT
+GENERATOR = OURS + "/test-images"  # scripts/lib.sh: IMAGES_REPO
+BTI = GENERATOR + "/bti"
 sys.path.insert(0, os.path.join(GENERATOR, "lib"))
 try:
-    from bti import hostile, manifest
+    from bti import manifest
     from bti.manifest import esc, unesc
 except ImportError:
     sys.exit("check.py: no bcachefs-test-images in %s; run scripts/images/fetch.sh" % GENERATOR)
@@ -40,7 +44,8 @@ IMAGE = "{image}"  # stands for a row's image files in a command
 LOST_FOUND = b"lost+found"  # the root's: format makes it, so no manifest has it
 SKIPPED = re.compile(rb"bcm-skipped(-\d+)?\.txt")  # the list of what an export left out
 LISTED = ("kind", "perm", "size", "mtime", "target")  # what a listing says of an entry
-NO_EXPORT = b"not on macOS yet"  # in bcm's usage text while export has no writer for macOS
+SPECIAL = "pcbs"  # the kinds an export leaves out, and counts
+SPECIAL_COUNT = re.compile(rb"\b(\d+) special files? ")
 
 # bcm's exit codes (crates/bcm-core/src/error.rs); any other is a crash
 OK, OPEN, NOT_FOUND, READ = 0, 4, 5, 6
@@ -52,7 +57,7 @@ REFUSED = {
     "future-major": (OPEN, b"Unsupported superblock version"),
     "unknown-incompat": (OPEN, b"incompatible feature bit 62"),
     "unknown-incompat-hi": (OPEN, b"incompatible feature bit 64"),
-    "clean-bit-cleared": (READ, b"inode 1:4096"),
+    "clean-bit-cleared": (READ, b"the image is damaged"),
     "scrypt-huge": (OPEN, b"scrypt parameters"),
 }
 # Changed copies that are read like the row they are made from, and what bcm says about them
@@ -66,6 +71,9 @@ LOCKED_CATS = 5  # of an encrypted row, where each open derives the key again
 MIN_SUPER_LINES = 20  # a shorter show-super of upstream's is an error message
 MAX_HANGS = 3  # rows; after that the rest is not asked: each would wait for the limit again
 MAX_SHOWN = 60  # failures printed
+MAX_FILE = 256 << 20  # bytes bcm may write to one file; the largest in any row has 7 MB
+MAX_SAID = 4 << 20  # bytes of bcm's messages that are read
+BLOCK = 1 << 20
 
 
 class Crash(Exception):
@@ -80,18 +88,31 @@ class BadBundle(Exception):
     """The bundle is damaged, incomplete, or not of the pinned generator."""
 
 
-Answer = collections.namedtuple("Answer", "code out err")
+Answer = collections.namedtuple("Answer", "code out err size sha256")  # out: None when only its size and hash count
 
 
 def tail(err, lines=6):
     return " | ".join(err.decode(errors="replace").splitlines()[-lines:])[-600:]
 
 
+def said(err):
+    err.seek(0)
+    return err.read(MAX_SAID)
+
+
+def limit_files():
+    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_FILE, MAX_FILE))
+
+
 def stacks(pid):
     """The stacks of the hung process @pid, where macOS's sample(1) gives them."""
     if not shutil.which("sample"):
         return ""
-    r = subprocess.run(["sample", str(pid), "2", "-mayDie"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        r = subprocess.run(["sample", str(pid), "2", "-mayDie"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=60)
+    except subprocess.TimeoutExpired:
+        return "\nsample(1) gave no stacks"
     return "\n" + r.stdout.decode(errors="replace")
 
 
@@ -100,25 +121,30 @@ class Reader:
     def __init__(self, program, limit):
         self.program, self.limit, self.asked = program, limit, 0
 
-    def ask(self, args, secret=b""):
-        """@secret on stdin, always a pipe: at a terminal bcm would wait for a passphrase."""
+    def ask(self, args, secret=b"", keep=True):
+        """@secret on stdin, always a pipe: at a terminal bcm would wait for a passphrase. The output goes through a
+        file, so that a wrong one of any length does no harm; without @keep only its size and hash are taken."""
         self.asked += 1
         shown = " ".join(os.fsdecode(a) for a in args)
-        p = subprocess.Popen([self.program, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, start_new_session=True)
-        try:
-            out, err = p.communicate(secret, self.limit)
-        except subprocess.TimeoutExpired:
-            where = stacks(p.pid)
-            os.killpg(p.pid, signal.SIGKILL)
-            _, err = p.communicate()
-            raise Hang("%s: no end within %d s: %s%s" % (shown, self.limit, tail(err), where)) from None
-        finally:
-            if p.poll() is None:
-                p.kill()
-        if p.returncode not in CLEAN:
-            raise Crash("%s: exit code %d: %s" % (shown, p.returncode, tail(err)))
-        return Answer(p.returncode, out, err)
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            p = subprocess.Popen([self.program, *args], stdin=subprocess.PIPE, stdout=out, stderr=err,
+                                 start_new_session=True, preexec_fn=limit_files)
+            try:
+                p.communicate(secret, self.limit)
+            except subprocess.TimeoutExpired:
+                where = stacks(p.pid)
+                raise Hang("%s: no end within %d s: %s%s" % (shown, self.limit, tail(said(err)), where)) from None
+            finally:
+                if p.poll() is None:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()
+            if p.returncode not in CLEAN:
+                raise Crash("%s: exit code %d: %s" % (shown, p.returncode, tail(said(err))))
+            size = out.seek(0, os.SEEK_END)
+            out.seek(0)
+            digest = sha256(out)
+            out.seek(0)
+            return Answer(p.returncode, out.read() if keep else None, said(err), size, digest)
 
 
 class Report:
@@ -195,19 +221,25 @@ def read_expected(path, kinds):
     return out
 
 
-def file_sha(path):
+def sha256(f):
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
+    for block in iter(lambda: f.read(BLOCK), b""):
+        h.update(block)
     return h.hexdigest()
+
+
+def file_sha(path):
+    with open(path, "rb") as f:
+        return sha256(f)
 
 
 class Bundle:
     """What `bti pack` wrote to @path, and the answers recorded there."""
     def __init__(self, path, recording):
         self.path, self.answers = path, {}
-        self.rows = self.load("index.json")["rows"]
+        self.rows = self.load("index.json").get("rows")
+        if not self.rows:
+            raise BadBundle("index.json names no rows")
         if not recording:
             recorded = self.load(ANSWERS)
             if recorded.get("schema") != SCHEMA:
@@ -230,7 +262,7 @@ class Bundle:
         entry = self.rows[self.rows[row]["base"] or row]
         text, committed = self.read(entry["manifest"]), os.path.join(GENERATOR, "manifests", entry["tree"])
         want = {".tsv": text, ".sha256": manifest.sha256_line(text)}
-        if not any(os.path.exists(committed + end) and self.read(committed + end) == what for end, what in want.items()):
+        if not any(os.path.exists(committed + e) and self.read(committed + e) == what for e, what in want.items()):
             raise BadBundle("%s is not the manifest of %s in bcachefs-test-images" % (entry["manifest"], entry["tree"]))
         return manifest.read_manifest(os.path.join(self.path, entry["manifest"]))
 
@@ -241,7 +273,7 @@ class Bundle:
             path = os.path.join(directory, image["name"])
             try:
                 with gzip.open(os.path.join(self.path, image["file"])) as src, open(path, "wb") as dst:
-                    shutil.copyfileobj(src, dst, 1 << 20)
+                    shutil.copyfileobj(src, dst, BLOCK)
             except (EOFError, zlib.error, gzip.BadGzipFile) as e:
                 raise BadBundle("%s: %s" % (image["file"], e)) from e
             if file_sha(path) != image["sha256"]:
@@ -259,7 +291,7 @@ class Bundle:
 def listed(text):
     """The output of `list -R` as a manifest without sha256."""
     out = {}
-    for line in text.decode("ascii").splitlines():
+    for line in text.decode("utf-8").split("\n")[:-1]:
         kind, perm, size, mtime, path = line.split(" ", 4)
         target = None
         if kind == "l":
@@ -288,9 +320,9 @@ def exported(directory):
     return entries, lists
 
 
-def names(said, path):
-    """Whether bcm's message @said names @path, escaped as in a listing or not."""
-    plain = re.sub(rb"\\x([0-9a-f]{2})|\\\\", lambda m: bytes([int(m[1], 16)]) if m[1] else b"\\", said)
+def names(text, path):
+    """Whether bcm's message @text names @path, escaped as in a listing or not."""
+    plain = re.sub(rb"\\x([0-9a-f]{2})|\\\\", lambda m: bytes([int(m[1], 16)]) if m[1] else b"\\", text)
     return b"/" + path in plain
 
 
@@ -320,19 +352,31 @@ def subvolumes(ops):
 
 
 class Row:
-    """The checks of one row; its images are in @directory. @upstream: upstream's program, when recording."""
-    def __init__(self, bundle, name, directory, reader, report, upstream=None):
+    """The checks of one row; its images are in @directory. @export: whether export is checked too. @upstream:
+    upstream's program, when recording."""
+    def __init__(self, bundle, name, directory, reader, report, export, upstream=None):
         self.bundle, self.name, self.directory = bundle, name, directory
         self.reader, self.report, self.upstream = reader, report, upstream
         self.entry, self.secret = bundle.rows[name], bundle.secret(name)
         self.flags = self.entry["flags"]
         self.images = bundle.unpack(name, directory)
         self.answers = bundle.answers.setdefault(name, {})
-        self.exports = not reader.no_export
+        self.exports = export
+        self.hashes = [image["sha256"] for image in self.entry["images"]]
+        self.listing = None  # what `list -R` gave, for the parts after it
 
-    def ask(self, *args, images=None, secret=None):
+    def ask(self, *args, images=None, secret=None, keep=True):
+        """bcm's answer. After every run, also a crashed one, each image file must have the hash it had before."""
         image = ":".join(images or self.images)
-        return self.reader.ask([image if a == IMAGE else a for a in args], self.secret if secret is None else secret)
+        try:
+            return self.reader.ask([image if a == IMAGE else a for a in args], self.secret if secret is None else secret,
+                                   keep)
+        finally:
+            after = [file_sha(path) for path in self.images]
+            for path, old, new in zip(self.images, self.hashes, after):
+                if new != old:
+                    self.report.fail("image changed", self.name, args[0], os.path.basename(path))
+            self.hashes = after
 
     def linux(self, question, answer):
         """The answer recorded on Linux; when recording, that is this @answer."""
@@ -351,16 +395,20 @@ class Row:
             self.differs(command, "exit %d" % answer.code, " instead of %d: %s" % (want, tail(answer.err)))
         return answer.code == want
 
-    def same(self, command, truth, got, fields, who="image"):
-        for line in manifest.diff(truth, got, fields, (who, "bcm")):
+    def same(self, command, truth, got, fields):
+        for line in manifest.diff(truth, got, fields, ("image", "bcm")):
             self.differs(command, line)
 
     def run(self):
-        """Every check, then whether the images are still the same."""
+        """Every check that fits the row."""
         if self.name in REFUSED:
             parts = [("refusal", self.refusal)]
         else:
             self.truth = self.bundle.truth(self.name)
+            if self.name in DAMAGED or any(f.startswith("fixture=") for f in self.flags):
+                # changed after format, which touched directories: only Linux knows their times
+                self.truth = {p: dict(e, mtime=manifest.UNKNOWN) if e["kind"] == "d" else e
+                              for p, e in self.truth.items()}
             parts = [("show-super", self.show_super), ("list", self.list), ("cat", self.cat)]
             if self.name not in DAMAGED:
                 parts.append(("subvolumes", self.subvolumes))
@@ -370,20 +418,15 @@ class Row:
                 parts.append(("passphrase", self.locked))
             if len(self.images) > 1:
                 parts.append(("one image", self.one_image))
-        try:
-            for command, check in parts:
-                try:
-                    check()
-                    self.report.complete(self.name, command)
-                except Crash as e:
-                    self.report.fail("crash", self.name, command, str(e))
-                except Hang as e:
-                    self.report.fail("hang", self.name, command, "%s; the rest of this row was not asked" % e)
-                    raise
-        finally:
-            for image, path in zip(self.entry["images"], self.images):
-                if file_sha(path) != image["sha256"]:
-                    self.report.fail("image changed", self.name, "sha256", image["name"])
+        for command, check in parts:
+            try:
+                check()
+                self.report.complete(self.name, command)
+            except Crash as e:
+                self.report.fail("crash", self.name, command, str(e))
+            except Hang as e:
+                self.report.fail("hang", self.name, command, "%s; the rest of this row was not asked" % e)
+                raise
 
     def show_super(self):
         """The text of upstream's program for each image file, but for its last part, which describes the host's
@@ -448,10 +491,10 @@ class Row:
     def cat(self):
         files = {p: e["sha256"] for p, e in self.truth.items() if e["kind"] == "f"}
         if "unclean" in self.flags:
-            files = dict.fromkeys(p for p, e in self.listing.items() if e["kind"] == "f")
+            files = dict.fromkeys(p for p, e in (self.listing or {}).items() if e["kind"] == "f")
         if self.name in DAMAGED:
             files = {p: s for p, s in files.items() if not below(p, DAMAGED[self.name])}
-            if self.ask("cat", IMAGE, esc(DAMAGED[self.name])).code == OK:
+            if self.ask("cat", IMAGE, esc(DAMAGED[self.name]), keep=False).code == OK:
                 self.differs("cat", "exit 0 for the damaged entry")
         for path in spread(sorted(files), LOCKED_CATS if self.secret else CATS):
             self.cat_one(path, files[path])
@@ -459,17 +502,16 @@ class Row:
                 name = path.decode()
                 for other in {name.upper(), name.lower()} - {name}:
                     self.cat_one(other.encode(), files[path])
-        a = self.ask("cat", IMAGE, "/no such/file")
-        if self.code("cat", a, NOT_FOUND) and a.out:
+        a = self.ask("cat", IMAGE, "/no such/file", keep=False)
+        if self.code("cat", a, NOT_FOUND) and a.size:
             self.differs("cat", "output for a file that is not there")
 
     def cat_one(self, path, want):
-        a = self.ask("cat", IMAGE, esc(path))
-        got = hashlib.sha256(a.out).hexdigest()
-        want = want or self.linux("cat " + esc(path), got)
-        if a.code != OK or got != want:
+        a = self.ask("cat", IMAGE, esc(path), keep=False)
+        want = want or self.linux("cat " + esc(path), a.sha256)
+        if a.code != OK or a.sha256 != want:
             self.differs("cat", "%s: other content" % esc(path), ": exit code %d, %d bytes: %s" % (
-                a.code, len(a.out), tail(a.err)))
+                a.code, a.size, tail(a.err)))
 
     def subvolumes(self):
         a = self.ask("subvolumes", IMAGE)
@@ -478,26 +520,36 @@ class Row:
             self.differs("subvolumes", "not those that were made", first_difference(want, a.out))
 
     def export(self):
+        """What an export wrote, against the manifest (docs/test-images.md); only with --export."""
+        if self.listing is None:
+            return self.differs("export", "not checked, as there is no listing to compare it with")
         out = os.path.join(self.directory, "export")
         a = self.ask("export", IMAGE, out)
         self.code("export", a, READ if self.name in DAMAGED else OK)
-        got, lists = exported(out)
+        try:
+            got, lists = exported(out)
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
         if "unclean" in self.flags:  # the entries as listed, the data as on Linux
             data = self.linux("export", {esc(p): e["sha256"] for p, e in got.items()})
             truth = {p: dict(e, sha256=data.get(esc(p), "none on Linux")) for p, e in self.listing.items()}
         else:
             truth, got = self.readable(got)
+            truth = {p: dict(e, mtime=self.listing[p]["mtime"]) if p in self.listing else e for p, e in truth.items()}
         truth = copied(truth)
         for path in sorted(p for p in truth if p not in got):
             if os.path.dirname(path) in truth and os.path.dirname(path) not in got:
                 continue  # its directory is missing, and said to be
             self.differs("export", "missing " + esc(path))
-            if not names(a.err + lists, path):
+            if truth[path]["kind"] not in SPECIAL and not names(a.err + lists, path):
                 self.report.fail("wrong answer", self.name, "export", "missing without a word: " + esc(path))
         there = {p: e for p, e in truth.items() if p in got}
         self.same("export", there, got, manifest.FIELDS)
+        special = sum(e["kind"] in SPECIAL for e in truth.values())
+        counted = sum(int(n) for n in SPECIAL_COUNT.findall(a.err))
+        if counted != special:
+            self.differs("export", "%d special files counted, not %d" % (counted, special))
         self.said("export", a.err + lists)
-        shutil.rmtree(out, ignore_errors=True)
 
     def locked(self):
         """Without the passphrase, or with a wrong one, nothing opens; no message holds the right one."""
@@ -541,64 +593,18 @@ def first_difference(want, got):
     return ": line %d is %s, not %s" % (n + 1, line(got), line(want))
 
 
-class Copies:
-    """The answers on damaged copies of a row's image, against those on the undamaged one: each command must end by
-    itself, exit 0 comes with the same answer, and an exported file has the right content under its own name."""
-    def __init__(self, row):
-        self.row, self.out = row, os.path.join(row.directory, "export")
-        self.commands = [["list", "-R", IMAGE], ["subvolumes", IMAGE]] + ([["export", IMAGE, self.out]] if row.exports else [])
-
-    def answer(self, args, images):
-        """The exit code, the output, and of an export the files with their content."""
-        a = self.row.ask(*args, images=images)
-        text = re.sub(rb"^(d \d+ \d+ )\S+( lost\+found)$", rb"\1-\2", a.out, flags=re.M)
-        files = exported(self.out)[0] if args[0] == "export" else {}
-        shutil.rmtree(self.out, ignore_errors=True)
-        return a.code, text, files
-
-    def run(self):
-        row = self.row
-        whole = [self.answer(args, row.images) for args in self.commands]
-        copy = os.path.join(row.directory, "copy.img")
-        first = self.row.images[0]
-        for name, how in hostile.listing(first, hostile.seed(row.name)):
-            hostile.mutate(first, copy, how)
-            before = file_sha(copy)
-            for args, right in zip(self.commands, whole):
-                try:
-                    a = self.answer(args, [copy] + row.images[1:])
-                except (Crash, Hang) as e:
-                    row.report.fail(type(e).__name__.lower(), row.name, "%s %s" % (name, args[0]), str(e))
-                    break
-                bad = [p for p, e in a[2].items() if p in right[2] and e["sha256"] != right[2][p]["sha256"]]
-                if a[0] in (OK, right[0]) and a != right:
-                    row.differs("%s %s" % (name, args[0]), "exit %d with another answer than the undamaged image" % a[0])
-                elif bad:
-                    row.differs("%s %s" % (name, args[0]), "exit %d, but wrong content in %s" % (a[0], esc(bad[0])))
-                if a[0] == OPEN:
-                    break  # the other commands open it the same way
-            if file_sha(copy) != before:
-                row.report.fail("image changed", row.name, name, "sha256")
-
-
-def check(options):
-    recording = options.command == "record"
+def check(options, upstream=None):
+    """Every row of the bundle; with @upstream, upstream's program, the answers are recorded in it."""
     with tempfile.TemporaryDirectory(prefix="images.") as work:
         report = Report(read_expected(os.path.join(HERE, "expected.tsv"), volume_kinds(work)))
-        bundle = Bundle(options.bundle, recording)
-        unknown = set(options.row) - set(bundle.rows)
+        bundle = Bundle(options.bundle, upstream is not None)
+        only = getattr(options, "row", [])
+        unknown = set(only) - set(bundle.rows)
         if unknown:
             raise BadBundle("no such row: %s" % ", ".join(sorted(unknown)))
-        chosen = [r for r in bundle.rows if not options.row or r in options.row]
-        if options.command == "damage":
-            chosen = [r for r in chosen if r not in REFUSED and r not in DAMAGED and r not in ACCEPTED]
+        chosen = [r for r in bundle.rows if not only or r in only]
         reader = Reader(os.path.abspath(options.bcm), options.limit)
         print("%s: %s" % (options.command, reader.ask(["version"]).out.decode().strip()), flush=True)
-        reader.no_export = NO_EXPORT in reader.ask(["help"]).out
-        if options.command != "damage":
-            if reader.no_export:
-                report.differs("*", "export", "not supported")
-            report.complete("*", "export")
         hung = 0
         for name in chosen:
             asked, failed = reader.asked, len(report.failures)
@@ -608,45 +614,82 @@ def check(options):
             directory = os.path.join(work, name)
             os.mkdir(directory)
             try:
-                row = Row(bundle, name, directory, reader, report, recording and os.path.abspath(options.bcachefs))
-                (Copies(row) if options.command == "damage" else row).run()
-            except (BadBundle, KeyError, OSError) as e:
-                report.fail("bundle" if not isinstance(e, OSError) else "wrong answer", name, "row", "%s: %s" % (
-                    type(e).__name__, e))
-            except Hang as e:
-                hung += 1
-                if options.command == "damage":
-                    report.fail("hang", name, "undamaged", str(e))
-            except Crash as e:
-                report.fail("crash", name, "undamaged", str(e))
+                Row(bundle, name, directory, reader, report, options.export, upstream).run()
+            except (BadBundle, KeyError) as e:
+                report.fail("bundle", name, "row", "%s: %s" % (type(e).__name__, e))
+            except OSError as e:
+                report.fail("wrong answer", name, "row", "%s: %s" % (type(e).__name__, e))
+            except Hang:
+                hung += 1  # Row.run has reported it
             shutil.rmtree(directory, ignore_errors=True)
             print("%-20s %s  %d runs of bcm" % (name, "ok  " if len(report.failures) == failed else "FAIL",
                                                 reader.asked - asked), flush=True)
         code = report.end()
-        if code == 0 and recording:
+        if code == 0 and upstream:
             with open(os.path.join(options.bundle, ANSWERS), "w", encoding="utf-8") as f:
                 json.dump({"schema": SCHEMA, "rows": bundle.answers}, f, indent=1, sort_keys=True)
         print("%s: %s: %d rows, %d runs of bcm%s" % (
             options.command, "FAILED" if code else "ok", len(chosen), reader.asked,
-            "; EXPORT WAS NOT CHECKED: bcm does not support it yet" if reader.no_export else ""))
+            "" if options.export else "; EXPORT WAS NOT CHECKED: --export does"))
         return code
+
+
+def bti(*args):
+    """Runs the generator; it names each row that fails."""
+    r = subprocess.run([sys.executable, "-I", BTI, *args], stdin=subprocess.DEVNULL)
+    if r.returncode:
+        raise BadBundle("bti %s: exit code %d" % (args[0], r.returncode))
+
+
+def make_bundle(options):
+    """The images built beside the bundle, packed into it, then checked, and the answers recorded."""
+    if not os.path.realpath(options.bundle).startswith(os.path.realpath(OURS) + "/"):
+        raise BadBundle("%s is not below %s, the only place this deletes in" % (options.bundle, OURS))
+    if os.path.exists(options.bundle):
+        raise BadBundle("%s is there already" % options.bundle)
+    engines = ["--bcachefs-bin", options.bcachefs]
+    for name, program in (("--fixture-bin", options.fixture_bin), ("--writer-bin", options.writer_bin)):
+        engines += [name, program] if program else []
+    wanted = [a for p in options.profile for a in ("--profile", p)] + [a for r in options.add_row for a in ("--row", r)]
+    build = options.bundle + ".build"
+    shutil.rmtree(build, ignore_errors=True)
+    try:
+        bti("build", "--out", build, *engines, *wanted)
+        bti("pack", "--from", build, "--out", options.bundle)
+    finally:
+        shutil.rmtree(build, ignore_errors=True)
+    return check(options, os.path.abspath(options.bcachefs))
+
+
+def keep_out_of_tmp():
+    """Temporary files go below our own folder (AGENTS.md rule 2.4), also without scripts/lib.sh."""
+    if not os.environ.get("TMPDIR"):
+        tempfile.tempdir = OURS + "/tmp"
+        os.makedirs(tempfile.tempdir, exist_ok=True)
 
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("check", "damage", "record"))
-    parser.add_argument("bundle")
-    parser.add_argument("bcm")
-    parser.add_argument("bcachefs", nargs="?", help="record only: upstream's program")
-    parser.add_argument("--row", action="append", default=[], help="only this row (repeatable)")
-    parser.add_argument("--limit", type=int, default=120, help="seconds one run of bcm may take (default: 120)")
+    commands = parser.add_subparsers(dest="command", required=True)
+    make = commands.add_parser("bundle", help="on Linux: build, pack, check and record")
+    make.add_argument("bundle", metavar="OUT", help="a folder that is not there yet")
+    make.add_argument("bcm")
+    make.add_argument("bcachefs", help="upstream's program")
+    make.add_argument("--profile", action="append", required=True, help="of bcachefs-test-images (repeatable)")
+    make.add_argument("--add-row", action="append", default=[], help="a row besides the profile's (repeatable)")
+    make.add_argument("--fixture-bin", help="bc-fixture, for snapshots and damaged rows")
+    make.add_argument("--writer-bin", help="for the lz4 and gzip rows")
+    test = commands.add_parser("check-bundle", help="compare with the recorded answers")
+    test.add_argument("bundle")
+    test.add_argument("bcm")
+    test.add_argument("--row", action="append", default=[], help="only this row (repeatable)")
+    for command in (make, test):
+        command.add_argument("--export", action="store_true", help="check export too")
+        command.add_argument("--limit", type=int, default=120, help="seconds one run of bcm may take (default: 120)")
     options = parser.parse_args(argv)
-    if (options.command == "record") != bool(options.bcachefs):
-        parser.error("BCACHEFS is needed by record, and only there")
-    if options.command == "record" and options.row:
-        parser.error("record takes every row")
+    keep_out_of_tmp()
     try:
-        return check(options)
+        return make_bundle(options) if options.command == "bundle" else check(options)
     except (BadBundle, Crash, Hang) as e:
         print("FAIL: %s" % e)
         return 1

@@ -33,6 +33,16 @@ GitHub's computers, `ci.yml` run 51669181983 at 0bc2e65, and 51669550224 (a test
 
 **Not proved:** a raw disk, a passphrase at a terminal, reading a bcachefs image, macOS 15 on Apple Silicon (that job was
 cancelled), the RCU stress test.
+## The check on real images (2026-12-25): NOT YET RUN with `bcm`
+In the Linux dev container, Python 3.13.5:
+- **`scripts/images/test-check.sh`:** exit 0, 11 tests. A stand-in for `bcm` that tells the truth passes on 13 rows, with
+  and without `--export`; each of 41 wrong answers and 17 wrong exports is found and named, and so are a hang, an
+  output without end, and bundles that are damaged, incomplete or of another generator.
+- **`check.py check-bundle` on the 22 rows of the small bundle:** exit 0, 384 runs, every image unchanged after each. The
+  images were made by `winbcachefs`'s `bcachefs` and read by its reader `bcw`, built at our pin 66f0d49, so this shows that
+  the check agrees with a right reader, and nothing about `bcm`. That reader's export fails it on the six readable rows
+  tried, as it should: it sets no modes and writes no links.
+**Not proved:** `bundle.sh`, `check.sh` and `libblkid.sh`'s build have not run; Python 3.9 and macOS have not been tried.
 
 ## Taking the sibling's changes to the reader (2026-12-24)
 

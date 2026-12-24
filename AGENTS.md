@@ -78,6 +78,9 @@ Siblings in the parent folder: `winbcachefs` and `androidbcachefs` (same engine,
 | Shell files with shellcheck, GitHub workflows with actionlint, `crates/` with rustfmt and clippy (Linux x86_64). clippy needs the clone and waits for the lock of heavy jobs | `scripts/lint.sh` |
 | The command-line reader: its unit tests on Linux; it and its tests compile for both Macs. Slow, so not in `check-all.sh` | `scripts/test-reader.sh` |
 | The tests of the engine library, its errno and its futex crate, and of the reader, linked and run natively on a Mac (macOS 14.4 or newer) | `scripts/test-macos.sh` |
+| The reader on real images, against the generator's manifests: makes the images and a bundle, on Linux only, with no device, mount or root ([test images](docs/test-images.md)). Slow | `scripts/images/bundle.sh small` |
+| The same checks on any computer, a Mac too, with a bundle made before | `scripts/images/check.sh BUNDLE` |
+| The tests of that check, with a stand-in for the reader that tells one lie at a time; Linux, after a change in `scripts/images/`. Takes minutes, so not in `check-all.sh` | `scripts/images/test-check.sh` |
 | The quick checks, the Linux build, the reader's tests and the Mac tests on GitHub's computers, for each push ([cloud jobs](docs/agents/cloud-jobs.md)) | `.github/workflows/ci.yml` |
 | On `main`: SonarCloud with clippy and coverage, known vulnerabilities and licences of the libraries, CodeQL | `.github/workflows/quality.yml` |
 
@@ -112,6 +115,7 @@ folders of rule 2.3. Everything else: decide, record it in `docs/agents/choices.
 | [ROADMAP.md](ROADMAP.md) | goals as checkable gates, in order | |
 | [docs/architecture.md](docs/architecture.md) | parts, boundaries, what is reused from where | 150 lines |
 | [docs/pitfalls.md](docs/pitfalls.md) | what broke or will break, cause and fix | |
+| [docs/test-images.md](docs/test-images.md) | how the reader is checked on real images: the rows, what is compared, the bundle | 150 lines |
 | [docs/works.md](docs/works.md) | what is proved, each with its command and machine | |
 | [docs/gaps.md](docs/gaps.md) | known shortfalls, numbered; numbers are never reused | |
 | [docs/contracts/](docs/contracts/README.md) | promises that change only by an owner decision | 150 lines each |

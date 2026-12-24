@@ -27,6 +27,9 @@ Engineering choices agents made on their own, dated, newest first, one or two li
   inode may be another folder's. A special file with a wrong entry is an error, not only one of a kind left out.
 - 2026-12-24: A read of a disk that failed since the open is damage (exit 6), also if another copy was good. What the
   superblock on the disk counted before is history.
+- 2026-12-25: For the test images Ubuntu's libblkid is replaced by a pinned one built from source, as `androidbcachefs`
+  does. `format --force` would skip the version check too, but it is an option for wiping, and the generator does not pass it.
+- 2026-12-25: The image check hashes every image after every single run of `bcm`, so a write is pinned to its command.
 - 2026-12-24: The reader is called `bcm` for now, after `winbcachefs`'s `bcw`; `scripts/import-reader.sh --name` changes it.
 - 2026-12-24: `crates/` is one workspace with one lockfile, at the engine's versions. clippy is in `lint.sh`, so the quick
   checks need the engine clone.

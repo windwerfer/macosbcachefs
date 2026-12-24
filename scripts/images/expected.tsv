@@ -5,7 +5,6 @@
 #   ignores-case   takes names that differ only in case for one (APFS, unless formatted otherwise)
 #   short-links    refuses a link target of 4095 bytes (macOS: 1023 at most)
 # WHEN	ROW	COMMAND	DIFFERENCE	REASON
-any	*	export	not supported	gap G10: export has no writer for macOS yet, so no export is checked anywhere
 any	v1.40-plain	export	missing special-fifo	a FIFO is not copied
 any	multi-2dev	export	missing special-fifo	a FIFO is not copied
 any	encrypted	export	missing special-fifo	a FIFO is not copied
