@@ -8,6 +8,7 @@ Engineering choices agents made on their own, dated, newest first, one or two li
 - 2026-12-24: Whether two names of an image are one in the target is not computed: when a create says "exists", device and
   inode tell whether this export made what is there. So the rules of each file system are its own business.
 - 2026-12-24: A link's target is one more thing a target can refuse; it counts as a refused name, exit code 7.
+- 2026-12-24: An image argument that is the path of something is taken whole, also with a `:` in it; only else is it a list.
 - 2026-12-24: The reader is called `bcm` for now, after `winbcachefs`'s `bcw`; `scripts/import-reader.sh --name` changes it.
 - 2026-12-24: `crates/` is one workspace with one lockfile, at the engine's versions. clippy is in `lint.sh`, so the quick
   checks need the engine clone.
