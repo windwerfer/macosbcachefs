@@ -33,6 +33,8 @@ pub struct Report<'a> {
     /// Files that nobody can tell to be good, and those of them that were kept.
     unverified: u64,
     unverified_parts: u64,
+    /// Directories of which only that is so.
+    unverified_folders: u64,
     unwritten: u64,
     /// Entries left out for their names.
     names: u64,
@@ -149,6 +151,7 @@ impl<'a> Report<'a> {
             parts: 0,
             unverified: 0,
             unverified_parts: 0,
+            unverified_folders: 0,
             unwritten: 0,
             names: 0,
             too_large: 0,
@@ -194,6 +197,14 @@ impl<'a> Report<'a> {
     pub fn unread_folder(&mut self, path: &str, why: impl Display) {
         self.folders += 1;
         self.unread(path, why);
+    }
+
+    /// What directory @path of the image is cannot be verified; it is made, with
+    /// what is in it.
+    pub fn unverified_folder(&mut self, path: &str, why: impl Display) {
+        self.unverified_folders += 1;
+        let nth = self.unverified_folders;
+        self.name("not verified", nth, path, why, UNVERIFIED);
     }
 
     /// @path of the image was not written to the host, or not whole.
@@ -268,6 +279,7 @@ impl<'a> Report<'a> {
             too_large: self.too_large,
             unverified: self.unverified,
             unverified_parts: self.unverified_parts,
+            unverified_folders: self.unverified_folders,
             damaged: self.unread - self.folders,
             parts: self.parts,
             folders: self.folders,
@@ -281,7 +293,10 @@ impl<'a> Report<'a> {
 
     /// Whether something of the image could not be read, or not be trusted.
     pub fn any_unread(&self) -> bool {
-        self.unread != 0 || self.unverified != 0 || self.too_large != 0
+        self.unread != 0
+            || self.unverified != 0
+            || self.unverified_folders != 0
+            || self.too_large != 0
     }
 
     /// What reading @path gave; an entry the image does not give is noted, for

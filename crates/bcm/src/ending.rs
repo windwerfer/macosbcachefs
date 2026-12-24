@@ -30,6 +30,8 @@ pub struct Ending {
     pub unverified: u64,
     /// Those of them that were kept.
     pub unverified_parts: u64,
+    /// Directories made whose inodes nobody can tell to be good.
+    pub unverified_folders: u64,
     /// Directories that could not be read to their end.
     pub folders: u64,
     /// What the target did not take, or not as it should.
@@ -53,8 +55,8 @@ type Kind = (u64, &'static str, &'static str);
 
 impl Ending {
     fn any_lost(&self) -> bool {
-        self.damaged + self.unverified + self.folders + self.unwritten + self.too_large + self.names
-            != 0
+        let read = self.damaged + self.unverified + self.unverified_folders + self.folders;
+        read + self.unwritten + self.too_large + self.names != 0
     }
 
     /// It in words, of an image in this @state. @why is what stopped it.
@@ -219,12 +221,17 @@ impl Ending {
         ]
     }
 
-    fn other_kinds(&self) -> [Kind; 3] {
+    fn other_kinds(&self) -> [Kind; 4] {
         [
             (
                 self.folders,
                 "folder that may hold more files than were found",
                 "folders that may hold more files than were found",
+            ),
+            (
+                self.unverified_folders,
+                "folder whose mode and time cannot be verified",
+                "folders whose mode and time cannot be verified",
             ),
             (
                 self.unwritten,

@@ -4,6 +4,8 @@ Engineering choices agents made on their own, dated, newest first, one or two li
 
 - 2026-12-25: `heavy.sh` limits each process to 6 GiB of memory of its own (`ulimit -d`), so that a job that grows too far
   fails and the computer stays usable. Mapped files are not counted: big images are read in blocks.
+- 2026-12-25: A folder whose own inode lies in a damaged node gets its mode and time all the same, and is named as not
+  verified: leaving them out would also lose those of many sound folders.
 - 2026-12-25: An entry and its inode that disagree on the kind are damage like a wrong entry, by the rule of the engine's
   `__check_dirent_target()`; an entry for a subvolume also has to lead to a folder.
 - 2026-12-24: `bcm export` keeps at most 32 directories open and opens the others again from the top; macOS allows 256 files.

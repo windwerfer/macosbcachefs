@@ -174,6 +174,8 @@ fn doubted_above(img: &dyn Tree, path: &[Vec<u8>], report: &mut Report<'_>) -> H
 const DOUBTFUL_NAMES: &str =
     "what the image says of the names in it is damaged: some may be missing";
 
+const MAY_BE_WRONG: &str = "the mode and the time of this folder may be wrong";
+
 /// The directory that holds @path.
 fn parent(path: &[u8]) -> &[u8] {
     let end = path.iter().rposition(|&b| b == b'/');
@@ -572,19 +574,25 @@ impl<'a> Export<'a> {
 
     /// Whether the names in directory @e can be trusted, for what is below it.
     fn names_of(&mut self, e: &Entry, report: &mut Report<'_>) {
+        let path = below(self.at, &e.path);
         let above = self.doubted.contains(parent(&e.path));
+        let evidence = self.img.evidence((e.inum, &e.inode));
         // a file's inode can say that it is a directory: an empty one then
-        let file = || {
-            let empty = self.img.readdir(e.inum, &e.inode).0.is_empty();
-            empty && self.img.evidence((e.inum, &e.inode)).of_the_inode()
-        };
-        let entry = e.entry.reasons(self.lost().damaged()).join("; ");
+        let file = || evidence.of_the_inode() && self.img.readdir(e.inum, &e.inode).0.is_empty();
+        let damaged = self.lost().damaged();
+        let entry = e.entry.reasons(damaged).join("; ");
         if !above && !entry.is_empty() {
-            report.unread_folder(&below(self.at, &e.path), entry);
+            report.unread_folder(&path, entry);
         } else if !above && (self.img.doubtful_names(e.inum) || file()) {
-            report.unread_folder(&below(self.at, &e.path), DOUBTFUL_NAMES);
-        } else if !above {
-            return;
+            report.unread_folder(&path, DOUBTFUL_NAMES);
+        } else {
+            if entry.is_empty() && evidence.index.as_deref() == Some("inodes") {
+                let why = evidence.reasons(damaged).join("; ");
+                report.unverified_folder(&path, format_args!("{why}; {MAY_BE_WRONG}"));
+            }
+            if !above {
+                return;
+            }
         }
         self.doubted.insert(e.path.clone());
     }
@@ -1432,6 +1440,36 @@ mod tests {
             let named = |l: &String| l.starts_with(&line) && l.contains("disagree on what it is");
             assert!(list(&to).iter().any(named), "{said}");
         }
+    }
+
+    #[test]
+    fn a_folder_whose_inode_cannot_be_verified_is_made_and_named() {
+        let to = Scratch::new("folder-inode");
+        let img = TestTree::new()
+            .dir("d")
+            .perm("d", 0o750)
+            .unverified("d")
+            .file("d/f", b"1")
+            .dir("e")
+            .file("e/f", b"1");
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(to.holds(), ["bcm-skipped.txt", "d/", "d/f", "e/", "e/f"]);
+        assert_eq!(attributes(&to, "d"), (0o750, 1));
+        assert_eq!(
+            list(&to),
+            [format!(
+                "not verified: /d: the index that leads to it is damaged (inodes); {MAY_BE_WRONG}"
+            )]
+        );
+        assert!(
+            said.contains(
+                "\n  2 files copied\n  \
+             1 folder whose mode and time cannot be verified\n  (list: bcm-skipped.txt)\n"
+            ),
+            "{said}"
+        );
+        assert!(!said.contains("--rescue"), "{said}");
     }
 
     #[test]
