@@ -76,9 +76,15 @@ pub fn settle() {
 }
 
 /// The member files of @image: one path, or several joined as in PATH (`;`
-/// on Windows, `:` elsewhere), for a filesystem on more than one image file.
+/// on Windows, `:` elsewhere), for a filesystem on more than one image file. If
+/// all of @image is the path of something, it is that one: a name can have a `:`.
 fn devices(image: &Path) -> Result<Vec<CString>> {
-    let devs = std::env::split_paths(image)
+    let paths: Vec<_> = match image.exists() {
+        true => vec![image.to_owned()],
+        false => std::env::split_paths(image).collect(),
+    };
+    let devs = paths
+        .into_iter()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| {
             check_readable(&p)?;
@@ -691,6 +697,15 @@ mod tests {
     #[test]
     fn one_image_is_one_member() {
         let a = scratch("one");
+        let devs = devices(&a).unwrap();
+        assert_eq!(devs, [CString::new(a.to_str().unwrap()).unwrap()]);
+        std::fs::remove_file(a).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_image_with_the_separator_in_its_name_is_one_member() {
+        let a = scratch("12:30.img");
         let devs = devices(&a).unwrap();
         assert_eq!(devs, [CString::new(a.to_str().unwrap()).unwrap()]);
         std::fs::remove_file(a).unwrap();
