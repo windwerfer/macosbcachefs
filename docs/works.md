@@ -2,7 +2,24 @@
 
 Only what ran, with command, machine and date.
 
-## The errno table (2026-12-24): NOT YET BUILT with the engine
+
+## The macOS layer runs on real Macs (2026-12-24)
+
+GitHub's computers, `ci.yml` run 51669181983 at 0bc2e65, and 51669550224 (a test branch with the same `patches/`), Rust
+1.100.0, debug builds, linked with Apple's linker:
+
+- **`scripts/test-macos.sh`** on macOS 15.8.3, Intel: exit 0; errno 5 tests passed, futex 8, engine library 158, none failed
+  or ignored. On macOS 26, Intel: the job passed.
+- **macOS 26.7.3, Apple Silicon:** the same three programs, 5, 8 and 158 passed. The job itself failed later, in tests of
+  the reader that is not on `main` yet.
+- **`scripts/build-linux.sh`** on Ubuntu 24.04: exit 0; errno 4, futex 8, engine library 162, `bcachefs` binary 58,
+  documentation tests 7.
+- This covers `patches/0001` to `0014`: the futex, clocks, RCU, start-up constructor, reads of image files, error numbers.
+
+**Not proved:** a raw disk, a passphrase at a terminal, reading a bcachefs image, macOS 15 on Apple Silicon (that job was
+cancelled), the RCU stress test.
+
+## The errno table (2026-12-24): built and run since, see above with the engine
 
 In the Linux dev container, Rust 1.100.0, `patches/0014`: the table's four portable tests pass, compiled with a bare
 `rustc` against Linux's numbers from `linux-raw-sys`. `scripts/build-macos.sh` and `scripts/build-linux.sh` have not run

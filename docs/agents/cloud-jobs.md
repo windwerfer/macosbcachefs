@@ -40,7 +40,7 @@ Its last line gives the `PATH` for later jobs. `scripts/build-macos.sh` and `scr
 
 ## Giving it a job
 
-- Only pushed code; unfinished work goes on a `test/` branch. It never pushes and gets no login, no secrets, no
+- Only pushed code; unfinished work goes on a `cloud/` branch, which starts no workflow on GitHub. It never pushes and gets no login, no secrets, no
   private data and no account names.
 - One job per task: the full commit, the exact commands in order, what to do after a failure (as a rule: run the
   rest too, each by itself), and the report wanted.
