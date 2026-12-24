@@ -21,3 +21,5 @@ One short entry per finished piece of work, append-only, oldest first.
   build checks against `libc` (`patches/0014`, [G2](../gaps.md)); what was built is in [works](../works.md).
 - 2026-12-24, foundation: GitHub workflow, `scripts/test-macos.sh`, `scripts/cloud-setup.sh` ([cloud jobs](cloud-jobs.md)).
   The set-up was tried in an Ubuntu 24.04 folder; nothing has run on GitHub or a Mac yet.
+- 2026-12-24, goal 2: `winbcachefs`'s reader imported as `bcm`, with a script that merges later changes, lints,
+  `scripts/test-reader.sh` and CI jobs.

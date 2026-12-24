@@ -2,6 +2,9 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-24: The reader is called `bcm` for now, after `winbcachefs`'s `bcw`; `scripts/import-reader.sh --name` changes it.
+- 2026-12-24: `crates/` is one workspace with one lockfile, at the engine's versions. clippy is in `lint.sh`, so the quick
+  checks need the engine clone.
 - 2026-12-24: The Mac tests run one at a time under a time limit, so that a hang or a crash has a name; Linux runs them
   in parallel.
 - 2026-12-24: `heavy.sh` goes on without `ionice`: some containers have no disk priorities.
