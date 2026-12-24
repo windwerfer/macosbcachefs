@@ -1,8 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# On a Mac: builds the tests of the engine library, its errno and its futex crate for this Mac's processor, links them
-# with Apple's linker and runs them. One test at a time, so that the last name printed is the test that hung or
-# crashed. Takes the clone as it is, uncommitted changes included. Works with macOS's own bash 3.2.
+# On a Mac: builds the tests of the engine library, its errno and its futex crate, and those of the command-line reader
+# in crates/, for this Mac's processor, links them with Apple's linker and runs them, the reader's also when the
+# engine's failed. One test at a time, so that the last name printed is the test that hung or
+# crashed. Takes clone and crates/ as they are, uncommitted changes included. Works with macOS's own bash 3.2.
 # usage: scripts/test-macos.sh
 #        (TEST_LIMIT: the seconds one test program may take, 900 by default)
 #        scripts/test-macos.sh --watch PROGRAM [ARG...]   for cargo: runs one test program within TEST_LIMIT
@@ -76,10 +77,20 @@ command -v cargo > /dev/null || die "no cargo; install Rust with rustup (https:/
 export CARGO_TARGET_DIR=$OUT/target-macos
 export MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN
 
-# The toolchain is the one rust-toolchain.toml names: the clone lies below it.
-cd "$ENGINE"
+# run_tests DIR ARG...: the tests that ARG... selects in the workspace DIR, each program watched.
+run_tests() {
+  local dir=$1
+  shift
+  (cd "$dir" && cargo test --locked --no-fail-fast "$@" --target "$target" \
+    --config "target.$target.runner=['$ROOT/scripts/test-macos.sh', '--watch']" -- --test-threads=1)
+}
+
+# The toolchain is the one rust-toolchain.toml names: both workspaces lie below it.
+cd "$ROOT"
 target=$(rustc -vV | sed -n 's/^host: //p')
 echo "test-macos: macOS $macos on $(uname -m), SDK $sdk, $(rustc -V) for $target"
-cargo test --locked --no-fail-fast --lib -p bcachefs-errno -p bcachefs-futex -p bcachefs-kernel --target "$target" \
-  --config "target.$target.runner=['$ROOT/scripts/test-macos.sh', '--watch']" -- --test-threads=1
-echo "test-macos: ok: linked and tested $(engine_git describe --always --dirty) on macOS $macos, $target"
+failed=
+run_tests "$ENGINE" --lib -p bcachefs-errno -p bcachefs-futex -p bcachefs-kernel || failed="the engine's tests"
+run_tests "$ROOT/crates" --workspace --lib --test '*' || failed="${failed:+$failed and }the reader's tests"
+[[ -z "$failed" ]] || die "FAILED: $failed"
+echo "test-macos: ok: linked and tested $(engine_git describe --always --dirty) and crates/ on macOS $macos, $target"

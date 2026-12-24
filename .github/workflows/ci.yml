@@ -21,11 +21,16 @@ jobs:
   checks:
     name: Quick checks (check-all.sh)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # docs-check.sh reads every commit message
+      # clippy compiles the engine
+      - uses: ./.github/actions/engine
+        with:
+          target-dir: target-reader
+          workspace: crates
       - run: scripts/check-all.sh
 
   linux:
@@ -34,21 +39,29 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install packages
-        run: |
-          sudo apt-get update
-          xargs -a scripts/apt-packages.txt sudo apt-get install -y --no-install-recommends
       - uses: ./.github/actions/engine
         with:
           target-dir: target-linux
       - run: scripts/build-linux.sh
 
+  reader:
+    name: Reader on Linux, tests, and compiled for both Macs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/engine
+        with:
+          target-dir: target-reader
+          workspace: crates
+      - run: scripts/test-reader.sh
+
   # Real links with Apple's linker and real runs. Apple Silicon: macos-15, macos-26.
   macos:
-    name: Engine on ${{ matrix.os }}, link and tests
+    name: Engine and reader on ${{ matrix.os }}, link and tests
     runs-on: ${{ matrix.os }}
-    # Above the three test programs' own limit (test-macos.sh), so that a hang is reported by name first.
-    timeout-minutes: 75
+    # Above the six test programs' own limit (test-macos.sh), so that a hang is reported by name first.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:

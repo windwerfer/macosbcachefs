@@ -10,7 +10,8 @@ gives it. Not for them: a real device, small edits, the quick checks before a co
 
 - the quick checks (`scripts/check-all.sh`);
 - the engine on Linux with upstream's tests (`scripts/build-linux.sh`);
-- the engine's tests on macOS 15 and 26, Apple Silicon and Intel each, linked with Apple's linker
+- the reader's unit tests on Linux, and the reader compiled for both Macs (`scripts/test-reader.sh`);
+- the engine's and the reader's tests on macOS 15 and 26, Apple Silicon and Intel each, linked with Apple's linker
   (`scripts/test-macos.sh`). These are the only machines with Apple Silicon we have.
 
 A macOS test program that takes longer than its limit is stopped. The log then names the test and, where `sample`
@@ -32,7 +33,8 @@ COMMIT, installs the packages and the pinned Rust, builds the engine clone and p
 If the patches or the pin differ between two commits, `apply-patches.sh` stops it: look for work worth keeping in
 `bcachefs-tools/` there, remove that folder, run it again.
 
-Its last line gives the `PATH` for later jobs. `scripts/build-macos.sh` and `scripts/build-linux.sh` run there as they are.
+Its last line gives the `PATH` for later jobs. `scripts/build-macos.sh`, `scripts/build-linux.sh`,
+`scripts/test-reader.sh` and `scripts/check-all.sh` run there as they are.
 
 ## Giving it a job
 
