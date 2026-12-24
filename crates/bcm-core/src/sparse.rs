@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 //! A file written sparse: a block of zeroes is skipped over instead of
-//! written, and the length is set at the end, so a hole in the image stays a
-//! hole where the host filesystem has them (Linux). On Windows the skipped
-//! range reads back as zeroes but is allocated: NTFS makes a file sparse only
-//! through FSCTL_SET_SPARSE, which takes FFI this crate does not use.
+//! written, and the length is set at the end, so a hole in the image can stay a
+//! hole. The skipped range reads back as zeroes everywhere; whether it takes no
+//! space is up to the host's file system.
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
@@ -50,7 +49,7 @@ mod tests {
     }
 
     #[test]
-    fn content_is_exact_and_zero_blocks_are_holes() {
+    fn content_is_exact() {
         let path = scratch("a");
         let mut want = vec![0u8; 64 * BLOCK + 100];
         want[5] = 1;
@@ -61,15 +60,27 @@ mod tests {
         }
         drop(f.finish().unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), want);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let allocated = std::fs::metadata(&path).unwrap().blocks() * 512;
-            assert!(
-                allocated < want.len() as u64 / 4,
-                "{allocated} bytes allocated"
-            );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// How much space a hole takes is up to the file system, so what is under the
+    /// blocks shows here that nothing was written to them.
+    #[test]
+    fn blocks_of_zeroes_are_not_written() {
+        let path = scratch("skipped");
+        std::fs::write(&path, vec![0xff; 5 * BLOCK]).unwrap();
+        let mut data = vec![0; 5 * BLOCK];
+        data[5] = 1;
+        data[3 * BLOCK + 7] = 2;
+        let file = std::fs::OpenOptions::new().write(true).open(&path);
+        let mut f = SparseFile::new(file.unwrap());
+        f.write(&data).unwrap();
+        drop(f.finish().unwrap());
+        let mut want = data;
+        for hole in [1, 2, 4] {
+            want[hole * BLOCK..][..BLOCK].fill(0xff);
         }
+        assert!(std::fs::read(&path).unwrap() == want);
         std::fs::remove_file(&path).unwrap();
     }
 
