@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 22 Dec 2026 13:45:35 +0100
+Subject: [PATCH] sb/members: a first bucket past the last is no buckets
+
+validate_member() took first_bucket from nbuckets wrapping, as C did, so
+a member with its first bucket past its last had close to 2^64 usable
+buckets and passed. buckets_alloc() then takes the one from the other
+again, which panics with overflow checks and wraps without.
+
+The subtraction saturates now: such a member has no buckets, too few,
+and the superblock is refused as for any member with too few.
+
+Taken from winbcachefs commit ae7ec541e9b1,
+patches/0006-sb-members-a-first-bucket-past-the-last-is-no-bucket.patch.
+---
+ fs/sb/members.rs | 22 ++++++++++++++++++++--
+ 1 file changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/fs/sb/members.rs b/fs/sb/members.rs
+index 6dc07e19c3786f1a8dcc50ac4c45e315cfe984f4..805166ca7ee8aedf96afeedbf5a962b38f3911f5 100644
+--- a/fs/sb/members.rs
++++ b/fs/sb/members.rs
+@@ -370,8 +370,7 @@ fn validate_member(err: &mut Printbuf, m: &Member, sb: &Sb<Unvalidated>, i: u32)
+     sb_err_on!(err, nbuckets > Member::NBUCKETS_MAX.into(), invalid_sb_members,
+                "device {i}: too many buckets (got {nbuckets}, max {})", Member::NBUCKETS_MAX)?;
+ 
+-    // wrapping, as C's: a first_bucket past nbuckets isn't caught here
+-    let usable = nbuckets.wrapping_sub(m.first_bucket.get().into());
++    let usable = nbuckets.saturating_sub(m.first_bucket.get().into());
+     sb_err_on!(err, usable < Member::MIN_NBUCKETS.into(), invalid_sb_members,
+                "device {i}: not enough buckets (got {usable}, min {})", Member::MIN_NBUCKETS)?;
+ 
+@@ -1647,6 +1646,25 @@ mod tests {
+         }
+     }
+ 
++    /// A member whose first bucket is past its last has no buckets, not close
++    /// to 2^64 of them.
++    #[test]
++    fn member_first_bucket_past_nbuckets() {
++        let sb = new_sb(1);
++        let mut m = zeroed::<Member>();
++        let mut ok = |nbuckets: u64, first_bucket: u16| {
++            m.nbuckets = nbuckets.into();
++            m.first_bucket = first_bucket.into();
++            validate_member(&mut Printbuf::new(), &m, sb.sb().as_unvalidated(), 0).is_ok()
++        };
++
++        let min = u64::from(Member::MIN_NBUCKETS);
++        assert!(ok(min + 1, 1));
++        assert!(!ok(min, 1));
++        assert!(!ok(min, min as u16 + 1));
++        assert!(!ok(min, u16::MAX));
++    }
++
+     /// members_v1's to_text counts its members by its own stride: C's used
+     /// Member's, so printed a few and said nr_devices didn't match.
+     #[test]

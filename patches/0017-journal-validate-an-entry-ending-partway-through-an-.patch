@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 22 Dec 2026 13:45:36 +0100
+Subject: [PATCH] journal/validate: an entry ending partway through an element
+ is a bad size
+
+A dev_usage entry's size was only checked to be at least its header's.
+One whose last data type isn't all there passed, and then couldn't be
+read as its type: arm() panicked on "its size, checked".
+
+C rounded the number of data types down, and read such an entry. It is
+refused with an error now, as any entry with a bad size: its counters
+are long in the accounting btree, and what passes validation can then be
+read as its type.
+
+Taken from winbcachefs commit ae7ec541e9b1,
+patches/0008-journal-validate-an-entry-ending-partway-through-an-.patch.
+---
+ fs/journal/validate.rs |  4 +++-
+ src/wrappers/fs.rs     | 10 ++++++++++
+ 2 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/fs/journal/validate.rs b/fs/journal/validate.rs
+index b38e4bae31775dce7c2eb16c83251cf4ebee905e..e07b85adc36d1386451509b61954f23f224f3b3c 100644
+--- a/fs/journal/validate.rs
++++ b/fs/journal/validate.rs
+@@ -333,7 +333,9 @@ fn entry_validate<A: EntryOps + ?Sized>(ctx: &Ctx<'_>, e: &mut [u8]) -> Result<(
+     let bad = match A::SIZE {
+         Size::Any          => None,
+         Size::Exactly(err) => (len != A::MIN_LEN).then_some((err, "")),
+-        Size::AtLeast(err) => (len < A::MIN_LEN).then_some((err, "at least ")),
++        Size::AtLeast(err) if len < A::MIN_LEN => Some((err, "at least ")),
++        /* one that ends partway through an element can't be read as its type: */
++        Size::AtLeast(err) => (A::whole_len(len) != Some(len)).then_some((err, "whole elements past ")),
+     };
+     if let Some((err, at_least)) = bad {
+         ctx.err(err, &message!("bad size {len}, expected {at_least}{}", A::MIN_LEN))?;
+diff --git a/src/wrappers/fs.rs b/src/wrappers/fs.rs
+index 0575afc47b97044b9e89482b423024a23799c595..355b94ec12fa830b984bb6eea5edb72e85fda05a 100644
+--- a/src/wrappers/fs.rs
++++ b/src/wrappers/fs.rs
+@@ -325,4 +325,14 @@ mod tests {
+             assert!(fs.btree_lost_data(Btree(BTREE_ID_NR_MAX)), "id {id}");
+         }
+     }
++
++    /// A device usage entry that ends partway through a data type's.
++    #[test]
++    fn journal_dev_usage_partial() {
++        open_alloc_keys_damaged("dev-usage", |h, data| {
++            assert!((data.len() - 24) % 24 != 0, "{} bytes", data.len());
++            h.type_ = JsetEntryType::dev_usage.0 as u8;
++            data[..8].fill(0);
++        });
++    }
+ }

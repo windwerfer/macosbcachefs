@@ -19,6 +19,14 @@ GitHub's computers, `ci.yml` run 51669181983 at 0bc2e65, and 51669550224 (a test
 **Not proved:** a raw disk, a passphrase at a terminal, reading a bcachefs image, macOS 15 on Apple Silicon (that job was
 cancelled), the RCU stress test.
 
+## The fixes for damaged images (2026-12-24): NOT YET BUILT
+
+In the Linux dev container, pin 66f0d49, `patches/0004` in its new form and `0015` to `0023`, taken from the siblings
+(origin in each patch):
+
+- **They apply:** 23 patches; a second `scripts/apply-patches.sh` says "already applied", and an export changes nothing.
+- **Not run:** `scripts/build-linux.sh` and `scripts/build-macos.sh` wait for the shared lock.
+
 ## The errno table (2026-12-24): built and run since, see above with the engine
 
 In the Linux dev container, Rust 1.100.0, `patches/0014`: the table's four portable tests pass, compiled with a bare
