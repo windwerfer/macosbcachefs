@@ -154,6 +154,11 @@ pub struct Entry {
 
 /// The entry @e, at @path, of directory @dir.
 fn child(img: &dyn Tree, (dir, dir_u): File<'_>, e: &Listed, path: Vec<u8>) -> Result<Entry> {
+    // @path would be that of something else
+    if e.name.is_empty() || e.name.contains(&b'/') {
+        let why = "its name is empty or has a `/` in it: the image is damaged";
+        return Err(Error::new(Class::Read, why));
+    }
     let inum = img
         .lookup(dir, dir_u, &e.name)?
         .ok_or_else(|| Error::new(Class::Read, "listed but not found"))?;

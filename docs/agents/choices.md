@@ -4,6 +4,10 @@ Engineering choices agents made on their own, dated, newest first, one or two li
 
 - 2026-12-25: `heavy.sh` limits each process to 6 GiB of memory of its own (`ulimit -d`), so that a job that grows too far
   fails and the computer stays usable. Mapped files are not counted: big images are read in blocks.
+- 2026-12-24: `bcm export` keeps at most 32 directories open and opens the others again from the top; macOS allows 256 files.
+- 2026-12-24: Whether two names of an image are one in the target is not computed: when a create says "exists", device and
+  inode tell whether this export made what is there. So the rules of each file system are its own business.
+- 2026-12-24: A link's target is one more thing a target can refuse; it counts as a refused name, exit code 7.
 - 2026-12-24: The reader is called `bcm` for now, after `winbcachefs`'s `bcw`; `scripts/import-reader.sh --name` changes it.
 - 2026-12-24: `crates/` is one workspace with one lockfile, at the engine's versions. clippy is in `lint.sh`, so the quick
   checks need the engine clone.
