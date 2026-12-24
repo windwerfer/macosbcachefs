@@ -10,6 +10,8 @@ mkdir -p "$TMPDIR"
 # The engine clone and its one working branch.
 ENGINE=$ROOT/bcachefs-tools
 ENGINE_BRANCH=macos
+# Our own clone of bcachefs-test-images, always at the pin in TEST_IMAGES (scripts/images/fetch.sh).
+IMAGES_REPO=$OUT/test-images
 # The oldest macOS that has the futex calls we use (docs/pitfalls.md).
 MACOS_MIN=14.4
 
@@ -18,13 +20,16 @@ export GIT_CEILING_DIRECTORIES=$ROOT
 
 die() { echo "$(basename "$0" .sh): $*" >&2; exit 1; }
 
-# upstream_field sha|url: that field of the pin in UPSTREAM; fails when it is missing.
-upstream_field() {
+# pin_field FILE sha|url: that field of the pin in FILE (UPSTREAM, TEST_IMAGES); fails when it is missing.
+pin_field() {
   local value
-  value=$(sed -n "s/^$1=//p" "$ROOT/UPSTREAM")
-  [[ -n "$value" ]] || die "UPSTREAM needs $1="
+  value=$(sed -n "s/^$2=//p" "$ROOT/$1")
+  [[ -n "$value" ]] || die "$1 needs $2="
   printf '%s\n' "$value"
 }
+
+# upstream_field sha|url: that field of the engine's pin.
+upstream_field() { pin_field UPSTREAM "$1"; }
 
 # engine_git ARG...: git in the clone, without the user's own settings, which could change what a
 # patch looks like (diff.*, format.*) or how it is applied (am.*).
@@ -70,4 +75,23 @@ fetch_tool() {
   # The archive's owners would count for root, and may not exist in a container.
   tar xf "$file" --no-same-owner -C "$dir.tmp" --strip-components="${4:-1}"
   mv "$dir.tmp" "$dir"
+}
+
+# build_reader: builds bcm for this computer where test-reader.sh and test-macos.sh build it too, and sets BCM to it.
+build_reader() {
+  local target profile_dir
+  [[ -f "$ENGINE/Cargo.toml" ]] || die "no engine in $ENGINE; run scripts/apply-patches.sh"
+  export MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN
+  if [[ "$(uname -s)" = Darwin ]]; then
+    target=$(cd "$ROOT" && rustc -vV | sed -n 's/^host: //p')
+    export CARGO_TARGET_DIR=$OUT/target-macos
+    profile_dir=$CARGO_TARGET_DIR/$target/debug
+    (cd "$ROOT/crates" && cargo build --locked -p bcm --target "$target")
+  else
+    export CARGO_TARGET_DIR=$OUT/target-reader
+    profile_dir=$CARGO_TARGET_DIR/debug
+    (cd "$ROOT/crates" && cargo build --locked -p bcm)
+  fi
+  BCM=$profile_dir/bcm
+  [[ -x "$BCM" ]] || die "cargo built no $BCM"
 }
