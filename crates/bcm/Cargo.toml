@@ -1,0 +1,49 @@
+# The macosbcachefs image reader. Not a member of the root workspace: it links
+# bcachefs's fs/ from bcachefs-tools/, which exists only after
+# scripts/apply-patches.sh, so the root workspace (xtask, bcm-core) builds and
+# tests without it. Its logic that needs no filesystem is bcm-core's.
+[package]
+name = "bcm"
+version = "0.1.0"
+description = "macosbcachefs image reader: show-super, list, cat and export on a bcachefs image file, read-only"
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-2.0-only"
+repository = "https://github.com/windwerfer/macosbcachefs"
+publish = false
+
+[workspace]
+
+[dependencies]
+bcachefs-kernel = { path = "../../bcachefs-tools/fs" }
+bcm-core = { path = "../bcm-core" }
+zeroize = "1"
+
+# As bcachefs-tools' own workspace has it: funty 2.0, bitvec's, from upstream's fork.
+[patch.crates-io]
+funty = { git = "https://github.com/koverstreet/ferrilab.git", branch = "funty-2" }
+
+# As bcachefs-tools': a panic in fs/ is not to be caught and carried on from.
+[profile.release]
+panic = "abort"
+
+# A passphrase's key takes scrypt 2^21 block mixes: many seconds unoptimised,
+# and the corpus checks unlock once per command.
+[profile.dev.package]
+scrypt = { opt-level = 3 }
+salsa20 = { opt-level = 3 }
+
+# The root workspace's lints (Cargo.toml there), which a crate outside it
+# cannot inherit.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+too_many_lines = "warn"
+too_many_arguments = "deny"
