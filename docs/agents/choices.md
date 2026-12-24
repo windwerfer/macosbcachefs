@@ -2,8 +2,6 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
-- 2026-12-25: `heavy.sh` limits each process to 6 GiB of memory of its own (`ulimit -d`), so that a job that grows too far
-  fails and the computer stays usable. Mapped files are not counted: big images are read in blocks.
 - 2026-12-25: A folder whose own inode lies in a damaged node gets its mode and time all the same, and is named as not
   verified: leaving them out would also lose those of many sound folders.
 - 2026-12-25: An entry and its inode that disagree on the kind are damage like a wrong entry, by the rule of the engine's
@@ -33,6 +31,8 @@ Engineering choices agents made on their own, dated, newest first, one or two li
 - 2026-12-24: The reader is called `bcm` for now, after `winbcachefs`'s `bcw`; `scripts/import-reader.sh --name` changes it.
 - 2026-12-24: `crates/` is one workspace with one lockfile, at the engine's versions. clippy is in `lint.sh`, so the quick
   checks need the engine clone.
+- 2026-12-25: `heavy.sh` kills a process that uses more than 6 GiB of memory of its own, so that the computer stays usable.
+  Not `ulimit -d`: it counts what is reserved, and the engine reserves 256 MiB for each thread, so `bcachefs format` died.
 - 2026-12-24: The Mac tests run one at a time under a time limit, so that a hang or a crash has a name; Linux runs them
   in parallel.
 - 2026-12-24: `heavy.sh` goes on without `ionice`: some containers have no disk priorities.
