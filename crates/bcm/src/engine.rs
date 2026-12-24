@@ -1,0 +1,730 @@
+// SPDX-License-Identifier: GPL-2.0
+//! The image, through bcachefs's own `fs/`: opened read-only and without
+//! changes (no write is ever issued, the journal replays in memory), as
+//! upstream's `list` and `fusemount` open one. Names are bytes throughout.
+
+use crate::damage::{Damage, Watch, devices_given, missing_devices};
+use crate::doubt::{Doubt, Evidence, Extent, Extents, Said};
+use crate::walk::{File, Listed, Tree, host_shown};
+use crate::{host, origin, unlock};
+use bcachefs_kernel::btree::bkey::{BkeySC, BkeyV, POS_MIN, pos, spos};
+use bcachefs_kernel::btree::iter::{BtreeIter, BtreeIterFlags};
+use bcachefs_kernel::c;
+use bcachefs_kernel::data::reflink_format::ReflinkP;
+use bcachefs_kernel::data::{
+    extents::{Allocation, BkeyVExtents, ReadFlags},
+    ptrs::{BkeyVPtrs, Ptrs},
+    read::{self, Rbio},
+};
+use bcachefs_kernel::errcode::BchError;
+use bcachefs_kernel::format::{Bpos, Btree, CsumType, DegradedAction, ErrorAction};
+use bcachefs_kernel::fs::{Fs, OpenFs};
+use bcachefs_kernel::opts::OptsGiven;
+use bcachefs_kernel::os::bio::{BioBox, BioSubmit, Buffer, io_buf};
+use bcachefs_kernel::os::rcu::GraceDomain;
+use bcachefs_kernel::os::workqueue::Queue;
+use bcachefs_kernel::posix::inode::{self, InodeUnpacked};
+use bcachefs_kernel::posix::inode_format::InodeFlags;
+use bcachefs_kernel::posix::{dirent, namei, str_hash};
+use bcachefs_kernel::snapshots::format::{Subvolume, SubvolumeState};
+use bcachefs_kernel::snapshots::subvolume::{self, SubvolInum};
+use bcachefs_kernel::util::Printbuf;
+use bcachefs_kernel::util::alloc::Flags;
+use bcachefs_kernel::util::errno::Errno;
+use bcachefs_kernel::util::os_str::{OsStr, OsStrExt};
+use bcachefs_kernel::util::sleep::Sleep;
+use bcachefs_kernel::util::task::{Join, WaitSync, waiter};
+use bcm_core::cli::Source;
+use bcm_core::error::{Class, Error, Result};
+use bcm_core::listing::{Kind, Subvol, SubvolState};
+use std::ffi::CString;
+use std::ops::{ControlFlow, Range, RangeInclusive};
+use std::path::Path;
+use std::sync::Once;
+
+/// The most one read asks for: as upstream's tools.
+const MAX_IO: u64 = 1 << 20;
+
+/// The longest symlink target Linux writes (PATH_MAX): a symlink inode
+/// claiming more is damaged, and is not read into memory whole.
+pub const SYMLINK_MAX: u64 = 4096;
+
+/// @what failed with @e. The source file that @e names is told the same whatever
+/// bcm was built on: a compiler on Windows writes `\` between its parts.
+pub fn engine_error(class: Class, what: &str, e: &BchError) -> Error {
+    let e = e.to_string().replace('\\', "/");
+    Error::new(class, format!("{what}: {e}"))
+}
+
+/// The process's part of opening a filesystem, once: the shrinker thread, and
+/// this thread's task and RCU registration (upstream's shrinkers_init()).
+fn process_init() {
+    INIT.call_once(bcachefs_kernel::os::shrinker::linux_shrinkers_init);
+}
+
+static INIT: Once = Once::new();
+
+/// Before the process leaves: the frees the last Fs drop deferred have run
+/// (maybe_rcu_alloc's work, which drops the Fs itself), then the RCU
+/// callbacks those queued, so the engine is not freeing memory when the
+/// process ends its threads (../winbcachefs/docs/agents/wine-exit.md, wine-exit-hang.md).
+pub fn settle() {
+    if INIT.is_completed() {
+        bcachefs_kernel::util::maybe_rcu_alloc::barrier();
+        GraceDomain::RCU.barrier();
+    }
+}
+
+/// The member files of @image: one path, or several joined as in PATH (`;`
+/// on Windows, `:` elsewhere), for a filesystem on more than one image file.
+fn devices(image: &Path) -> Result<Vec<CString>> {
+    let devs = std::env::split_paths(image)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| {
+            check_readable(&p)?;
+            device(&p)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if devs.is_empty() {
+        return Err(Error::new(Class::Usage, "no image file given"));
+    }
+    Ok(devs)
+}
+
+/// The engine's form of a path, as `bcachefs_kernel::path_to_cstr()` makes it:
+/// the bytes on Unix, WTF-8 on Windows, so no name is changed on the way.
+fn device(image: &Path) -> Result<CString> {
+    CString::new(image.as_os_str().as_encoded_bytes())
+        .map_err(|_| Error::new(Class::Usage, "an image path with a NUL byte"))
+}
+
+/// What a missing or unreadable image file looks like, before fs/ says it
+/// differently: a host error, not a damaged filesystem.
+fn check_readable(image: &Path) -> Result<()> {
+    std::fs::File::open(image)
+        .map(drop)
+        .map_err(|e| host(host_shown(image), &e))
+}
+
+fn read_only_opts() -> OptsGiven {
+    let mut o = OptsGiven::default();
+    o.set_noexcl(true);
+    o.set_nochanges(true);
+    o.set_read_only(true);
+    o.set_norecovery(true);
+    o.set_degraded(DegradedAction::very);
+    o.set_errors(ErrorAction::continue_);
+    o
+}
+
+pub struct Image {
+    fs: OpenFs,
+    devs: Vec<CString>,
+    watch: Watch,
+}
+
+impl Image {
+    /// @source opened read-only, its journal replayed in memory.
+    pub fn open(source: &Source) -> Result<Image> {
+        Self::open_with(source, read_only_opts())
+    }
+
+    /// @source's superblock and members only: no btree read, no version check,
+    /// as upstream's show-super opens one.
+    pub fn open_super(source: &Source) -> Result<Image> {
+        let mut o = read_only_opts();
+        o.set_nostart(true);
+        o.set_no_version_check(true);
+        Self::open_with(source, o)
+    }
+
+    fn open_with(source: &Source, mut opts: OptsGiven) -> Result<Image> {
+        let image = &source.image;
+        let devs = devices(image)?;
+        process_init();
+        let key = unlock::user_key(&devs, &opts, source.passphrase_file.as_deref())?;
+        let not_opened = |e: BchError| {
+            let what = format!("{}: not opened", host_shown(image));
+            let mut e = engine_error(Class::Open, &what, &e);
+            if let Some(missing) = missing_devices(&devs, &read_only_opts()) {
+                e.msg += &format!("; {missing}");
+            }
+            e
+        };
+        let fs = OpenFs::open(devs.iter().map(|d| d.as_c_str()), &mut opts, key.as_ref())
+            .map_err(not_opened)?;
+        let watch = Watch::new(&fs, &devs, &read_only_opts());
+        Ok(Image { fs, devs, watch })
+    }
+
+    pub fn fs(&self) -> &Fs {
+        &self.fs
+    }
+
+    /// What the reads so far may have missed, the image being damaged or not
+    /// all of it given; @unread, whether one of them failed.
+    pub fn damage(&self, unread: bool) -> Option<Damage> {
+        self.watch
+            .damage(&self.fs, &self.devs, &read_only_opts(), unread)
+    }
+
+    /// Whether the journal's newest entry was left out, as after a power cut.
+    pub fn torn(&self) -> bool {
+        self.watch.torn()
+    }
+
+    /// @r, a read's: whether it met damage noted.
+    fn noted<T>(&self, r: T) -> T {
+        self.watch.poll(&self.fs);
+        r
+    }
+
+    /// The superblock, as upstream's show-super prints it above the member
+    /// list: the default fields, ext and errors.
+    pub fn super_text(&self) -> Result<String> {
+        use bcachefs_kernel::format::SbFieldTypes;
+        use bcachefs_kernel::sb::{SbFieldType, io};
+        let fs = self.fs();
+        let mut buf = Printbuf::new();
+        buf.set_human_readable(true);
+        // upstream's src/wrappers/sb_display.rs
+        buf.tabstop_push(44);
+        let fields = SbFieldTypes::ext | SbFieldType::errors;
+        let mut printed = false;
+        for ca in fs.online_members() {
+            let sb = {
+                let lock = fs.sb_lock();
+                let Some(sb) = fs.dev_sb(&lock, &ca) else {
+                    continue;
+                };
+                io::SbBuf::from_sb(sb.sb())
+            };
+            io::sb_to_text(&mut buf, Some(fs), sb.sb().as_unvalidated(), false, fields);
+            printed = true;
+        }
+        if !printed {
+            return Err(Error::new(
+                Class::Read,
+                "no device of the filesystem is online",
+            ));
+        }
+        Ok(buf.to_string())
+    }
+
+    /// A damaged superblock can say 0, and next_multiple_of(0) panics.
+    fn block(&self) -> u64 {
+        self.fs().block_bytes().max(512)
+    }
+
+    /// Where the extents of @range of file @inum start and end, and every block
+    /// of those that `fs/` reads in parts, to @cuts.
+    fn extent_ends(
+        &self,
+        inum: SubvolInum,
+        range: &Range<u64>,
+        cuts: &mut Vec<u64>,
+    ) -> std::result::Result<(), BchError> {
+        let (fs, block) = (self.fs(), self.block());
+        let mut add = |k: BkeySC<'_>, at: Range<u64>| {
+            cuts.extend([at.start, at.end]);
+            let in_parts = |k: BkeySC<'_, Ptrs>| k.ptrs_decoded(fs).any(|d| !d.p.crc.is_encoded());
+            if k.arm::<Ptrs>().is_some_and(in_parts) {
+                cuts.extend(at.step_by(block as usize));
+            }
+        };
+        let trans = bcachefs_kernel::btree_trans!(fs);
+        let (first, end) = (range.start >> 9, range.end.div_ceil(512));
+        let mut shared = Vec::new();
+        let mut iter = BtreeIter::new(
+            &trans,
+            Btree::extents,
+            pos(inum.inum, first),
+            BtreeIterFlags::TRIM,
+        );
+        subvolume::for_each_in_subvolume_max(
+            &trans,
+            &mut iter,
+            pos(inum.inum, end),
+            inum.subvol,
+            BtreeIterFlags::TRIM,
+            |_, _, k| {
+                let at = k.k.start_offset() << 9..k.k.p.offset << 9;
+                if let Some(p) = k.arm::<ReflinkP>() {
+                    shared.push((at.start, p.v().idx(), u64::from(k.k.size)));
+                }
+                add(k, at);
+                Ok(())
+            },
+        )?;
+        drop(iter);
+        for (start, idx, size) in shared {
+            let mut iter =
+                BtreeIter::new(&trans, Btree::reflink, pos(0, idx), BtreeIterFlags::TRIM);
+            let end = idx.saturating_add(size);
+            iter.for_each_max(&trans, pos(0, end), |_, _, k| {
+                let at = |sector: u64| start + ((sector.clamp(idx, end) - idx) << 9);
+                add(k, at(k.k.start_offset())..at(k.k.p.offset));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// @len bytes of the file from @offset, a multiple of the block size;
+    /// holes as zeroes.
+    fn read_aligned(
+        &self,
+        inum: SubvolInum,
+        bi: &InodeUnpacked,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        let fs = self.fs();
+        let mut buf = io_buf(len, Flags::empty())
+            .map_err(|_| Error::new(Class::Read, format!("no memory for a read of {len} bytes")))?;
+        let opts = bcachefs_kernel::posix::inode_opts::get_inode(fs, bi);
+        let bio = BioBox::new(Buffer::nr_vecs(&&mut *buf), c::req_op_REQ_OP_READ, |b| {
+            let into = &mut *buf;
+            Rbio::new(
+                opts,
+                inum.subvol,
+                None,
+                b.init_from(move |bio| Ok(Buffer::fill(bio, into))),
+            )
+        });
+        let mut b = bio.map_err(|e| engine_error(Class::Read, "setting up a read", &e))?;
+        b.bio_mut().set_opf(c::req_op_REQ_OP_READ | c::REQ_SYNC);
+        b.bio_mut().set_sector(offset >> 9);
+
+        let flags = ReadFlags::retry_if_stale | ReadFlags::user_mapped;
+        let mut join = Join::new();
+        let wait = join
+            .spawn(
+                Queue::system_dfl(),
+                fs.tasks(),
+                move || async move { read::read(fs, b.erased(), inum, flags).await },
+                waiter::Sync::current(),
+            )
+            .map_err(|e| Error::new(Class::Read, format!("starting a read: {e}")))?;
+        match self.noted(wait.wait_sync(Sleep::UNINTERRUPTIBLE)) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(engine_error(Class::Read, "reading file data", &e)),
+            None => {
+                return Err(Error::new(
+                    Class::Read,
+                    "a read's task ended without a result",
+                ));
+            }
+        }
+        Ok(buf[..len].to_vec())
+    }
+
+    /// Every subvolume, by ID, with the path of its root as upstream's
+    /// inum_to_path() finds it (a note in it when the walk up stopped).
+    pub fn subvolumes(&self) -> Result<Vec<Subvol>> {
+        let fs = self.fs();
+        let trans = bcachefs_kernel::btree_trans!(fs);
+        let mut keys: Vec<(u64, Subvolume)> = Vec::new();
+        let mut iter = BtreeIter::new(&trans, Btree::subvolumes, POS_MIN, BtreeIterFlags::empty());
+        iter.for_each(&trans, |_, _, k| {
+            if let Some(v) = subvolume::val(k) {
+                keys.push((k.k.p.offset, v));
+            }
+            Ok(())
+        })
+        .map_err(|e| engine_error(Class::Read, "reading the subvolumes", &e))?;
+        drop(iter);
+        let mut out = Vec::with_capacity(keys.len());
+        for (id, v) in keys {
+            let id = u32::try_from(id).map_err(|_| {
+                Error::new(
+                    Class::Read,
+                    format!("subvolume {id}: not an ID: the image is damaged"),
+                )
+            })?;
+            let root = SubvolInum {
+                subvol: id,
+                inum: v.inode.get(),
+            };
+            let mut path = Printbuf::new();
+            trans
+                .lockrestart_do(|t| namei::inum_to_path(t, root, &mut path))
+                .map_err(|e| engine_error(Class::Read, &format!("subvolume {id}'s path"), &e))?;
+            let state = v.state_compat();
+            out.push(Subvol {
+                id,
+                ro: v.ro(),
+                snapshot: v.snap(),
+                state: match state {
+                    SubvolumeState::live => SubvolState::Live,
+                    SubvolumeState::unlinked => SubvolState::Unlinked,
+                    SubvolumeState::deleted => SubvolState::Deleted,
+                    s => SubvolState::Unknown(s.0),
+                },
+                creation_parent: v.creation_parent.get(),
+                fs_path_parent: v.fs_path_parent.get(),
+                path: path.as_bytes().to_vec(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// What the extents of @inum show against what its inode @bi says, and whether
+    /// any has no checksum; those of shared data it points to are added to @keys.
+    fn extents(
+        &self,
+        inum: SubvolInum,
+        bi: &InodeUnpacked,
+        keys: &mut Vec<(Btree, RangeInclusive<Bpos>)>,
+    ) -> (Option<Doubt>, bool) {
+        let fs = self.fs();
+        let file_end = bi.bi_size.checked_next_multiple_of(self.block());
+        let file_end = file_end.unwrap_or(u64::MAX) >> 9;
+        let mut extents = Extents::of_a_file_to(file_end);
+        let (mut unchecked, own) = (false, keys.len());
+        let trans = bcachefs_kernel::btree_trans!(fs);
+        let (start, flags) = (pos(inum.inum, 0), BtreeIterFlags::TRIM);
+        let mut iter = BtreeIter::new(&trans, Btree::extents, start, flags);
+        let end = pos(inum.inum, u64::MAX);
+        let encoded = |k: BkeySC<'_, Ptrs>| k.ptrs_decoded(fs).any(|d| d.p.crc.is_encoded());
+        let read = subvolume::for_each_in_subvolume_max(
+            &trans,
+            &mut iter,
+            end,
+            inum.subvol,
+            flags,
+            |_, _, k| {
+                if let Some(p) = k.arm::<ReflinkP>() {
+                    let (idx, size) = (p.v().idx(), u64::from(k.k.size));
+                    let shared = spos(0, idx, 0)..=spos(0, idx.saturating_add(size), u32::MAX);
+                    keys.push((Btree::reflink, shared));
+                }
+                if k.arm::<Allocation>().is_some() {
+                    extents.add(&Extent {
+                        start: k.k.start_offset(),
+                        end: k.k.p.offset,
+                        reserved: k.extent_is_reservation(fs),
+                        encoded: k.arm::<Ptrs>().is_some_and(encoded),
+                    });
+                }
+                unchecked |= k.k.start_offset() < file_end && no_checksum(fs, k);
+                Ok(())
+            },
+        );
+        drop(iter);
+        for (btree, shared) in &keys[own..] {
+            let (start, end) = (*shared.start(), *shared.end());
+            let mut iter = BtreeIter::new(&trans, *btree, start, BtreeIterFlags::empty());
+            // what cannot be read here is no node to trust: evidence() finds it
+            let _ = iter.for_each_max(&trans, end, |_, _, k| {
+                unchecked |= no_checksum(fs, k);
+                Ok(())
+            });
+        }
+        let doubt = read.ok().and_then(|()| {
+            extents.doubt(&Said {
+                sectors: bi.bi_sectors,
+                sectors_dirty: bi.flag(InodeFlags::i_sectors_dirty),
+                size_dirty: bi.flag(InodeFlags::i_size_dirty),
+            })
+        });
+        (doubt, unchecked)
+    }
+}
+
+/// Whether @k is data without a checksum. Space without data is not, nor is data
+/// inside the index: the node's checksum covers it.
+fn no_checksum(fs: &Fs, k: BkeySC<'_>) -> bool {
+    let none = |k: BkeySC<'_, Ptrs>| {
+        k.ptrs_decoded(fs)
+            .any(|d| d.p.crc.csum_type == CsumType::none)
+    };
+    !k.extent_is_reservation(fs) && k.arm::<Ptrs>().is_some_and(none)
+}
+
+impl Tree for Image {
+    fn inode(&self, inum: SubvolInum) -> Result<InodeUnpacked> {
+        self.noted(inode::find_by_inum(self.fs(), inum))
+            .map_err(|e| {
+                engine_error(
+                    Class::Read,
+                    &format!("inode {}:{}", inum.subvol, inum.inum),
+                    &e,
+                )
+            })
+    }
+
+    /// @name in directory @dir, if it is there.
+    fn lookup(
+        &self,
+        dir: SubvolInum,
+        dir_u: &InodeUnpacked,
+        name: &[u8],
+    ) -> Result<Option<SubvolInum>> {
+        let fs = self.fs();
+        let hash = str_hash::hash_info_init(fs, dir_u)
+            .map_err(|e| engine_error(Class::Read, "a directory's hash", &e))?;
+        match self.noted(dirent::lookup(fs, dir, &hash, OsStr::from_bytes(name))) {
+            Ok(i) => Ok(Some(i)),
+            Err(e) if e.matches(Errno::ENOENT) => Ok(None),
+            Err(e) => Err(engine_error(Class::Read, "a lookup", &e)),
+        }
+    }
+
+    fn readdir(&self, dir: SubvolInum, dir_u: &InodeUnpacked) -> (Vec<Listed>, Result<()>) {
+        let fs = self.fs();
+        let mut hash = match str_hash::hash_info_init(fs, dir_u) {
+            Ok(hash) => hash,
+            Err(e) => {
+                let e = engine_error(Class::Read, "a directory's hash", &e);
+                return (Vec::new(), Err(e));
+            }
+        };
+        let mut entries = Vec::new();
+        let read = self
+            .noted(dirent::readdir(
+                fs,
+                dir,
+                &mut hash,
+                // 0 and 1 are `.` and `..`, which readdir's caller adds
+                &mut Entries {
+                    pos: 2,
+                    entries: &mut entries,
+                },
+            ))
+            .map_err(|e| engine_error(Class::Read, "reading a directory", &e));
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        (entries, read)
+    }
+
+    fn piece(&self) -> u64 {
+        MAX_IO
+    }
+
+    fn damaged(&self) -> bool {
+        self.damage(false).is_some()
+    }
+
+    fn disk_missing(&self) -> bool {
+        let (given, disks) = devices_given(self.fs());
+        given < disks
+    }
+
+    fn read(&self, (inum, bi): File<'_>, range: Range<u64>) -> Result<Vec<u8>> {
+        self.watch.file(bi.bi_sectors);
+        let len = (range.end - range.start) as usize;
+        let aligned = len.next_multiple_of(self.block() as usize);
+        let mut data = self.read_aligned(inum, bi, range.start, aligned)?;
+        data.truncate(len);
+        Ok(data)
+    }
+
+    /// The ends of its extents, as `fs/` checks one that has a checksum or is
+    /// compressed whole; every block of one that is neither.
+    fn cuts(&self, (inum, _): File<'_>, range: Range<u64>) -> Option<Vec<u64>> {
+        let mut cuts = Vec::new();
+        self.extent_ends(inum, &range, &mut cuts).ok()?;
+        cuts.retain(|c| c % self.block() == 0);
+        Some(cuts)
+    }
+
+    fn data_from(&self, (inum, _): File<'_>, from: u64) -> Option<u64> {
+        let fs = self.fs();
+        let trans = bcachefs_kernel::btree_trans!(fs);
+        let (start, flags) = (pos(inum.inum, from >> 9), BtreeIterFlags::empty());
+        let mut iter = BtreeIter::new(&trans, Btree::extents, start, flags);
+        let first = subvolume::for_each_in_subvolume_max(
+            &trans,
+            &mut iter,
+            pos(inum.inum, u64::MAX),
+            inum.subvol,
+            flags,
+            |_, _, k| {
+                Ok(match k.extent_is_reservation(fs) {
+                    true => ControlFlow::Continue(()),
+                    false => ControlFlow::Break(Some(k.k.start_offset())),
+                })
+            },
+        );
+        match first {
+            Ok(first) => first.map(|sector| from.max(sector.saturating_mul(512))),
+            Err(_) => Some(from),
+        }
+    }
+
+    /// What its extents show counts only on an image that is known to be damaged:
+    /// on another a count can be wrong with all data there.
+    fn evidence(&self, (inum, bi): File<'_>) -> Evidence {
+        let mut keys = vec![
+            (
+                Btree::inodes,
+                spos(0, inum.inum, 0)..=spos(0, inum.inum, u32::MAX),
+            ),
+            (
+                Btree::extents,
+                spos(inum.inum, 0, 0)..=spos(inum.inum, u64::MAX, u32::MAX),
+            ),
+        ];
+        let (damage, unchecked) = self.extents(inum, bi, &mut keys);
+        let index = if self.watch.untied(self.fs()) {
+            Some("all of it".to_owned())
+        } else {
+            let bad = |k: &&(Btree, _)| origin::damaged(self.fs(), k.0, &k.1);
+            keys.iter().find(bad).map(|k| k.0.to_string())
+        };
+        Evidence {
+            damage: damage.filter(|_| self.damaged()),
+            index,
+            unchecked,
+        }
+    }
+
+    fn doubtful_names(&self, dir: SubvolInum) -> bool {
+        let names = spos(dir.inum, 0, 0)..=spos(dir.inum, u64::MAX, u32::MAX);
+        let subvol = u64::from(dir.subvol);
+        let subvol = spos(0, subvol, 0)..=spos(0, subvol, u32::MAX);
+        self.watch.untied(self.fs())
+            || origin::damaged(self.fs(), Btree::dirents, &names)
+            || origin::damaged(self.fs(), Btree::subvolumes, &subvol)
+    }
+
+    /// A symlink's target: its data up to the first NUL, as fusemount's
+    /// readlink().
+    fn readlink(&self, inum: SubvolInum, bi: &InodeUnpacked) -> Result<Vec<u8>> {
+        check_symlink_size(bi.bi_size)?;
+        let mut out = Vec::new();
+        self.read_file((inum, bi), &mut |d| {
+            out.extend_from_slice(d);
+            Ok(())
+        })?;
+        let end = out.iter().position(|&b| b == 0).unwrap_or(out.len());
+        out.truncate(end);
+        Ok(out)
+    }
+
+    /// Seconds and nanoseconds of @t, an inode time in the filesystem's units.
+    fn time(&self, t: u64) -> (i64, u32) {
+        let ts = self.fs().time_to_timespec(t as i64);
+        (ts.tv_sec, ts.tv_nsec as u32)
+    }
+}
+
+fn check_symlink_size(size: u64) -> Result<()> {
+    if size > SYMLINK_MAX {
+        return Err(Error::new(
+            Class::Read,
+            format!(
+                "a symlink of {size} bytes, more than any target ({SYMLINK_MAX}): the image is damaged"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+struct Entries<'a> {
+    pos: u64,
+    entries: &'a mut Vec<Listed>,
+}
+
+impl dirent::DirEmit for Entries<'_> {
+    fn pos(&self) -> u64 {
+        self.pos
+    }
+
+    fn set_pos(&mut self, pos: u64) {
+        self.pos = pos;
+    }
+
+    fn emit(&mut self, name: &[u8], _pos: u64, _ino: u64, d_type: dirent::DType) -> bool {
+        self.entries.push(Listed {
+            name: name.to_vec(),
+            // the kind's bits of a mode; a subvolume's fit none
+            kind: Kind::from_mode(u32::from(d_type.0) << 12),
+        });
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcachefs_kernel::errcode::Errcode;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("bcm-engine-{}-{name}", std::process::id()));
+        std::fs::write(&p, b"").unwrap();
+        p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_unicode_reaches_the_engine_unchanged() {
+        use std::os::unix::ffi::OsStrExt;
+        let p = Path::new(std::ffi::OsStr::from_bytes(b"dir/a\xffb.img"));
+        assert_eq!(device(p).unwrap().as_bytes(), b"dir/a\xffb.img");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unpaired_surrogate_reaches_the_engine_as_wtf8() {
+        use std::os::windows::ffi::OsStringExt;
+        let p = std::ffi::OsString::from_wide(&[u16::from(b'a'), 0xd800, u16::from(b'b')]);
+        assert_eq!(device(Path::new(&p)).unwrap().as_bytes(), b"a\xed\xa0\x80b");
+        assert_eq!(
+            device(Path::new(&p)).unwrap(),
+            bcachefs_kernel::path_to_cstr(&p)
+        );
+    }
+
+    /// The `/` is put there only where a compiler on Windows built it.
+    #[test]
+    fn an_error_names_its_source_the_same_wherever_bcm_was_built() {
+        let (e, line) = (BchError::from(Errcode::stripe_read), line!());
+        let e = engine_error(Class::Read, "reading", &e);
+        assert!(
+            e.msg.ends_with(&format!(" at src/engine.rs:{line}")),
+            "{}",
+            e.msg
+        );
+    }
+
+    #[test]
+    fn one_image_is_one_member() {
+        let a = scratch("one");
+        let devs = devices(&a).unwrap();
+        assert_eq!(devs, [CString::new(a.to_str().unwrap()).unwrap()]);
+        std::fs::remove_file(a).unwrap();
+    }
+
+    #[test]
+    fn a_path_list_is_every_member_in_order() {
+        let (a, b) = (scratch("a"), scratch("b"));
+        let list = std::env::join_paths([&a, &b]).unwrap();
+        let devs = devices(Path::new(&list)).unwrap();
+        assert_eq!(devs.len(), 2);
+        assert_eq!(devs[1].to_str().unwrap(), b.to_str().unwrap());
+        std::fs::remove_file(a).unwrap();
+        std::fs::remove_file(b).unwrap();
+    }
+
+    #[test]
+    fn a_symlink_longer_than_any_target_is_refused() {
+        assert!(check_symlink_size(0).is_ok());
+        assert!(check_symlink_size(SYMLINK_MAX).is_ok());
+        assert_eq!(
+            check_symlink_size(SYMLINK_MAX + 1).unwrap_err().class,
+            Class::Read
+        );
+        assert_eq!(check_symlink_size(u64::MAX).unwrap_err().class, Class::Read);
+    }
+
+    #[test]
+    fn a_missing_member_is_a_host_error_and_none_is_usage() {
+        let a = scratch("present");
+        let gone = std::env::temp_dir().join("bcm-engine-surely-not-there.img");
+        let list = std::env::join_paths([&a, &gone]).unwrap();
+        assert_eq!(devices(Path::new(&list)).unwrap_err().class, Class::HostIo);
+        assert_eq!(devices(Path::new("")).unwrap_err().class, Class::Usage);
+        std::fs::remove_file(a).unwrap();
+    }
+}
