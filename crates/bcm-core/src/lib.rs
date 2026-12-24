@@ -10,4 +10,3 @@ pub mod error;
 pub mod listing;
 pub mod names;
 pub mod sparse;
-pub mod winname;

@@ -9,6 +9,7 @@ mod doubt;
 mod ending;
 pub mod engine;
 mod export;
+mod host;
 mod lost;
 mod origin;
 mod out;
@@ -26,7 +27,7 @@ use bcm_core::error::{Class, Error, Result};
 use bcm_core::listing::{Entry, Kind};
 use engine::Image;
 use export::{How, export};
-use out::create;
+use host::System;
 use report::Report;
 use std::ffi::OsString;
 use std::io::Write;
@@ -69,18 +70,6 @@ fn exit_code(r: Result<()>, err: &mut dyn Write) -> i32 {
     }
 }
 
-/// Refuses `export` on @os if that is macOS: out.rs writes by whole paths and by
-/// other systems' rules for names, which is not safe on APFS.
-fn can_export(os: &str) -> Result<()> {
-    match os {
-        "macos" => Err(Error::new(
-            Class::HostIo,
-            "export: not supported on macOS yet; nothing was written",
-        )),
-        _ => Ok(()),
-    }
-}
-
 fn dispatch(c: Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     match c {
         Command::Help => write_out(out, format!("{}\n", cli::USAGE).as_bytes()),
@@ -117,17 +106,14 @@ fn dispatch(c: Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> 
             max_output,
             rescue,
             all,
-        } => {
-            can_export(std::env::consts::OS)?;
-            reading(&source, err, |img, report| {
-                let how = How {
-                    max_output,
-                    rescue,
-                    all,
-                };
-                export(img, &create, &path, &dir, how, report)
-            })
-        }
+        } => reading(&source, err, |img, report| {
+            let how = How {
+                max_output,
+                rescue,
+                all,
+            };
+            export(img, &System, &path, &dir, how, report)
+        }),
         Command::Subvolumes { source } => reading(&source, err, |img, _| {
             for s in img.subvolumes()? {
                 write_out(out, format!("{}\n", s.line()).as_bytes())?;
@@ -295,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_with_a_path_too_long_for_windows_is_not_entered() {
+    fn a_directory_with_a_path_too_long_is_not_entered() {
         let (mut img, mut path) = (TestTree::new(), String::new());
         for _ in 0..130 {
             path += &format!("{}/", "d".repeat(250));
@@ -345,18 +331,6 @@ mod tests {
     }
 
     #[test]
-    fn export_names_itself_and_is_refused_on_macos() {
-        assert_eq!(can_export("linux"), Ok(()));
-        let e = can_export("macos").unwrap_err();
-        assert_eq!(e.class, Class::HostIo);
-        assert!(e.msg.starts_with("export: not supported on macOS yet"));
-
-        let (code, _, err) = run_args(&["export", "bcm-test-no-such-image.img", "out"]);
-        assert_eq!(code, 3);
-        assert_eq!(cfg!(target_os = "macos"), err.contains("on macOS yet"));
-    }
-
-    #[test]
     fn a_missing_image_is_a_host_error() {
         let missing = std::env::temp_dir().join("bcm-test-no-such-image.img");
         let p = missing.to_str().unwrap_or("bcm-test-no-such-image.img");
@@ -364,6 +338,7 @@ mod tests {
             &["list", p][..],
             &["cat", p, "a"],
             &["show-super", p],
+            &["export", p, "out"],
             &["subvolumes", p],
         ] {
             let (code, _, err) = run_args(cmd);

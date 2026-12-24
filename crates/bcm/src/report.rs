@@ -34,6 +34,8 @@ pub struct Report<'a> {
     unverified: u64,
     unverified_parts: u64,
     unwritten: u64,
+    /// Entries left out for their names.
+    names: u64,
     /// Files past the output limit.
     too_large: u64,
     unsupported: u64,
@@ -148,6 +150,7 @@ impl<'a> Report<'a> {
             unverified: 0,
             unverified_parts: 0,
             unwritten: 0,
+            names: 0,
             too_large: 0,
             unsupported: 0,
             kept: None,
@@ -199,6 +202,12 @@ impl<'a> Report<'a> {
         self.name("not written", self.unwritten, path, why, LOST);
     }
 
+    /// The host cannot hold @path of the image under its name.
+    pub fn refused_name(&mut self, path: &str, why: impl Display) {
+        self.names += 1;
+        self.name("left out", self.names, path, why, LOST);
+    }
+
     /// The file @path of the image is left out for its size. Whether it is damaged
     /// is not said: its size may be.
     pub fn too_large(&mut self, path: &str, why: impl Display) {
@@ -246,7 +255,10 @@ impl<'a> Report<'a> {
         let kept = self.kept.take().unwrap_or_default();
         let list = (kept.any_lost()).then(|| {
             let stop = stopped.as_ref().map(|path| {
-                format!("The export stopped at {path}: what comes after it is not listed.")
+                format!(
+                    "The export stopped at {path}: what comes after it is not listed; \
+                     links come last."
+                )
             });
             write_list(&kept.text(stop.as_deref())).map_err(|e| e.msg)
         });
@@ -260,6 +272,7 @@ impl<'a> Report<'a> {
             parts: self.parts,
             folders: self.folders,
             unwritten: self.unwritten,
+            names: self.names,
             list,
             stopped: stopped.map(shorten),
             rescue,
@@ -290,7 +303,7 @@ impl<'a> Report<'a> {
     /// The end of a command that came to @done on an image with @damage, or
     /// whose newest changes were left out (@torn). All there is to say is said,
     /// but for the last, which is its error; its class is that of @done, else
-    /// of what was not written, else of what was not read.
+    /// of what was not written, else of what was not read, else of a name.
     pub fn end(&mut self, done: Result<()>, damage: Option<Damage>, torn: bool) -> Result<()> {
         if damage.is_none() && torn {
             self.say(TORN);
@@ -299,6 +312,7 @@ impl<'a> Report<'a> {
             Err(e) => Some(e.class),
             Ok(()) if self.unwritten != 0 => Some(Class::HostIo),
             Ok(()) if self.any_unread() || damage.is_some() => Some(Class::Read),
+            Ok(()) if self.names != 0 => Some(Class::Name),
             Ok(()) => None,
         };
         let state = damage.as_ref().map_or(State::Healthy, Damage::state);
@@ -367,6 +381,7 @@ mod tests {
 
     const GOOD: Good = Good {
         copied: 3,
+        links: 0,
         unchecked: 0,
         left_out: 0,
     };

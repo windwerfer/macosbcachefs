@@ -13,7 +13,7 @@ crates/bcw-core/src/lib.rs crates/bcm-core/src/lib.rs
 crates/bcw-core/src/listing.rs crates/bcm-core/src/listing.rs
 crates/bcw-core/src/names.rs crates/bcm-core/src/names.rs
 crates/bcw-core/src/sparse.rs crates/bcm-core/src/sparse.rs
-crates/bcw-core/src/winname.rs crates/bcm-core/src/winname.rs
+crates/bcw-core/src/winname.rs -
 crates/bcw/.cargo/config.toml crates/.cargo/config.toml
 crates/bcw/Cargo.lock -
 crates/bcw/Cargo.toml crates/bcm/Cargo.toml
