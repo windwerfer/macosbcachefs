@@ -1,0 +1,18 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Refuses a commit message that breaks AGENTS.md section 6. Git calls it with the message file;
+# scripts/docs-check.sh calls it for every commit. Switched on once per clone by
+# `git config core.hooksPath .githooks`.
+# usage: .githooks/commit-msg FILE
+set -euo pipefail
+ASSISTED_RE='^Assisted-by: (Claude (Opus|Sonnet|Haiku|Fable) [0-9]+(\.[0-9]+)* via Claude Code|Grok) \([a-z][a-z ,-]*\)$'
+body=$(grep -v '^#' "$1" || true)
+fail=0
+problem() { echo "commit message: $*" >&2; fail=1; }
+
+! grep -qiE '^co-authored-by:|^claude-session:|^[^[:alnum:]]*generated with' <<< "$body" ||
+  problem "Co-Authored-By, Claude-Session and Generated-with lines are not allowed"
+while IFS= read -r line; do
+  [[ "$line" =~ $ASSISTED_RE ]] || problem "not an allowed trailer: $line"
+done < <(grep -i '^assisted-by:' <<< "$body" || true)
+exit "$fail"

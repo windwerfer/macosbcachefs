@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Thu, 17 Dec 2026 11:46:31 +0100
+Subject: [PATCH] sb/io: repair() walks only the sections that fit
+
+A read repairs the superblock before validate() checks it. Two kinds of
+superblock didn't get through repair()'s walk over the sections:
+
+- One with a section that says it's empty, or longer than the
+  superblock: the walk goes by field(), which expects a section whose
+  extent was checked, and panicked. repair() now stops at a section that
+  doesn't fit, and validate() refuses it with invalid_sb_field_size.
+
+- One with a partial entry at a section's end. repair() drops the entry,
+  moves the sections after it down and lowers the superblock's count,
+  but the reference it was given is as long as before, and the walks go
+  by that: past the last section, into the zeroes the move left. The
+  superblock was repaired and then not accepted, "optional field with
+  size 0 (type 0)". validate_bytes() now takes the superblock from its
+  buffer again after repair(), and it's read.
+
+The checksum is looked at before either: a superblock that has one gets
+here only if the checksum matches what's in it.
+
+The partial_entry test drops an entry with validate_section(), without a
+walk on from it; the new tests read the whole superblock.
+
+Taken from winbcachefs commit eb999338909d,
+patches/0005-sb-io-repair-walks-only-the-sections-that-fit.patch.
+---
+ fs/sb/io.rs | 65 ++++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 62 insertions(+), 3 deletions(-)
+
+diff --git a/fs/sb/io.rs b/fs/sb/io.rs
+index 5eaf580aca56d1792821ca8343070525e0ae7e4a..2efd773d7f2a777e42660d86e32bb1ffca1d7346 100644
+--- a/fs/sb/io.rs
++++ b/fs/sb/io.rs
+@@ -545,8 +545,9 @@ fn repair(sb: &mut Sb<Unvalidated>, out: &mut Printbuf) {
+         sb.set_version_incompat_allowed(v);
+     }
+ 
++    // to the first section that doesn't fit: validate() reports it
+     let mut off = size_of::<Head<Sb>>();
+-    while off < sb.as_bytes().len() {
++    while AnySbField::<Unvalidated>::from_bytes(&sb.as_bytes()[off..]).is_ok() {
+         if let Some((len, end)) = partial_entry(sb, off) {
+             let name = SbFieldType(field(sb, off).type_.get()).name().unwrap_or("(unknown)");
+             write!(out, "Superblock section {name}: ");
+@@ -659,6 +660,8 @@ pub fn validate_bytes<'a>(buf: &'a mut [u8], opts: &OptsGiven, read_offset: u64,
+     if !flags.contains(ValidateFlags::write) {
+         repair(sb, out);
+     }
++    // again: @sb is as long as it was before repair() dropped a partial entry
++    let sb = Sb::<Unvalidated>::from_bytes_mut(buf).expect("no longer than it was");
+     validate(sb, opts, read_offset, flags, out)?;
+     Ok(unsafe { sb.assume_validated_mut() })
+ }
+@@ -2955,17 +2958,20 @@ pub(crate) fn validate_section<F: SbSection + ?Sized>(sb: &mut Sb<Unvalidated>,
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{sb_copy, sb_field_u64s, validate_section, SbResize, SbSection, SbState};
++    use super::{field_offset, sb_copy, sb_field_u64s, validate_bytes, validate_section, SbResize, SbSection,
++        SbState, BCHFS_MAGIC};
+     use crate::btree::bkey::ValidateFlags;
+     use crate::util::vstructs::UnvalidatedWalk;
+     use crate::data_structures::dst_room::DstRoomIn;
+     use crate::errcode::{ret_to_c, Errcode};
+-    use crate::format::{AnySbField, AnySbFieldRef, Sb, SbFieldClean, SbFieldCrypt, SbFieldExt,
++    use crate::format::{AnySbField, AnySbFieldRef, MetadataVersion, Sb, SbFieldClean, SbFieldCrypt, SbFieldExt,
+         SbFieldType};
+     use crate::init::dev::SbHandle;
++    use crate::opts::OptsGiven;
+     use crate::posix::quota_format::SbFieldQuota;
+     use crate::sb::counters_format::SbFieldCounters;
+     use crate::sb::errors_format::{SbErrorId, SbErrorIds, SbFieldErrorsV2};
++    use crate::sb::members_format::{Member, SbFieldMembersV2};
+     use crate::types::Le32;
+     use crate::util::vstructs::{cast_plain_mut, plain_bytes, plain_bytes_mut, Head, Unvalidated,
+         VStructError, Validated};
+@@ -3154,4 +3160,57 @@ mod tests {
+         assert!(ret != 0);
+         assert_eq!(err.as_str(), "8 bytes past its last whole entry");
+     }
++
++    /// One a read takes, of one device.
++    fn valid_sb() -> SbHandle {
++        let mut sb = SbHandle::default();
++        sb.sb_realloc(0).unwrap();
++        let s = sb.sb_mut();
++        s.version = MetadataVersion::CURRENT.into();
++        s.version_min = MetadataVersion::CURRENT.into();
++        s.uuid.b = [1; 16];
++        s.user_uuid.b = [1; 16];
++        s.nr_devices = 1;
++        s.time_precision = 1.into();
++        s.layout.magic.b = BCHFS_MAGIC;
++        s.layout.nr_superblocks = 1;
++
++        let mi = sb.field_resize::<SbFieldMembersV2>(sb_field_u64s::<SbFieldMembersV2>(size_of::<Member>())).unwrap();
++        mi.member_bytes = (size_of::<Member>() as u16).into();
++        sb.member_mut(0).unwrap().nbuckets = u64::from(Member::MIN_NBUCKETS).into();
++        sb
++    }
++
++    #[test]
++    fn read_section_does_not_fit() {
++        for (u64s, msg) in [(0, "optional field with size 0"),
++                            (1 << 20, "optional field extends past end of superblock")] {
++            let mut sb = valid_sb();
++            sb.field_resize::<SbFieldCounters>(sb_field_u64s::<SbFieldCounters>(3)).unwrap();
++            let mut s = sb_copy(&sb);
++            let off = field_offset(&*s, SbFieldType::counters).unwrap();
++            cast_plain_mut::<Head<AnySbField>>(&mut plain_bytes_mut(&mut *s)[off..]).unwrap().set_u64s(u64s);
++
++            let mut err = Printbuf::new();
++            assert!(validate_bytes(plain_bytes_mut(&mut *s), &OptsGiven::default(), 0, ValidateFlags::empty(),
++                                   &mut err).is_err());
++            assert!(err.as_str().contains(msg), "{}", err.as_str());
++        }
++    }
++
++    #[test]
++    fn read_drops_partial_entry() {
++        let mut sb = valid_sb();
++        sb.field_resize::<SbFieldErrorsV2>(sb_field_u64s::<SbFieldErrorsV2>(0) + 1);
++        sb.field_resize::<SbFieldCounters>(sb_field_u64s::<SbFieldCounters>(3)).unwrap().d[2] = 102.into();
++        let mut s = sb_copy(&sb);
++        let len = s.as_bytes().len();
++
++        let mut err = Printbuf::new();
++        let sb = validate_bytes(plain_bytes_mut(&mut *s), &OptsGiven::default(), 0, ValidateFlags::empty(), &mut err)
++            .unwrap_or_else(|_| panic!("{}", err.as_str()));
++        assert_eq!(sb.as_bytes().len(), len - 8);
++        assert_eq!(sb.field::<SbFieldCounters>().unwrap().d[2].get(), 102);
++        assert_eq!(err.as_str(), "Superblock section errors_v2: 8 bytes past its last whole entry, dropped\n");
++    }
+ }

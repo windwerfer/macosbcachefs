@@ -1,0 +1,83 @@
+# What is proved
+
+Only what ran, with command, machine and date.
+
+## The errno table (2026-12-24): NOT YET BUILT with the engine
+
+In the Linux dev container, Rust 1.100.0, `patches/0014`: the table's four portable tests pass, compiled with a bare
+`rustc` against Linux's numbers from `linux-raw-sys`. `scripts/build-macos.sh` and `scripts/build-linux.sh` have not run
+on this patch: they wait for the shared lock. So the comparison with `libc`'s macOS numbers has not run either.
+
+## The macOS layer compiles, and its portable parts work on Linux (2026-12-22)
+
+In the Linux dev container, Rust 1.100.0, pin 66f0d49, debug builds, `patches/0001` to `0013`:
+
+- **`scripts/build-macos.sh`:** exit 0. The engine library, and its tests and the futex crate's, compile for
+  `x86_64-apple-darwin` and `aarch64-apple-darwin`, for macOS 14.4.
+- **`scripts/build-linux.sh`:** exit 0. Engine library 161 tests passed (142 before, 19 of them the macOS layer's),
+  futex 8, `bcachefs` binary 58, documentation tests 7.
+- **What the portable tests cover:** RCU; the three decompressors, also against liblz4, zlib and libzstd up to 2 MiB;
+  reads over real files, past 4 GiB, past the end, and with 4096-byte blocks; the futex crate over Linux's futex. The
+  RCU stress test (800 seconds, ignored by default) was not run.
+- **Undefined symbols:** a one-time link of the engine's test program for both architectures, with the
+  toolchain's `rust-lld` against the list of macOS's `libSystem` symbols that Zig ships (`libSystem.tbd`), left no symbol
+  open; `libiconv`, which Rust's std asks for, was a stand-in file. `llvm-nm -u` on the libraries themselves shows 18 C
+  symbols each: 17 are in that list, `rust_eh_personality` is Rust's own. The start-up constructor is in both programs.
+  All this was before one last change to `blkdev.rs` (it looks at a path before opening it); after it only the
+  x86_64 link was repeated, exit 0.
+- **Clone:** made anew by `scripts/apply-patches.sh` it has the same tree, and an export changes nothing.
+
+**Not proved:** anything at run time on a Mac: the futex calls, the disk ioctls and raw disk reads, the constructor,
+the prompt, the numbers from `sysctl`. The tests for these compile and wait for a Mac. Apple's own linker was not used.
+
+## The first engine patches on Linux (2026-12-22)
+
+In the Linux dev container, Rust 1.100.0, pin 66f0d49, debug build. `patches/0001` to `0004` are `winbcachefs`'s
+0001, 0002, 0004 and 0005.
+
+- **Build and tests:** plain upstream, by the two commands in `scripts/build-linux.sh`, then the patched tree, by
+  the script: exit 0 each. Engine library 141 tests passed, then 142; `bcachefs` binary 58, then 58; documentation
+  tests 7, then 7. The same 6 are ignored by upstream. The one difference is the new test of `0004`.
+- **`0004` lets `validate()` report the section:** with the change taken out, its test `section_past_the_end` panics at `fs/sb/io.rs:360`.
+- **`0003` allocates and frees at one layout:** a scratch `bcachefs` with an allocator that compares the layout at each free, on
+  `winbcachefs`'s `unclean` image, running `list_journal -a`, `list -b inodes`, `list -b extents` and `fsck -n`: 8
+  mismatches per command without the patches (allocated at alignment 4096, freed at 8), none with them. The
+  rest of the output, and that of `show-super`, is identical; the image's sha256 did not change.
+
+**Not proved:** the patched engine on a Mac, mounting, writing, and a release build.
+
+## The checks (2026-12-22)
+
+In the Linux dev container: `scripts/check-all.sh` exits 0. With a broken link and a shell file that breaks
+the rules added, it ran both checks, named both and exited 1. `scripts/lint.sh` refuses a download with the
+wrong checksum, and fails as soon as there is Rust code it does not check.
+
+## Rebuilding the engine clone (2026-12-22)
+
+In the Linux dev container, git 2.56.1, pin 66f0d49, at first without patches:
+
+- `scripts/apply-patches.sh` without a clone, then again: exit 0 each; the clone is clean, on branch
+  `macos`, at the sha in `UPSTREAM`.
+- With a temporary commit (text, CRLF and binary files): `scripts/export-patches.sh` wrote one patch;
+  removing the clone and applying gave the same tree and message; a second export left `patches/`
+  byte-identical.
+- Apply refused an unexported commit. Both refused a dirty clone, a detached HEAD, a clone not on the pin
+  and a broken clone. Export refused a merge commit, and a clone without commits while `patches/` has some.
+
+- With the four engine patches: removing the clone and applying gave the same tree, exit 0; a second apply said
+  "already applied"; an export left `patches/` unchanged.
+
+**Not proved:** any of this on a Mac.
+
+## The engine compiles for both Mac architectures (spike, 2026-12-21 and 2026-12-22)
+
+In the Linux dev container, Rust 1.100.0, on `winbcachefs`'s patched tree (upstream 66f0d49, the
+patch series of its commit `70ed7d9`) with a throwaway `os/macos_user` of about 520 lines:
+
+- `cargo check -p bcachefs-kernel --target aarch64-apple-darwin`: exit 0.
+- `cargo build -p bcachefs-kernel` for `aarch64-apple-darwin` and `x86_64-apple-darwin`: exit 0 each.
+- The undefined C symbols of both libraries (`llvm-nm -u`) were looked through by eye: all are functions
+  macOS is known to have.
+
+**Not proved:** linking, and running anything on a Mac. The spike's code was not kept; goal 1 writes it
+properly.

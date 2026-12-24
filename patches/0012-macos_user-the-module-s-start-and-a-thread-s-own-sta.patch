@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 22 Dec 2026 10:14:24 +0100
+Subject: [PATCH] macos_user: the module's start, and a thread's own stack
+
+bcachefs_init() runs as a constructor, as on Linux, from the section dyld
+reads them from. A stack is the calling thread's alone: linux_user reads
+another's by a realtime signal, which macOS hasn't got.
+
+module.rs is after os/windows_user/module.rs, winbcachefs 70ed7d9eeb04,
+patch 0012.
+
+Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
+---
+ os/macos_user/module.rs     | 25 +++++++++++++
+ os/macos_user/stacktrace.rs | 72 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 97 insertions(+)
+ create mode 100644 os/macos_user/module.rs
+ create mode 100644 os/macos_user/stacktrace.rs
+
+diff --git a/os/macos_user/module.rs b/os/macos_user/module.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a46282f935bd35aa6ba74319b5fb360fccedf3f8
+--- /dev/null
++++ b/os/macos_user/module.rs
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! The module, in a process: init/module.rs's bcachefs_init() run as a
++//! constructor, as linux_user's is. dyld runs what __mod_init_func points to
++//! before main(). Unwinding out of a constructor is a second panic and an
++//! abort: a failure is a line and an exit code instead.
++
++#[path = "../module.rs"]
++mod common;
++pub use common::*;
++
++use crate::init::module::{bcachefs_exit, bcachefs_init};
++
++#[used]
++#[unsafe(link_section = "__DATA,__mod_init_func,mod_init_funcs")]
++static INIT: extern "C" fn() = {
++    extern "C" fn init() {
++        if let Err(e) = bcachefs_init(&ThisModule::new()) {
++            bcachefs_exit(&ModuleExit::new());
++            eprintln!("bcachefs: starting up failed: {e}");
++            std::process::exit(1);
++        }
++    }
++    init
++};
+diff --git a/os/macos_user/stacktrace.rs b/os/macos_user/stacktrace.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3098a64c3a0897720d925ad97ad1ecfe54c8ca7a
+--- /dev/null
++++ b/os/macos_user/stacktrace.rs
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! A task's stack, on macOS: this thread's, unwound and its symbols looked up
++//! by the backtrace crate. Another thread's isn't there to be had: linux_user
++//! signals the thread with a realtime signal, and macOS has none.
++
++use crate::c;
++use crate::util::ffi::c_ulong;
++use std::sync::Once;
++
++#[path = "../stacktrace.rs"]
++mod common;
++pub use common::*;
++
++/// stack_trace_save_tsk(): @task's stack into the @size at @store - how many
++/// frames there were, 0 for another thread's. None is skipped: macOS's
++/// unwinder can't say which function a frame is of, so where those of taking
++/// the trace end isn't known, and they're in it.
++///
++/// # Safety
++/// @task is live, and @store has room for @size.
++pub unsafe fn save_tsk(task: *mut c::task_struct, store: *mut c_ulong, size: usize, _skipnr: u32) -> usize {
++    static ANOTHERS: Once = Once::new();
++
++    if task.is_null() || size == 0 {
++        return 0;
++    }
++    if task != super::sched::current() {
++        ANOTHERS.call_once(|| eprintln!("macos_user: save_tsk(): another thread's stack can't be shown"));
++        return 0;
++    }
++
++    let mut nr = 0;
++    backtrace::trace(|frame| {
++        let ip = frame.ip();
++        // the end of the stack: no frame, nothing called from
++        if ip.is_null() {
++            return false;
++        }
++        // SAFETY: @nr is less than @size
++        unsafe { store.add(nr).write(ip.addr() as c_ulong) };
++        nr += 1;
++        nr < size
++    });
++    nr
++}
++
++/// The function @addr is in - the last symbol, those before it inlined into it
++/// - as its name, mangled, and where it starts.
++fn function_at(addr: c_ulong) -> Option<(String, c_ulong)> {
++    let mut found = None;
++    backtrace::resolve(core::ptr::without_provenance_mut(addr), |sym| {
++        if let Some(name) = sym.name() {
++            let start = sym.addr().map_or(addr, |p| p.addr() as c_ulong);
++            found = Some((String::from_utf8_lossy(name.as_bytes()).into_owned(), start));
++        }
++    });
++    found
++}
++
++/// @f's name, mangled as the binary has it: a function's address.
++pub fn fn_name(f: c_ulong) -> String {
++    function_at(f).map_or_else(|| format!("{f:#x}"), |(name, _)| name)
++}
++
++/// @addr's symbol, "name+0xoff", mangled as the binary has it. It's where a
++/// call returns to, which can be the next function: the call is the byte
++/// before.
++pub fn symbolize(addr: c_ulong) -> String {
++    function_at(addr.wrapping_sub(1))
++        .map_or_else(|| format!("{addr:#x}"), |(name, start)| format!("{name}+{:#x}", addr.wrapping_sub(start)))
++}

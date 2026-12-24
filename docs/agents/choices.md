@@ -1,0 +1,45 @@
+# Choices
+
+Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
+
+- 2026-12-24: The Mac tests run one at a time under a time limit, so that a hang or a crash has a name; Linux runs them
+  in parallel.
+- 2026-12-24: `heavy.sh` goes on without `ionice`: some containers have no disk priorities.
+- 2026-12-24: actionlint is part of `lint.sh`; Ubuntu packages are listed once, in `scripts/apt-packages.txt`.
+- 2026-12-24: The errno table is built into the errno crate, where the raw conversions are, by `#[path]` as the futex
+  crate does it. Its numbers are written out, so Linux tests it; the Mac test build compares each with `libc`'s at
+  compile time, so a wrong number stops `scripts/build-macos.sh` without a Mac.
+- 2026-12-24: macOS errors without a namesake on Linux: `ENOTSUP` is `EOPNOTSUPP`, `ENOATTR` `ENODATA`, `EPROCLIM`
+  `EAGAIN`, `EFTYPE` `EINVAL`, `EAUTH` and `ENEEDAUTH` `EACCES`, the four for programs that cannot run `ENOEXEC`,
+  `EQFULL` `ENOBUFS`, `ENOTCAPABLE` `EPERM`. RPC's five, `ENOPOLICY`, `EPWROFF`, `EDEVERR` and unknown numbers are
+  `EIO`: `ENOPOLICY` is not `ENOENT`, which the engine takes for a normal "not there".
+- 2026-12-22: New dependencies, macOS only (and in Linux's test build): `miniz_oxide` 0.8 (MIT OR Zlib OR Apache-2.0)
+  for zlib, `ruzstd` 0.9 (MIT) for zstd. The same as `winbcachefs`; no C library to build for a Mac.
+- 2026-12-22: `io-uring`, `linux-keyutils`, `owo-colors` and `log` are dependencies of every system but macOS now:
+  the macOS layer uses none of them.
+- 2026-12-22: `scripts/build-macos.sh` builds for macOS 14.4, the first with the futex calls, and compiles the tests
+  with `true` as the linker, so that they cannot rot before there is a Mac.
+- 2026-12-22: Time that stops during sleep is `CLOCK_UPTIME_RAW` through `clock_gettime`: the `libc` crate lacks
+  `clock_gettime_nsec_np`. It is the clock the futex timeouts count by too.
+- 2026-12-22: An image file has 512-byte sectors; a raw disk's come from its driver.
+- 2026-12-22: `sysinfo` counts macOS's file cache as free memory and shows no swap: macOS leaves little unused and
+  swaps early, and the engine's shrinkers would take either for a shortage.
+- 2026-12-22: Modules of the macOS layer that name nothing of macOS are also built into Linux's tests
+  (`portable.rs`, three lines in `fs/mod.rs`): without a Mac nothing else would run them.
+- 2026-12-22: `winbcachefs`'s patch 0003 (percpu slots given back without the lock) is not taken. It answers
+  Windows killing the other threads before the last one's destructors run; `exit()` on macOS, as on Linux, runs
+  them with the other threads alive, so the lock's holder still releases it. Take it if a Mac hangs at exit.
+- 2026-12-22: Patch 0002 is taken whole, though macOS needs only its `reserve()`; `commit()` does nothing there
+  or on Linux. Splitting it would only make the siblings' copies differ.
+- 2026-12-22: `scripts/lint.sh` fails once there is a Rust file, so that rustfmt and clippy cannot be forgotten.
+- 2026-12-22: Engine work happens only on the clone's branch `macos`, and the scripts refuse anything else. In
+  the sibling's scripts a detached HEAD at the pin would reset the branch and lose its commits.
+- 2026-12-22: The patch scripts ignore the user's git settings, except for the download and the identity, so
+  that patches come out the same on every machine.
+- 2026-12-22: Export does not empty `patches/` by itself: a clone without commits more likely means the series
+  was never applied. To drop the whole series, `git rm` it.
+- 2026-12-22: The upstream pin starts at 66f0d49, the siblings' pin, because the spike ran on it.
+- 2026-12-22: The documents follow `androidbcachefs`'s leaner set, not `winbcachefs`'s generated scorecard:
+  less upkeep per session.
+- 2026-12-22: Briefs are not kept as files; results go to the documents and the devlog, so no old brief can
+  mislead a later session.

@@ -1,0 +1,612 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 22 Dec 2026 09:39:24 +0100
+Subject: [PATCH] macos_user: lz4, zlib and zstd decompression in Rust
+
+lz4 by a small block decoder of our own, which stops at its target as
+LZ4_decompress_safe_partial() does, so an extent's sector padding is
+never parsed; zlib by miniz_oxide, zstd by ruzstd with its window capped
+at 8 MiB. Compressing stays a loud stub: it is write support.
+
+The tests decode what Linux's liblz4, zlib and libzstd made, and that
+truncated and bit-flipped; in Linux's test build, also what linux_user's
+compress.rs makes there, up to 2 MiB and at several levels.
+
+miniz_oxide (0.8, which backtrace brings already) and ruzstd are
+dependencies on macOS, and of Linux's tests.
+
+Taken from winbcachefs commit 70ed7d9eeb04,
+patches/0011-windows_user-lz4-zlib-and-zstd-decompression-in-Rust.patch and
+the parts of 0016-Cargo-Windows-dependencies-and-the-lockfile.patch for the
+two crates. Changed here: comments and messages for macOS, test data made
+anew, the test against linux_user's compress.rs.
+
+Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
+---
+ Cargo.lock                            |  11 ++
+ fs/Cargo.toml                         |  10 ++
+ os/macos_user/compress.rs             | 228 ++++++++++++++++++++++++++
+ os/macos_user/compress_tests.rs       | 173 +++++++++++++++++++
+ os/macos_user/portable.rs             |   3 +
+ os/macos_user/testdata/seeded.deflate | Bin 0 -> 1124 bytes
+ os/macos_user/testdata/seeded.lz4     | Bin 0 -> 1081 bytes
+ os/macos_user/testdata/seeded.zst     | Bin 0 -> 1084 bytes
+ 8 files changed, 425 insertions(+)
+ create mode 100644 os/macos_user/compress.rs
+ create mode 100644 os/macos_user/compress_tests.rs
+ create mode 100644 os/macos_user/testdata/seeded.deflate
+ create mode 100644 os/macos_user/testdata/seeded.lz4
+ create mode 100644 os/macos_user/testdata/seeded.zst
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 99aa94aa0513cd626ae0385c6e7edc75e133187d..b45670b8dfb4835edd3f159bd33a71cd390c5f73 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -190,6 +190,7 @@ dependencies = [
+  "linux-keyutils",
+  "linux-raw-sys 0.12.1",
+  "log",
++ "miniz_oxide",
+  "nestify",
+  "owo-colors",
+  "parking_lot",
+@@ -198,6 +199,7 @@ dependencies = [
+  "poly1305",
+  "rustc-demangle",
+  "rustix 1.1.4",
++ "ruzstd",
+  "scrypt",
+  "sha2",
+  "sum-refinements",
+@@ -1445,6 +1447,15 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
++[[package]]
++name = "ruzstd"
++version = "0.9.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
++dependencies = [
++ "twox-hash",
++]
++
+ [[package]]
+ name = "salsa20"
+ version = "0.11.0"
+diff --git a/fs/Cargo.toml b/fs/Cargo.toml
+index 6284f1f2a917d94257794bd2364c542e879fe678..03ddf8dd8855c714afe407bdb3aa95d4f9230fe0 100644
+--- a/fs/Cargo.toml
++++ b/fs/Cargo.toml
+@@ -97,3 +97,13 @@ zeroize  = { version = "1", optional = true, features = ["std", "zeroize_derive"
+ # The keyring the passphrase key is looked for in (os/linux_user/keyring.rs):
+ # the kernel's in-kernel, these syscalls here.
+ linux-keyutils = { version = "0.2", optional = true }
++
++[target.'cfg(target_os = "macos")'.dependencies]
++# os/macos_user/compress.rs's decompressors: zlib's and zstd's, in Rust.
++miniz_oxide = { version = "0.8", default-features = false }
++ruzstd      = "0.9"
++
++# The same, for their tests in Linux's test build.
++[target.'cfg(target_os = "linux")'.dev-dependencies]
++miniz_oxide = { version = "0.8", default-features = false }
++ruzstd      = "0.9"
+diff --git a/os/macos_user/compress.rs b/os/macos_user/compress.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..390203469c653531c9599e5e45b504a298bbfc28
+--- /dev/null
++++ b/os/macos_user/compress.rs
+@@ -0,0 +1,228 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! The kernel's lz4, zlib and zstd APIs, decompression only: lz4 by the
++//! decoder below, zlib by miniz_oxide, zstd by ruzstd, all Rust: macOS comes
++//! without liblz4 and libzstd. Compressing is write support, which this port
++//! hasn't got: it fails loudly. A codec reads its input out
++//! of the volatile buffer first, so it never reads bytes that change under
++//! it, and writes its output in with one copy.
++
++use crate::util::volatile::{Out, VolatileSlice};
++
++fn copied<'a, E>(src: VolatileSlice<'_>, dst: Out<'a>,
++                 decode: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, E>) -> Result<VolatileSlice<'a>, E> {
++    let mut input = vec![0u8; src.len()];
++    src.copy_to_slice(&mut input);
++    let mut out = vec![0u8; dst.len()];
++    let n = decode(&input, &mut out)?;
++    Ok(dst.sub(0..n).copy_from_slice(&out[..n]))
++}
++
++pub mod lz4 {
++    use crate::util::volatile::{Out, VolatileSlice};
++    use core::mem::MaybeUninit;
++
++    pub const MEM_COMPRESS: usize = 0;
++    pub const HC_MEM_COMPRESS: usize = 0;
++    pub const HC_MIN_CLEVEL: u32 = 3;
++
++    pub fn compress_dest_size<'a>(_src: &[u8], _dst: Out<'a>, _ws: &mut [MaybeUninit<u8>])
++        -> (Option<VolatileSlice<'a>>, usize)
++    {
++        unimplemented!("macos_user: lz4 compression is write support, not in this port")
++    }
++
++    pub fn compress_hc<'a>(_src: &[u8], _dst: Out<'a>, _level: u32, _ws: &mut [MaybeUninit<u8>])
++        -> Option<VolatileSlice<'a>>
++    {
++        unimplemented!("macos_user: lz4 compression is write support, not in this port")
++    }
++
++    fn length(src: &[u8], pos: &mut usize, mut n: usize) -> Option<usize> {
++        if n == 15 {
++            loop {
++                let b = *src.get(*pos)?;
++                *pos += 1;
++                n = n.checked_add(b as usize)?;
++                if b != 255 {
++                    break;
++                }
++            }
++        }
++        Some(n)
++    }
++
++    /// An lz4 block into @out, as LZ4_decompress_safe_partial(): it stops
++    /// once @target bytes are out, so the sector padding after the block -
++    /// bcachefs doesn't record where it ends - is never parsed. None if @src
++    /// is malformed or ends first.
++    pub(crate) fn decode(src: &[u8], out: &mut [u8], target: usize) -> Option<usize> {
++        let target = target.min(out.len());
++        let (mut i, mut o) = (0, 0);
++
++        while o < target {
++            let token = *src.get(i)?;
++            i += 1;
++
++            let lit = length(src, &mut i, (token >> 4) as usize)?;
++            let lit_src = src.get(i..i.checked_add(lit)?)?;
++            let n = lit.min(out.len() - o);
++            out[o..o + n].copy_from_slice(&lit_src[..n]);
++            (i, o) = (i + lit, o + n);
++            if o >= target || i == src.len() {
++                break;
++            }
++
++            let offset = u16::from_le_bytes([*src.get(i)?, *src.get(i + 1)?]) as usize;
++            i += 2;
++            if offset == 0 || offset > o {
++                return None;
++            }
++            let len = length(src, &mut i, (token & 15) as usize)?.checked_add(4)?;
++            let end = o.saturating_add(len).min(out.len());
++            // byte by byte: a match may overlap what it's copying
++            for j in o..end {
++                out[j] = out[j - offset];
++            }
++            o = end;
++        }
++        (o >= target).then_some(o)
++    }
++
++    /// At least @target bytes of @src, decompressed in @dst - or None if @src
++    /// is malformed.
++    pub fn decompress_safe_partial<'a>(src: VolatileSlice<'_>, dst: Out<'a>, target: usize)
++        -> Option<VolatileSlice<'a>>
++    {
++        super::copied(src, dst, |i, o| decode(i, o, target).ok_or(())).ok()
++    }
++}
++
++pub mod zlib {
++    use crate::c;
++    use crate::util::volatile::{Out, VolatileSlice};
++    use core::mem::MaybeUninit;
++    use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
++    use miniz_oxide::inflate::TINFLStatus;
++
++    pub const DEF_MEM_LEVEL: i32 = 8;
++    pub const MAX_WBITS: i32 = c::MAX_WBITS as i32;
++    pub const DEFAULT_COMPRESSION: i32 = c::Z_DEFAULT_COMPRESSION as i32;
++    pub const BEST_SPEED: i32 = c::Z_BEST_SPEED as i32;
++    pub const BEST_COMPRESSION: i32 = c::Z_BEST_COMPRESSION as i32;
++    pub const DEFAULT_STRATEGY: i32 = c::Z_DEFAULT_STRATEGY as i32;
++
++    pub fn deflate_workspace_size(_window_bits: i32, _mem_level: i32) -> usize {
++        0
++    }
++
++    pub fn inflate_workspace_size() -> usize {
++        0
++    }
++
++    pub fn deflate<'a>(_src: &[u8], _dst: Out<'a>, _ws: &mut [MaybeUninit<u8>], _level: i32,
++                       _window_bits: i32, _mem_level: i32, _strategy: i32) -> Option<VolatileSlice<'a>> {
++        unimplemented!("macos_user: zlib compression is write support, not in this port")
++    }
++
++    /// A whole stream into @out: raw deflate for negative @window_bits, as
++    /// zlib's, else with zlib's header and checksum. None unless it ended.
++    pub(crate) fn decode(src: &[u8], out: &mut [u8], window_bits: i32) -> Option<usize> {
++        let mut flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
++        if window_bits > 0 {
++            flags |= inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER | inflate_flags::TINFL_FLAG_COMPUTE_ADLER32;
++        }
++        let mut r = Box::new(DecompressorOxide::new());
++        let (status, _, written) = decompress(&mut r, src, out, 0, flags);
++        (status == TINFLStatus::Done).then_some(written)
++    }
++
++    /// @src inflated in @dst - or None if @src is malformed or didn't end.
++    pub fn inflate<'a>(src: VolatileSlice<'_>, dst: Out<'a>, _ws: &mut [MaybeUninit<u8>],
++                       window_bits: i32) -> Option<VolatileSlice<'a>> {
++        super::copied(src, dst, |i, o| decode(i, o, window_bits).ok_or(())).ok()
++    }
++}
++
++pub mod zstd {
++    use crate::c;
++    use crate::util::volatile::{Out, VolatileSlice};
++    use core::marker::PhantomData;
++    use core::mem::MaybeUninit;
++    use ruzstd::decoding::errors::FrameDecoderError;
++    use ruzstd::decoding::FrameDecoder;
++
++    /// What a frame may ask for: bcachefs's extents are at most 2 MiB
++    /// (encoded_extent_max), so a bigger window is a hostile image's
++    /// allocation, refused.
++    const MAX_WINDOW: u64 = 8 << 20;
++
++    /// A level, which compression would take its parameters from.
++    pub struct Params(#[allow(dead_code)] i32);
++
++    /// libzstd's, which the level option is checked against.
++    pub fn max_clevel() -> i32 {
++        22
++    }
++
++    pub fn get_params(level: i32, _estimated_src_size: u64) -> Params {
++        Params(level)
++    }
++
++    /// No compression context, so none to size.
++    pub fn cctx_workspace_bound(_params: &Params) -> usize {
++        0
++    }
++
++    /// ruzstd allocates its own, as lz4 and zlib do on Linux: the caller's
++    /// workspace is 0 bytes and goes unused.
++    pub fn dctx_workspace_bound() -> usize {
++        0
++    }
++
++    pub struct Cctx<'ws>(PhantomData<&'ws mut [MaybeUninit<u8>]>);
++
++    impl<'ws> Cctx<'ws> {
++        pub fn new(_ws: &'ws mut [MaybeUninit<u8>]) -> Option<Self> {
++            unimplemented!("macos_user: zstd compression is write support, not in this port")
++        }
++
++        pub fn compress<'a>(&mut self, _dst: Out<'a>, _src: &[u8], _params: &Params)
++            -> Result<VolatileSlice<'a>, u32> {
++            unimplemented!("macos_user: zstd compression is write support, not in this port")
++        }
++    }
++
++    pub struct Dctx<'ws>(PhantomData<&'ws mut [MaybeUninit<u8>]>);
++
++    /// ruzstd's error as libzstd's code, which fs/ maps to its errcodes.
++    fn code(e: &FrameDecoderError) -> u32 {
++        match e {
++            FrameDecoderError::TargetTooSmall => c::ZSTD_ErrorCode_ZSTD_error_dstSize_tooSmall,
++            FrameDecoderError::WindowSizeTooBig { .. } =>
++                c::ZSTD_ErrorCode_ZSTD_error_frameParameter_windowTooLarge,
++            _ => c::ZSTD_ErrorCode_ZSTD_error_corruption_detected,
++        }
++    }
++
++    pub(crate) fn decode(src: &[u8], out: &mut [u8]) -> Result<usize, u32> {
++        let mut d = FrameDecoder::new();
++        d.set_max_window_size(MAX_WINDOW);
++        d.decode_all(src, out).map_err(|e| code(&e))
++    }
++
++    impl<'ws> Dctx<'ws> {
++        pub fn new(_ws: &'ws mut [MaybeUninit<u8>]) -> Option<Self> {
++            Some(Dctx(PhantomData))
++        }
++
++        /// @src, decompressed in @dst.
++        pub fn decompress<'a>(&mut self, dst: Out<'a>, src: VolatileSlice<'_>) -> Result<VolatileSlice<'a>, u32> {
++            super::copied(src, dst, decode)
++        }
++    }
++}
++
++#[cfg(test)]
++#[path = "compress_tests.rs"]
++mod tests;
+diff --git a/os/macos_user/compress_tests.rs b/os/macos_user/compress_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e1ddcf0462ba4bbff6f1e7372e8d61485fe6418
+--- /dev/null
++++ b/os/macos_user/compress_tests.rs
+@@ -0,0 +1,173 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! The decompressors against data Linux's own liblz4, zlib and libzstd
++//! compressed (testdata/, from the seeded input below, by
++//! LZ4_compress_default(), raw deflate at level 9 and ZSTD_compress() at level
++//! 3), and against those streams truncated and bit-flipped: an error, never a
++//! panic. In Linux's test build also against linux_user's compress.rs.
++
++use super::{lz4, zlib, zstd};
++use crate::util::volatile::{Out, VolatileSlice};
++
++const LZ4: &[u8] = include_bytes!("testdata/seeded.lz4");
++const DEFLATE: &[u8] = include_bytes!("testdata/seeded.deflate");
++const ZSTD: &[u8] = include_bytes!("testdata/seeded.zst");
++
++/// 4 KiB: text, with every fourth 256 bytes from a 64-bit LCG.
++fn seeded() -> Vec<u8> {
++    let text = b"bcachefs on macOS ";
++    let mut x: u64 = 0x5EED;
++    (0..4096usize).map(|i| {
++        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
++        if (i / 256) % 4 != 3 { text[i % text.len()] } else { (x >> 56) as u8 }
++    }).collect()
++}
++
++#[test]
++fn decodes_what_linux_compressed() {
++    let want = seeded();
++    let mut out = vec![0u8; want.len()];
++
++    assert_eq!(lz4::decode(LZ4, &mut out, want.len()), Some(want.len()));
++    assert_eq!(out, want);
++
++    out.fill(0);
++    assert_eq!(zlib::decode(DEFLATE, &mut out, -15), Some(want.len()));
++    assert_eq!(out, want);
++
++    out.fill(0);
++    assert_eq!(zstd::decode(ZSTD, &mut out), Ok(want.len()));
++    assert_eq!(out, want);
++}
++
++#[test]
++fn through_the_volatile_buffers_fs_passes() {
++    let want = seeded();
++    for (codec, src) in [("lz4", LZ4), ("gzip", DEFLATE), ("zstd", ZSTD)] {
++        // padded to sectors, as an extent is on disk
++        let mut padded = src.to_vec();
++        padded.resize(src.len().next_multiple_of(512), 0);
++        let mut out = vec![0u8; want.len()];
++        let (s, d) = (VolatileSlice::from(&mut padded[..]), Out::from(VolatileSlice::from(&mut out[..])));
++        let n = match codec {
++            "lz4"  => lz4::decompress_safe_partial(s, d, want.len()).map(|v| v.len()),
++            "gzip" => zlib::inflate(s, d, &mut [], -15).map(|v| v.len()),
++            // fs/ strips the padding by the length it stores ahead of a frame
++            _      => zstd::Dctx::new(&mut []).unwrap()
++                .decompress(d, s.sub(0..src.len())).ok().map(|v| v.len()),
++        };
++        assert_eq!(n, Some(want.len()), "{codec}");
++        assert_eq!(out, want, "{codec}");
++    }
++}
++
++#[test]
++fn too_small_an_output_is_an_error() {
++    let mut out = vec![0u8; 1000];
++    // lz4 is partial by design: it stops at the target, which is what's asked
++    assert_eq!(lz4::decode(LZ4, &mut out, 1000), Some(1000));
++    assert_eq!(&out[..], &seeded()[..1000]);
++    assert_eq!(zlib::decode(DEFLATE, &mut out, -15), None);
++    assert!(zstd::decode(ZSTD, &mut out).is_err());
++}
++
++#[test]
++fn hostile_streams_fail_cleanly() {
++    let want = seeded();
++    let mut out = vec![0u8; want.len()];
++    let mut x: u64 = 0xBAD5EED;
++    for src in [LZ4, DEFLATE, ZSTD] {
++        let mut cases: Vec<Vec<u8>> = (0..src.len()).step_by(7).map(|n| src[..n].to_vec()).collect();
++        for _ in 0..1500 {
++            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
++            let mut m = src.to_vec();
++            let bit = (x >> 33) as usize % (m.len() * 8);
++            m[bit / 8] ^= 1 << (bit % 8);
++            cases.push(m);
++        }
++        cases.push(vec![0xff; 64]);
++        cases.push(Vec::new());
++        for c in &cases {
++            let _ = lz4::decode(c, &mut out, want.len());
++            let _ = zlib::decode(c, &mut out, -15);
++            let _ = zlib::decode(c, &mut out, 15);
++            let _ = zstd::decode(c, &mut out);
++        }
++    }
++    // a match before the start of the output
++    assert_eq!(lz4::decode(&[0x10, b'a', 0x05, 0x00], &mut out, 100), None);
++    // a zero offset
++    assert_eq!(lz4::decode(&[0x10, b'a', 0x00, 0x00], &mut out, 100), None);
++    // literals past the input's end
++    assert_eq!(lz4::decode(&[0xf0, 0xff], &mut out, 100), None);
++}
++
++#[test]
++fn zstd_refuses_a_huge_window() {
++    // a frame header asking for a 2 GiB window: magic, descriptor with no
++    // single-segment flag, window descriptor exponent 21 (2^31)
++    let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 21 << 3, 0, 0, 0];
++    let mut out = vec![0u8; 4096];
++    assert!(zstd::decode(&frame, &mut out).is_err());
++    assert_eq!(zstd::max_clevel(), 22);
++    assert_eq!(zstd::dctx_workspace_bound(), 0);
++}
++
++/// What the C libraries compress as fs/ has them do, up to the largest extent
++/// there is and at any level, comes back as it was.
++#[cfg(target_os = "linux")]
++#[test]
++fn undoes_the_c_libraries() {
++    use crate::os::compress as linux;
++    use core::mem::MaybeUninit;
++
++    let mut x: u64 = 0xB10C;
++    let mut random = || {
++        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
++        x >> 33
++    };
++    for size in [1usize, 13, 512, 4096, 65536 + 512, 2 << 20] {
++        // runs of one byte, of random bytes, and of what was a while before
++        let mut want: Vec<u8> = Vec::new();
++        while want.len() < size {
++            let run = 1 + random() as usize % 3000;
++            match random() % 3 {
++                0 => want.extend(core::iter::repeat_n(random() as u8, run)),
++                1 => want.extend((0..run).map(|_| random() as u8)),
++                _ => {
++                    let back = want.len() - want.len().min(random() as usize % 70_000);
++                    want.extend_from_within(back..want.len().min(back + run));
++                }
++            }
++        }
++        want.truncate(size);
++
++        let mut packed = vec![0u8; size + size / 8 + 1024];
++        let mut out = vec![0u8; size];
++
++        for level in [3, 9, 12] {
++            let n = linux::lz4::compress_hc(&want, Out::from(VolatileSlice::from(&mut packed[..])), level, &mut [])
++                .expect("lz4 into a big enough buffer").len();
++            assert_eq!(lz4::decode(&packed[..n], &mut out, size), Some(size), "lz4 {level}, {size} bytes");
++            assert!(out == want, "lz4 {level}, {size} bytes");
++        }
++        for level in [1, 6, 9] {
++            let n = linux::zlib::deflate(&want, Out::from(VolatileSlice::from(&mut packed[..])), &mut [], level, -15,
++                                         linux::zlib::DEF_MEM_LEVEL, linux::zlib::DEFAULT_STRATEGY)
++                .expect("deflate into a big enough buffer").len();
++            assert_eq!(zlib::decode(&packed[..n], &mut out, -15), Some(size), "zlib {level}, {size} bytes");
++            assert!(out == want, "zlib {level}, {size} bytes");
++        }
++        for level in [1, 3, 15, linux::zstd::max_clevel()] {
++            let params = linux::zstd::get_params(level, size as u64);
++            // aligned to 8, as zstd wants its workspace
++            let mut ws = vec![MaybeUninit::<u64>::uninit(); linux::zstd::cctx_workspace_bound(&params).div_ceil(8)];
++            let ws = unsafe { core::slice::from_raw_parts_mut(ws.as_mut_ptr().cast(), ws.len() * 8) };
++            let n = linux::zstd::Cctx::new(ws).expect("a workspace of the size it asked for")
++                .compress(Out::from(VolatileSlice::from(&mut packed[..])), &want, &params)
++                .expect("zstd into a big enough buffer").len();
++            assert_eq!(zstd::decode(&packed[..n], &mut out), Ok(size), "zstd {level}, {size} bytes");
++            assert!(out == want, "zstd {level}, {size} bytes");
++        }
++    }
++}
+diff --git a/os/macos_user/portable.rs b/os/macos_user/portable.rs
+index bf85c9826ecf5c65586697025ba2798adaef9c61..e9c20da5c21cfee2660366099e3b645ededf69cc 100644
+--- a/os/macos_user/portable.rs
++++ b/os/macos_user/portable.rs
+@@ -3,5 +3,8 @@
+ //! What of macos_user names nothing of macOS's, in Linux's test build: tested
+ //! there as well as on a Mac, and nowhere else part of a Linux build.
+ 
++#[path = "compress.rs"]
++#[allow(dead_code)]
++mod compress;
+ #[path = "urcu_tests.rs"]
+ mod urcu_tests;
+diff --git a/os/macos_user/testdata/seeded.deflate b/os/macos_user/testdata/seeded.deflate
+new file mode 100644
+index 0000000000000000000000000000000000000000..25404c9fd4bb08ff0d98cfeb33448ffc26a45e75
+GIT binary patch
+literal 1124
+zcmV-q1e^Qq(&slD2mk=^R2n1k(2|t9s?geXXB06m!Wl7gM!hyh9o1Bf2xlH8YG17D
+z!$~!yxf-p*Q(LQu6(gueYL*%?>sbk{1owx?*Wc&gLw`SiJnnG>oEQox`1w2Eg+COE
+zP%ezLwBT~~&a|d2OLDn`dvBrAl=QKbijF@THSwmQnK#VnAx~sI7tD+_)REPR_a#Yj
+zu?{COvr`JOhyB%Kq?IfD)CdWVM?Xu){VK-uQt=F?z>yD~e2!fF(mtPFe8sp2wN<dy
+z-KWmHX$(cs&0rr?4-n88uG3|D>OFL2GJl!G2-L8p)VBh}@`=$nz$P0Fj9>c_=V(><
+zoJ@HQgD6pFjx!AFmB(0X2{dOGG~fgz(<>l8?U}!Cr?aaU%KES@-}{5;BY0D%ZFJIH
+z=BqRUv&dsULN0AWtt_%&B2JWm_bc6tQ6ue}W8)NyTzJ`h1u1_<f&_=oO0gDB5Xwas
+zug43b+w75+Q16$_JfO%{atD~C3%7Z8Q~CQyXZZji*eH|MR#E%OfE7tM=oj-e#)Gsd
+zPiPz$PSaBOZ7?lZ+)y7w)F@vIZ>KtGf%MBf%>B=Ai5lcY{hak8OnoF}HIYIwE~{BL
+zRdvIaZzR}9GxpynM1jr*ZZZ3B+q}>E)~a&nT*?W|9_nmUX#hD=&7k1JBa_mkQ$Fhq
+z<8I{nO8|tds85JnkD3xw8?v&f$e+n2agpURMb|vM0Sh|o-*hBZl0H}6=$CD6SxrL6
+z82KhxVt+GjNBAs~ZMw1@m;yiL#^$9GZB7|O`!n7|BumoGw;j}$6sY_vTR1@|7g>6D
+z?r31qR)j7TvRky)+V5a|-R<2}u5+zC9WFL#5!4Jyz7|g29t+|8q>BPFg1M{%#ms4g
+zH$HC9>VYP%f1*-%5`C;7&KpCc=eyCX*uwbud|pL}?$^^m?vGAs@+R&?=&x=y40-Dz
+z$>r+~a*pJZ22M=@ezF;aG{8g|_9>{R0FP@{j8!25It1q%8BC(3|H}~LF*PT`lzB)y
+z0NXt{Q&&`7PFgAeb}W?u7_njZ1=(idfZ#s)z|<F`aT9VOL`mMDHT+W0#Bg5mDE#W+
+zBGbd-V+{CSBJ5z>{JTthCFH~zTh_?kToq@q_dnIq!g|2f9cpuj8NvxdxyT|w%%YFG
+zS7_bIt~u<rgE^GX-e2QK4bvxE=|>HQz%wKJN$o7D1Kg3O%j$!7tby5odg$RiB?1NO
+z1%HsUS*J&9D=jZxBo^k01NL*<LWgm(i**e?uX$)2@Y~s<D%f#;5psizg)B7umr=8#
+z%J;S|e#!Y8g~k^ma6xcqSkrZ5vtEeaWobNtKbl^pq#)wAQvfAzgS+P>R7RoMZhHYr
+z)vn`{%&}@}YRRs(20^V4L$!!Sg>_YyTK34D_amg{;jSN-?5)^>E^3P%43SU&{SA3=
+qt{PzTbsZOzxFk^6IlXJ3RyEc6h$YwV5aDCeOx7O8dM%5Lul)}{jwsXs
+
+literal 0
+HcmV?d00001
+
+diff --git a/os/macos_user/testdata/seeded.lz4 b/os/macos_user/testdata/seeded.lz4
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed31b43ce23af392ff2de465da26010f19ffbcc2
+GIT binary patch
+literal 1081
+zcmV-91jhUS17c%gV`yb&b0BYSAZ=k|Pg5Wg0RR8p|M9oCWsUIuD%e4tj`Yd!u@w)P
+zhR=hhzH+oFXgY3)9y_6Id=pyUJ2ogMKCFIM41aofO8R%&*BN;8#;nhO;}QFWa|z{H
+z#>_2L5=~kGn%Pa1OZyennLgj(yxfMG5jVp?>Xhoj#V5xjHx)RcI~Khq@;DWD^h^Yy
+zgjPtWg8Sls!D%Q)n6kJ42a|7hWdP~bNCSK3;Cf3!m6?i|s1^$!oZ0t>HL@Yk%;tTc
+zPs|l(`UMcg{BME7+*d~}?=f!7z2X?e8U|z_wZBGofZK?pg>A=|S=@6Jh0`Xabd=M2
+z25o3zp73`jfAKt6dL5Tg^^E%&4r9T63FV>8gGBHH|Nq|%<OcuoTV~z{>($M-Zd{<p
+zj{^egg1!oWFd#*dBO&?Czop0kYc`0Vxu&kxGt6|MGsXv6H)sVan0%k*Q02AZaV!d-
+zYX~(mO>Zcr=5f57OezI3q***;|0D)8jdd@Jn{X%1gXDggm^Y-Y=Q<@)Wu@qSNp`{U
+zyM1*9{>UW9#w<m<i}<)AH2)4v3f0QLxgxU#OPo6u3iI|ko`C)P%>GSOHd;Mr3yK{w
+zZF=W**9RubLO-UH*^YnoKBW+s7g<~Y-Yw_&Ees-n-KrkO6S%kJfJk>XV0}SYPCC3e
+zUf+sEz>G@A{9z%qw&9&C<)pzY-Do)iiwsg=yal;{X(6MG@(2I_;R*r-|MA4_G$>d|
+zLT$i6KEejBL}BvL=Tf@Yj!&)_p&$pzKWerGf){a$>(6ZEE-*j?!E5x)@*RlSGpSxu
+zk+K6hQF%aw?S5WD3s30E&j0Ur<XDw^dz1C1Y%uKoY4jURg%~+hZxusQt-%;X$_(Nh
+zN)$_qowMbwlxWnp1wJ!Pbv4BqCxZj`t>ZT(3;dxAWngq`f1ie;!3XunDbsKv^*%=c
+z)l_SUFa{?S4-RJ*_YQpk%|+G4YDSA?0}90$X@r~3deanaZw&RxL?8ib)60*V&L9%W
+z-^W=$(02+}eiriUJoym3rwjT|SfsS{>EsB()$!J_pK!wptiC4O^M~{c|Nr9%0tE2!
+z{5aZ3_rl|!!h%ta)#mcsKwj{P(e|_0`s#-Evo!<$Hc8Ygiw^Q-_9;;0UAoN3+Lpti
+zarGZ<m{?mNU5)9mF`v1frJCPwm5&Gj@s7D}%ViVau(MvM^+-huvD%la7Wb2vKIrsV
+z3*NJ<hppo!`&>ktpyiN2NNANfWojT#7PTBVJH!hy1P^F!`_6`{9~lB+?UWUY>k7i#
+z2_nuFj8gDtAFNT))W^@PoP?e4L?~@0#Z8<)ctCK#r=CH>6#vFJ4%{G7(BVl!)%?Jm
+zw?`H@lc8U!ipkro07dNQWp{qz{2A^2Q!^&2*S}=U6ue4vUOBdkE6Z40;sVj;Z{Hkx
+
+literal 0
+HcmV?d00001
+
+diff --git a/os/macos_user/testdata/seeded.zst b/os/macos_user/testdata/seeded.zst
+new file mode 100644
+index 0000000000000000000000000000000000000000..e160b3342d59ab43b28a8163184bf41d169d87b2
+GIT binary patch
+literal 1084
+zcmV-C1jG9%wJ-f(01uTR03<<TV_{=xWoC0AZ*CxMVPj8IAh)+=jqv^|*g>6+^vUqC
+z6%Uw(&x5AEa<nOEI&O#_JE3fR6I$LoHYg`PtbSJve|mUI`ghvb8F=%?tj~Yr5&ML5
+z3FTSF%q>(BO<Dn(*-ey7`xVrgKHuQH+=iMFH^V^cl<LC8C&wc<6*!?g7QH3%I2CvF
+zOa!5XR!FCU`{IAWX(&dRvbX>TlW%rq0O{381AFG+dP_o;nTnXG77HJo+4qMvvLVmR
+z=6#<}%oS()1rWsiZ-K+yS4S=HF>cJg;uypl24o<$zeaX|+lZruZO4~c+;bF#(<Y>J
+zl+$_!ZD?Vh@OLJE@jO_19hXq`jQbf5W5In1<)O@jL|bOw2J6+$w{BdZ$BzR7>Vm!s
+ze=s0Lks~4b&A+9{0BbggpSh;4)-%j>p)<w@S~q9~Dwuqq<xu6d;c+YqpKAy;GEHwN
+zrRH(GoJ=YOGNf5NWB()uGmUjGi<@vK&4c8An3y-Dt>-!=Qe~y+eMxq~@w<I>1^&n+
+z$Hpv0yNmd^A~gRFObXS?zqul_1xuVe6$<nAIi7(1`^^4LR5n^YXA6oQGHrV2b=L<b
+z%0fS;li7}c^gg8!mls)F0NyR<_$>?~fZeJd#uK==<bX(bHeh{0SWY^;I9}h1MZk<o
+z$NXU-w6@`$E9IoYE8S>00*ee%V7vvnfN3G4jKu9UC|F2BZNNZ2!UnEHVe--EQo7fU
+zPp%lDAP31mYPJP}7jcT~&urx`FhB#rYxK<W9f;U7sa{f%vI99$c|e5ieqKTgPw2|d
+z|L=C>Se1Kwll7)-Fzo$l^czft7&%mL6+=?3!5Bo!4B{M06ibSov*oRnXw<d^J~K^q
+zHN_bxg9G=i<2NM>{GkhFV03GLpN68r2ldA(({Lg6K1Tr6RBMPZ1}78`4rdnk4t)U4
+zMb*V>MvG+w3dI;{gqzNK(-drP4E4!GAOULA%a5AQAQH*n$5}tncM4X17V_&n`4GIP
+z3;Iu3q_p(u<Ospl@z$`PaKj3$z9!rAhx|C&NcY0ypTdGsjn(Gz+dy9MiP846*!t>*
+z_Omqu{x(U}D~k^DW%emh<XyVV$l8{}p>g#eZJ1bFAYF~=urZ&xo~4@KZ<UV-0P&8w
+zZp&p8->|b@sP#xi3bERksuuT?mp<t9SPR~>tB0-QCHq`NnxN&7KuBnnIAv-ePZqTt
+zH#@`&F$522ZTrrKsvj8wVeOO^it7r(+X*7h6^v5wXCJIl(bUJ!tek|M??fnVCdEyh
+zKX^cJz^9%;!xaC<I1bz(QPAN@Le>1hoVQ07IFq4Ysfx+ltN=yq=Vf<(;rtox{Zlh0
+zs@K0{%oMyzb6z>NiYv=lTjB!I<_7@p5(pIl5JBYuascqI{#*?}0)Te&MK!IfYK8$c
+C;}Vhp
+
+literal 0
+HcmV?d00001
+

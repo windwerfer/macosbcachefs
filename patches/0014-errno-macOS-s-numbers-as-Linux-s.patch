@@ -1,0 +1,376 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Thu, 24 Dec 2026 22:04:08 +0100
+Subject: [PATCH] errno: macOS's numbers as Linux's
+
+std's and rustix's errors have the OS's own number, which From took for
+Linux's: on macOS EAGAIN, 35, became EDEADLK, and a missing xattr, 93, became
+EPROTONOSUPPORT. from_os() is where the two now part: Linux's number as it is,
+macOS's by the table in os/macos_user/errno.rs. BchError's From goes through
+Errno's.
+
+The table has every number of macOS's <sys/errno.h>, written out, so its tests
+run on Linux too. On macOS they check each against libc's as they compile.
+
+It replaces macos_user's own errno(), which knew the numbers up to ERANGE.
+
+Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
+---
+ Cargo.lock                   |  1 +
+ errno/Cargo.toml             |  4 ++
+ errno/lib.rs                 | 18 +++++++-
+ fs/errcode.rs                |  2 +-
+ os/macos_user/blkdev.rs      |  9 ++--
+ os/macos_user/errno.rs       | 85 ++++++++++++++++++++++++++++++++++++
+ os/macos_user/errno_tests.rs | 64 +++++++++++++++++++++++++++
+ os/macos_user/sys.rs         | 26 +----------
+ os/macos_user/sys_tests.rs   | 16 +++----
+ 9 files changed, 182 insertions(+), 43 deletions(-)
+ create mode 100644 os/macos_user/errno.rs
+ create mode 100644 os/macos_user/errno_tests.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index b45670b8dfb4835edd3f159bd33a71cd390c5f73..d6ab0d6d714dbf12c98ce6bc6177668b6719d069 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -154,6 +154,7 @@ dependencies = [
+ name = "bcachefs-errno"
+ version = "0.1.0"
+ dependencies = [
++ "libc",
+  "linux-raw-sys 0.12.1",
+  "rustix 1.1.4",
+ ]
+diff --git a/errno/Cargo.toml b/errno/Cargo.toml
+index 4a664bfed146147c12ace53cf52600439ce41f34..bbad03719d55fa3bb71ec9fb54dbd317a4832445 100644
+--- a/errno/Cargo.toml
++++ b/errno/Cargo.toml
+@@ -20,3 +20,7 @@ unexpected_cfgs = { level = "deny", check-cfg = ["cfg(kernel)"] }
+ [target.'cfg(not(kernel))'.dependencies]
+ linux-raw-sys = { version = "0.12", default-features = false, features = ["errno", "no_std"] }
+ rustix = { version = "1.1.4", optional = true }
++
++# os/macos_user/errno.rs's numbers are checked against its.
++[target.'cfg(target_os = "macos")'.dev-dependencies]
++libc = "0.2.69"
+diff --git a/errno/lib.rs b/errno/lib.rs
+index 332a62e475820ec976e20466c1f3ee3adf9a7a20..588056c2bc8c43cca30dd30de1511fc2ca56f4e7 100644
+--- a/errno/lib.rs
++++ b/errno/lib.rs
+@@ -98,10 +98,24 @@ impl From<kernel::error::Error> for Errno {
+     }
+ }
+ 
++#[cfg(all(feature = "std", any(target_os = "macos", test)))]
++#[path = "../os/macos_user/errno.rs"]
++mod macos;
++
++/// An error number of the OS we run on: Linux's as it is, macOS's by what it
++/// means.
++#[cfg(feature = "std")]
++fn from_os(e: i32) -> Option<Errno> {
++    #[cfg(target_os = "macos")]
++    return Some(macos::errno(e));
++    #[cfg(not(target_os = "macos"))]
++    Errno::new(e)
++}
++
+ #[cfg(feature = "std")]
+ impl From<rustix::io::Errno> for Errno {
+     fn from(e: rustix::io::Errno) -> Self {
+-        Errno::new(e.raw_os_error()).expect("an errno, not 0")
++        from_os(e.raw_os_error()).expect("an errno, not 0")
+     }
+ }
+ 
+@@ -110,7 +124,7 @@ impl From<rustix::io::Errno> for Errno {
+ #[cfg(feature = "std")]
+ impl From<std::io::Error> for Errno {
+     fn from(e: std::io::Error) -> Self {
+-        e.raw_os_error().and_then(Errno::new).unwrap_or(Errno::EIO)
++        e.raw_os_error().and_then(from_os).unwrap_or(Errno::EIO)
+     }
+ }
+ 
+diff --git a/fs/errcode.rs b/fs/errcode.rs
+index d633f545de9c3fbc80f4a773dd0d046c9cefc487..e1751117917a78e1741dbbe353aec68795493143 100644
+--- a/fs/errcode.rs
++++ b/fs/errcode.rs
+@@ -1195,7 +1195,7 @@ impl From<std::io::Error> for BchError {
+ impl From<rustix::io::Errno> for BchError {
+     #[track_caller]
+     fn from(e: rustix::io::Errno) -> BchError {
+-        Errno::new(e.raw_os_error()).expect("a syscall's errno, not 0").into()
++        Errno::from(e).into()
+     }
+ }
+ 
+diff --git a/os/macos_user/blkdev.rs b/os/macos_user/blkdev.rs
+index 40b963cd98b9a440a8738259f76bd21b09fe5fa5..61da08bc7eb91a44041a6f43e118bc3d2cd0c14e 100644
+--- a/os/macos_user/blkdev.rs
++++ b/os/macos_user/blkdev.rs
+@@ -7,7 +7,6 @@
+ //! returns, as linux_user's does without io_uring.
+ 
+ use super::source::{Request, Source};
+-use super::sys::errno;
+ use crate::c;
+ use crate::os::{bio::Bio, kobject::Kobject};
+ use crate::posix::dev::dev_t;
+@@ -84,18 +83,18 @@ pub fn open_by_path(path: &CStr, mode: c::blk_mode_t, _holder: *const c_void,
+ 
+     let path_os = OsStr::from_bytes(path.to_bytes());
+     // Looked at before it's opened: opening a pipe waits for its other end
+-    let kind = FileType::from_raw_mode(std::fs::metadata(path_os).map_err(|e| errno(&e))?.mode() as _);
++    let kind = FileType::from_raw_mode(std::fs::metadata(path_os)?.mode() as _);
+     if !matches!(kind, FileType::RegularFile | FileType::BlockDevice | FileType::CharacterDevice) {
+         return Err(Errno::ENOTBLK);
+     }
+ 
+-    let file = File::open(path_os).map_err(|e| errno(&e))?;
+-    let meta = file.metadata().map_err(|e| errno(&e))?;
++    let file = File::open(path_os)?;
++    let meta = file.metadata()?;
+ 
+     let (dev, source) = match FileType::from_raw_mode(meta.mode() as _) {
+         FileType::RegularFile => (dev_t::NONE, Source::image(file, meta.len())),
+         FileType::BlockDevice | FileType::CharacterDevice => {
+-            let (block, blocks) = disk_size(&file).map_err(|e| errno(&e))?;
++            let (block, blocks) = disk_size(&file)?;
+             (number(meta.rdev()), Source::disk(file, block, blocks))
+         }
+         _ => return Err(Errno::ENOTBLK),
+diff --git a/os/macos_user/errno.rs b/os/macos_user/errno.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3056107d409e7c57544aac446a68e533db54fabe
+--- /dev/null
++++ b/os/macos_user/errno.rs
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! macOS's error numbers as Linux's: errno/lib.rs's, for the errors of std's
++//! and rustix's calls. The one place where the one becomes the other. The
++//! numbers are written out, so that Linux's test build has the table too.
++
++use crate::Errno;
++
++macro_rules! errnos {
++    (same { $($same:ident $s:literal)* } other { $($mac:ident $m:literal => $linux:ident)* }) => {
++        /// @e, a number of <sys/errno.h>'s. One it hasn't got is EIO, which
++        /// claims nothing.
++        #[deny(unreachable_patterns)]
++        pub(crate) fn errno(e: i32) -> Errno {
++            match e {
++                $($s => Errno::$same,)*
++                $($m => Errno::$linux,)*
++                _ => Errno::EIO,
++            }
++        }
++
++        #[cfg(test)]
++        const NUMBERS: &[i32] = &[$($s,)* $($m,)*];
++
++        /* checked as the tests compile, which takes no Mac */
++        #[cfg(all(test, target_os = "macos"))]
++        const _: () = {
++            $(assert!(libc::$same == $s, stringify!($same));)*
++            $(assert!(libc::$mac == $m, stringify!($mac));)*
++        };
++    };
++}
++
++errnos! {
++    // Linux has an error of the same name and meaning
++    same {
++        EPERM 1 ENOENT 2 ESRCH 3 EINTR 4 EIO 5 ENXIO 6 E2BIG 7 ENOEXEC 8 EBADF 9 ECHILD 10 EDEADLK 11
++        ENOMEM 12 EACCES 13 EFAULT 14 ENOTBLK 15 EBUSY 16 EEXIST 17 EXDEV 18 ENODEV 19 ENOTDIR 20 EISDIR 21
++        EINVAL 22 ENFILE 23 EMFILE 24 ENOTTY 25 ETXTBSY 26 EFBIG 27 ENOSPC 28 ESPIPE 29 EROFS 30 EMLINK 31
++        EPIPE 32 EDOM 33 ERANGE 34 EAGAIN 35 EINPROGRESS 36 EALREADY 37 ENOTSOCK 38 EDESTADDRREQ 39
++        EMSGSIZE 40 EPROTOTYPE 41 ENOPROTOOPT 42 EPROTONOSUPPORT 43 ESOCKTNOSUPPORT 44 EPFNOSUPPORT 46
++        EAFNOSUPPORT 47 EADDRINUSE 48 EADDRNOTAVAIL 49 ENETDOWN 50 ENETUNREACH 51 ENETRESET 52
++        ECONNABORTED 53 ECONNRESET 54 ENOBUFS 55 EISCONN 56 ENOTCONN 57 ESHUTDOWN 58 ETOOMANYREFS 59
++        ETIMEDOUT 60 ECONNREFUSED 61 ELOOP 62 ENAMETOOLONG 63 EHOSTDOWN 64 EHOSTUNREACH 65 ENOTEMPTY 66
++        EUSERS 68 EDQUOT 69 ESTALE 70 EREMOTE 71 ENOLCK 77 ENOSYS 78 EOVERFLOW 84 ECANCELED 89 EIDRM 90
++        ENOMSG 91 EILSEQ 92 EBADMSG 94 EMULTIHOP 95 ENODATA 96 ENOLINK 97 ENOSR 98 ENOSTR 99 EPROTO 100
++        ETIME 101 EOPNOTSUPP 102 ENOTRECOVERABLE 104 EOWNERDEAD 105
++    }
++    other {
++        // two numbers here, one on Linux
++        ENOTSUP         45 => EOPNOTSUPP
++        // an xattr that isn't there
++        ENOATTR         93 => ENODATA
++        // what Linux's fork() fails with at the limit
++        EPROCLIM        67 => EAGAIN
++        // a file of the wrong type or format
++        EFTYPE          79 => EINVAL
++        // a network filesystem's server refused who asks
++        EAUTH           80 => EACCES
++        ENEEDAUTH       81 => EACCES
++        // a program or library that can't be run here
++        EBADEXEC        85 => ENOEXEC
++        EBADARCH        86 => ENOEXEC
++        ESHLIBVERS      87 => ENOEXEC
++        EBADMACHO       88 => ENOEXEC
++        // a network interface's queue is full
++        EQFULL         106 => ENOBUFS
++        // a right the caller lacks
++        ENOTCAPABLE    107 => EPERM
++        // the device itself failed
++        EPWROFF         82 => EIO
++        EDEVERR         83 => EIO
++        // nothing of Linux's is near: RPC's own, and a policy that isn't there
++        EBADRPC         72 => EIO
++        ERPCMISMATCH    73 => EIO
++        EPROGUNAVAIL    74 => EIO
++        EPROGMISMATCH   75 => EIO
++        EPROCUNAVAIL    76 => EIO
++        ENOPOLICY      103 => EIO
++    }
++}
++
++#[cfg(test)]
++#[path = "errno_tests.rs"]
++mod tests;
+diff --git a/os/macos_user/errno_tests.rs b/os/macos_user/errno_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..98e42e84531e4122b8683691ec1645a747b82c91
+--- /dev/null
++++ b/os/macos_user/errno_tests.rs
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! errno.rs's table, on any system; and on a Mac, the conversions over it.
++
++use super::*;
++
++#[test]
++fn every_number_is_there_once() {
++    let mut numbers = NUMBERS.to_vec();
++    numbers.sort();
++    // <sys/errno.h>'s, up to its ELAST
++    assert!(numbers.into_iter().eq(1..=107));
++}
++
++#[test]
++fn numbers_that_differ_from_linuxs() {
++    for (mac, linux) in [
++        (11, Errno::EDEADLK),
++        (35, Errno::EAGAIN),
++        (45, Errno::EOPNOTSUPP),
++        (60, Errno::ETIMEDOUT),
++        (62, Errno::ELOOP),
++        (63, Errno::ENAMETOOLONG),
++        (66, Errno::ENOTEMPTY),
++        (70, Errno::ESTALE),
++        (78, Errno::ENOSYS),
++        (84, Errno::EOVERFLOW),
++        (89, Errno::ECANCELED),
++        (93, Errno::ENODATA),
++        (96, Errno::ENODATA),
++        (102, Errno::EOPNOTSUPP),
++    ] {
++        assert_eq!(errno(mac), linux, "{mac}");
++    }
++}
++
++#[test]
++fn numbers_up_to_erange_are_linuxs() {
++    for e in (1..=34).filter(|&e| e != 11) {
++        assert_eq!(i32::from(errno(e).get()), e);
++    }
++}
++
++#[test]
++fn no_number_of_macos_is_eio() {
++    for e in [0, -1, -35, 108, 2048, 4096, i32::MAX, i32::MIN] {
++        assert_eq!(errno(e), Errno::EIO, "{e}");
++    }
++}
++
++#[cfg(target_os = "macos")]
++#[test]
++fn std_and_rustix_errors_are_converted() {
++    use std::io;
++
++    const _: () = assert!(libc::ELAST == 107, "macOS has errors the table hasn't");
++
++    assert_eq!(Errno::from(io::Error::from_raw_os_error(libc::EAGAIN)), Errno::EAGAIN);
++    assert_eq!(Errno::from(io::Error::from_raw_os_error(libc::ENOATTR)), Errno::ENODATA);
++    assert_eq!(Errno::from(io::Error::from_raw_os_error(i32::MIN)), Errno::EIO);
++    assert_eq!(Errno::from(io::Error::from(io::ErrorKind::UnexpectedEof)), Errno::EIO);
++    assert_eq!(Errno::from(rustix::io::Errno::AGAIN), Errno::EAGAIN);
++    assert_eq!(Errno::from(rustix::io::Errno::NOTSUP), Errno::EOPNOTSUPP);
++}
+diff --git a/os/macos_user/sys.rs b/os/macos_user/sys.rs
+index 4d01cded3e75ff01cbeb6055c86d09063867b02a..3e139ba4157a7dd67d41a9118f102487fa81cebe 100644
+--- a/os/macos_user/sys.rs
++++ b/os/macos_user/sys.rs
+@@ -1,35 +1,11 @@
+ // SPDX-License-Identifier: GPL-2.0
+ 
+ //! The names linux_user/mod.rs's sys module gives the files reused from
+-//! linux_user, over macOS's calls - and errno(), the one place where an error
+-//! of macOS's becomes an errno of fs/'s.
++//! linux_user, over macOS's calls.
+ 
+-use crate::util::errno::Errno;
+ use core::ffi::CStr;
+ use std::io::Error;
+ 
+-/// A macOS error as the errno fs/ expects, which is Linux's. The numbers are
+-/// the same up to ERANGE, but for 11; from there on they differ, and Linux has
+-/// another error under most of them. Those are EIO, which claims nothing.
+-pub fn errno(e: &Error) -> Errno {
+-    match e.raw_os_error() {
+-        Some(n) if n != libc::EDEADLK && (1..=libc::ERANGE).contains(&n) => Errno::new(n).unwrap_or(Errno::EIO),
+-        _ => Errno::EIO,
+-    }
+-}
+-
+-/// What errno() takes for granted, checked by the compiler.
+-macro_rules! same_number {
+-    ($($e:ident)*) => {
+-        $(const _: () = assert!(libc::$e as u32 == linux_raw_sys::errno::$e, stringify!($e));)*
+-    };
+-}
+-
+-same_number!(
+-    EPERM ENOENT ESRCH EINTR EIO ENXIO E2BIG ENOEXEC EBADF ECHILD ENOMEM EACCES EFAULT ENOTBLK EBUSY EEXIST EXDEV
+-    ENODEV ENOTDIR EISDIR EINVAL ENFILE EMFILE ENOTTY ETXTBSY EFBIG ENOSPC ESPIPE EROFS EMLINK EPIPE EDOM ERANGE
+-);
+-
+ /// rustix's, over the futex crate's.
+ pub mod futex {
+     use bcachefs_futex::{futex_wait, futex_wake, Sleep, SleepError, HZ};
+diff --git a/os/macos_user/sys_tests.rs b/os/macos_user/sys_tests.rs
+index 3f15af2b09df7f4786db137f0c715a0e0729a9a9..61cb44fe4f230af48e3207a0c537382c4dffa261 100644
+--- a/os/macos_user/sys_tests.rs
++++ b/os/macos_user/sys_tests.rs
+@@ -3,21 +3,17 @@
+ //! sys.rs, on a Mac: nothing here is any other system's.
+ 
+ use super::*;
++use crate::errcode::BchError;
++use crate::util::errno::Errno;
+ use bcachefs_futex::SleepError;
+ use core::sync::atomic::AtomicU32;
+-use std::io::ErrorKind;
+ use std::time::Duration;
+ 
+ #[test]
+-fn errors_keep_their_meaning() {
+-    assert_eq!(errno(&Error::from_raw_os_error(libc::ENOENT)), Errno::ENOENT);
+-    assert_eq!(errno(&Error::from_raw_os_error(libc::EACCES)), Errno::EACCES);
+-    assert_eq!(errno(&Error::from_raw_os_error(libc::ERANGE)), Errno::ERANGE);
+-    // 11 is Linux's EAGAIN, and 35, macOS's, is Linux's EDEADLK
+-    for e in [libc::EDEADLK, libc::EAGAIN, libc::ETIMEDOUT, libc::ENOTSUP, 0, -1, i32::MAX, i32::MIN] {
+-        assert_eq!(errno(&Error::from_raw_os_error(e)), Errno::EIO, "{e}");
+-    }
+-    assert_eq!(errno(&ErrorKind::UnexpectedEof.into()), Errno::EIO);
++fn errors_reach_fs_as_linuxs() {
++    let eagain = BchError::from(Errno::EAGAIN);
++    assert_eq!(BchError::from(Error::from_raw_os_error(libc::EAGAIN)), eagain);
++    assert_eq!(BchError::from(rustix::io::Errno::AGAIN), eagain);
+ }
+ 
+ #[test]

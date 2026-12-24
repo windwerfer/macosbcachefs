@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Sun, 6 Dec 2026 20:53:44 +0700
+Subject: [PATCH] percpu: reserve address space, commit what is used
+
+Each thread's chunk is reserved through sys::mm::reserve(), and the used
+part of the arena committed through sys::mm::commit(), in every chunk, as
+the arena grows under the allocator's lock. On Linux reserve() is the
+NORESERVE mmap it was and commit() does nothing. An OS without overcommit
+charges a chunk only for what is used, not 256 MiB per thread.
+
+Taken from winbcachefs commit 70ed7d9eeb04,
+patches/0002-percpu-reserve-address-space-commit-what-is-used.patch.
+---
+ os/linux_user/mod.rs    | 18 ++++++++++++++++++
+ os/linux_user/percpu.rs | 21 +++++++++++++--------
+ 2 files changed, 31 insertions(+), 8 deletions(-)
+
+diff --git a/os/linux_user/mod.rs b/os/linux_user/mod.rs
+index 55ffebca8ecb25271a4895d403192a17796525d2..37139280cdb2d33b778e2c095e338d84d00fc22e 100644
+--- a/os/linux_user/mod.rs
++++ b/os/linux_user/mod.rs
+@@ -10,6 +10,24 @@ mod sys {
+     pub fn gettid() -> i32 {
+         rustix::thread::gettid().as_raw_nonzero().get()
+     }
++
++    pub mod mm {
++        use rustix::mm::{mmap_anonymous, MapFlags, ProtFlags};
++
++        /* Address space, not memory - pages fault in as they're touched: */
++        pub fn reserve(len: usize) -> std::io::Result<*mut u8> {
++            let p = unsafe {
++                mmap_anonymous(core::ptr::null_mut(), len, ProtFlags::READ | ProtFlags::WRITE,
++                               MapFlags::PRIVATE | MapFlags::NORESERVE)
++            }?;
++            Ok(p.cast())
++        }
++
++        /* Overcommit: what reserve() gives is usable as it is */
++        pub fn commit(_p: *mut u8, _len: usize) -> std::io::Result<()> {
++            Ok(())
++        }
++    }
+ }
+ 
+ pub mod alloc;
+diff --git a/os/linux_user/percpu.rs b/os/linux_user/percpu.rs
+index 93fc328ddacd0e27d3e68b9c723bb027dcbce4e1..1e1dca4587a1f9601a1fbd318ae87a3d238446de 100644
+--- a/os/linux_user/percpu.rs
++++ b/os/linux_user/percpu.rs
+@@ -291,15 +291,12 @@ pub(crate) fn thread_init() {
+         return;
+     }
+ 
+-    /* Address space, not memory - pages fault in as they're touched: */
+-    use rustix::mm::{mmap_anonymous, MapFlags, ProtFlags};
+-    let chunk = match unsafe {
+-        mmap_anonymous(ptr::null_mut(), CHUNK_SIZE, ProtFlags::READ | ProtFlags::WRITE,
+-                       MapFlags::PRIVATE | MapFlags::NORESERVE)
+-    } {
+-        Ok(p) => p.cast::<u8>(),
++    /* Committed as far as the arena is used, as dynamic_alloc() commits: */
++    use super::sys::mm::{commit, reserve};
++    let chunk = match reserve(CHUNK_SIZE).and_then(|p| commit(p, s.dynamic_used).map(|()| p)) {
++        Ok(p) => p,
+         Err(e) => {
+-            eprintln!("bch_percpu_thread_init: chunk mmap failed: {}", std::io::Error::from(e));
++            eprintln!("bch_percpu_thread_init: chunk reserve failed: {e}");
+             print_threads();
+             std::process::abort();
+         }
+@@ -347,6 +344,14 @@ impl State {
+         }
+ 
+         let off = self.dynamic_used;
++        /* Commit in every thread's chunk: chunks are published under this lock, so none is missed */
++        for chunk in possible_cpus() {
++            let p = per_cpu_ptr(ptr::without_provenance::<u8>(off), chunk);
++            if let Err(e) = super::sys::mm::commit(p, size) {
++                eprintln!("alloc_percpu: committing {size} bytes failed: {e}");
++                return None;
++            }
++        }
+         self.dynamic_used += size;
+         self.size_at_grain.resize(self.dynamic_used / GRAIN, 0);
+         Some(off)

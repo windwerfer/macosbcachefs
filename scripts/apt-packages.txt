@@ -1,0 +1,8 @@
+build-essential
+libblkid-dev
+libclang-dev
+liblz4-dev
+liburcu-dev
+libzstd-dev
+pkg-config
+zlib1g-dev

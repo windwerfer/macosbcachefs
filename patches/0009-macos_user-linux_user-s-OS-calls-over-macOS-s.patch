@@ -1,0 +1,267 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 22 Dec 2026 10:14:24 +0100
+Subject: [PATCH] macos_user: linux_user's OS calls, over macOS's
+
+The names linux_user's files take from its sys module: the futex, clocks,
+the thread's id, memory's size and address space - and errno(), the one place
+where an error of macOS's becomes one of fs/'s. It passes on the numbers the
+two systems share, which the compiler checks against linux-raw-sys, and
+makes the rest EIO till there's a table for them.
+
+Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
+---
+ os/macos_user/sys.rs       | 165 +++++++++++++++++++++++++++++++++++++
+ os/macos_user/sys_tests.rs |  71 ++++++++++++++++
+ 2 files changed, 236 insertions(+)
+ create mode 100644 os/macos_user/sys.rs
+ create mode 100644 os/macos_user/sys_tests.rs
+
+diff --git a/os/macos_user/sys.rs b/os/macos_user/sys.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d01cded3e75ff01cbeb6055c86d09063867b02a
+--- /dev/null
++++ b/os/macos_user/sys.rs
+@@ -0,0 +1,165 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! The names linux_user/mod.rs's sys module gives the files reused from
++//! linux_user, over macOS's calls - and errno(), the one place where an error
++//! of macOS's becomes an errno of fs/'s.
++
++use crate::util::errno::Errno;
++use core::ffi::CStr;
++use std::io::Error;
++
++/// A macOS error as the errno fs/ expects, which is Linux's. The numbers are
++/// the same up to ERANGE, but for 11; from there on they differ, and Linux has
++/// another error under most of them. Those are EIO, which claims nothing.
++pub fn errno(e: &Error) -> Errno {
++    match e.raw_os_error() {
++        Some(n) if n != libc::EDEADLK && (1..=libc::ERANGE).contains(&n) => Errno::new(n).unwrap_or(Errno::EIO),
++        _ => Errno::EIO,
++    }
++}
++
++/// What errno() takes for granted, checked by the compiler.
++macro_rules! same_number {
++    ($($e:ident)*) => {
++        $(const _: () = assert!(libc::$e as u32 == linux_raw_sys::errno::$e, stringify!($e));)*
++    };
++}
++
++same_number!(
++    EPERM ENOENT ESRCH EINTR EIO ENXIO E2BIG ENOEXEC EBADF ECHILD ENOMEM EACCES EFAULT ENOTBLK EBUSY EEXIST EXDEV
++    ENODEV ENOTDIR EISDIR EINVAL ENFILE EMFILE ENOTTY ETXTBSY EFBIG ENOSPC ESPIPE EROFS EMLINK EPIPE EDOM ERANGE
++);
++
++/// rustix's, over the futex crate's.
++pub mod futex {
++    use bcachefs_futex::{futex_wait, futex_wake, Sleep, SleepError, HZ};
++    use core::sync::atomic::AtomicU32;
++
++    pub enum Flags {
++        PRIVATE,
++    }
++
++    pub struct Timespec {
++        pub tv_sec:  i64,
++        pub tv_nsec: i64,
++    }
++
++    /// @to in jiffies, rounded up: a wait doesn't end before it was asked to.
++    fn jiffies(to: &Timespec) -> usize {
++        const NSEC_PER_JIFFY: u64 = 1_000_000_000 / HZ as u64;
++        (to.tv_sec.max(0) as usize).saturating_mul(HZ)
++            .saturating_add((to.tv_nsec.max(0) as u64).div_ceil(NSEC_PER_JIFFY) as usize)
++    }
++
++    pub fn wait(w: &AtomicU32, _f: Flags, expected: u32, to: Option<&Timespec>) -> Result<(), SleepError> {
++        match to {
++            Some(to) => futex_wait(w, expected, Sleep::INTERRUPTIBLE.timeout(jiffies(to))),
++            None     => futex_wait(w, expected, Sleep::INTERRUPTIBLE),
++        }
++    }
++
++    pub fn wake(w: &AtomicU32, _f: Flags, n: u32) {
++        futex_wake(w, n as usize);
++    }
++}
++
++/// The thread's id, which is a u64 and unique in the system: its low bits, as
++/// task_struct's pid is an i32, and never 0, which there is "no task".
++pub fn gettid() -> i32 {
++    let mut id = 0;
++    // SAFETY: 0 is the calling thread, and @id ours to write
++    let ret = unsafe { libc::pthread_threadid_np(0, &mut id) };
++    assert_eq!(ret, 0, "macos_user: pthread_threadid_np() failed: {}", Error::from_raw_os_error(ret));
++    ((id & i32::MAX as u64) as i32).max(1)
++}
++
++/// The number @name has, of 32 bits or 64.
++fn sysctl(name: &CStr) -> Result<u64, Error> {
++    let mut buf = [0u8; 8];
++    let mut len = buf.len();
++    // SAFETY: a C string, and at most @len bytes written to @buf
++    let ret = unsafe {
++        libc::sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut len, core::ptr::null_mut(), 0)
++    };
++    match (ret, buf) {
++        (0, buf) if len == 8               => Ok(u64::from_ne_bytes(buf)),
++        (0, [a, b, c, d, ..]) if len == 4  => Ok(u32::from_ne_bytes([a, b, c, d]).into()),
++        (0, _)                             => Err(Error::other("not a number of 32 or 64 bits")),
++        _                                  => Err(Error::last_os_error()),
++    }
++}
++
++pub struct SysInfo {
++    pub totalram:  u64,
++    pub freeram:   u64,
++    pub totalswap: u64,
++    pub freeswap:  u64,
++    pub mem_unit:  u32,
++}
++
++/// Free is what's free or a cache of files: macOS leaves next to nothing
++/// unused, which the shrinkers would take for a shortage that never ends. For
++/// the same reason no swap is shown: it swaps before it has to.
++pub fn sysinfo() -> SysInfo {
++    let totalram = sysctl(c"hw.memsize").unwrap_or_else(|e| panic!("macos_user: sysctl hw.memsize: {e}"));
++
++    let available = || -> Result<u64, Error> {
++        let pages = sysctl(c"vm.page_free_count")? + sysctl(c"vm.page_pageable_external_count")?;
++        Ok(pages.saturating_mul(sysctl(c"hw.pagesize")?).min(totalram))
++    };
++    SysInfo {
++        totalram,
++        // not known: it's a hint, and no shortage is the harmless one
++        freeram:   available().unwrap_or(totalram),
++        totalswap: 0,
++        freeswap:  0,
++        mem_unit:  1,
++    }
++}
++
++/// linux_user's clocks. macOS's are as cheap as Linux's coarse ones.
++#[derive(Clone, Copy)]
++pub enum ClockId {
++    MonotonicCoarse,
++    Realtime,
++    RealtimeCoarse,
++}
++
++pub use libc::timespec as Timespec;
++
++/// Monotonic is the clock that stops while the machine sleeps, as Linux's: the
++/// one the futex crate's jiffies are counted by.
++pub fn clock_gettime(c: ClockId) -> Timespec {
++    let id = match c {
++        ClockId::MonotonicCoarse                    => libc::CLOCK_UPTIME_RAW,
++        ClockId::Realtime | ClockId::RealtimeCoarse => libc::CLOCK_REALTIME,
++    };
++    let mut t = Timespec { tv_sec: 0, tv_nsec: 0 };
++    // SAFETY: @t is ours to write
++    let ret = unsafe { libc::clock_gettime(id, &mut t) };
++    assert_eq!(ret, 0, "macos_user: clock_gettime({id}): {}", Error::last_os_error());
++    t
++}
++
++pub mod mm {
++    use rustix::mm::{mmap_anonymous, MapFlags, ProtFlags};
++    use std::io::Error;
++
++    /// Address space, not memory: a page is there once it's touched.
++    pub fn reserve(len: usize) -> Result<*mut u8, Error> {
++        // SAFETY: a new mapping, where nothing is
++        let p = unsafe {
++            mmap_anonymous(core::ptr::null_mut(), len, ProtFlags::READ | ProtFlags::WRITE, MapFlags::PRIVATE)
++        }?;
++        Ok(p.cast())
++    }
++
++    /// What reserve() gives is usable as it is.
++    pub fn commit(_p: *mut u8, _len: usize) -> Result<(), Error> {
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++#[path = "sys_tests.rs"]
++mod tests;
+diff --git a/os/macos_user/sys_tests.rs b/os/macos_user/sys_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f15af2b09df7f4786db137f0c715a0e0729a9a9
+--- /dev/null
++++ b/os/macos_user/sys_tests.rs
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! sys.rs, on a Mac: nothing here is any other system's.
++
++use super::*;
++use bcachefs_futex::SleepError;
++use core::sync::atomic::AtomicU32;
++use std::io::ErrorKind;
++use std::time::Duration;
++
++#[test]
++fn errors_keep_their_meaning() {
++    assert_eq!(errno(&Error::from_raw_os_error(libc::ENOENT)), Errno::ENOENT);
++    assert_eq!(errno(&Error::from_raw_os_error(libc::EACCES)), Errno::EACCES);
++    assert_eq!(errno(&Error::from_raw_os_error(libc::ERANGE)), Errno::ERANGE);
++    // 11 is Linux's EAGAIN, and 35, macOS's, is Linux's EDEADLK
++    for e in [libc::EDEADLK, libc::EAGAIN, libc::ETIMEDOUT, libc::ENOTSUP, 0, -1, i32::MAX, i32::MIN] {
++        assert_eq!(errno(&Error::from_raw_os_error(e)), Errno::EIO, "{e}");
++    }
++    assert_eq!(errno(&ErrorKind::UnexpectedEof.into()), Errno::EIO);
++}
++
++#[test]
++fn a_futex_wait_waits_as_long_as_asked() {
++    let to = futex::Timespec { tv_sec: 0, tv_nsec: 20_000_001 };
++    let start = std::time::Instant::now();
++    while futex::wait(&AtomicU32::new(0), futex::Flags::PRIVATE, 0, Some(&to)) != Err(SleepError::Timeout) {
++        assert!(start.elapsed() < Duration::from_secs(30), "a timed wait that never times out");
++    }
++    assert!(start.elapsed() >= Duration::from_nanos(20_000_001));
++}
++
++#[test]
++fn clocks_move_forward() {
++    let a = clock_gettime(ClockId::MonotonicCoarse);
++    std::thread::sleep(Duration::from_millis(5));
++    let b = clock_gettime(ClockId::MonotonicCoarse);
++    assert!((b.tv_sec, b.tv_nsec) > (a.tv_sec, a.tv_nsec));
++
++    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
++    assert!((now - 2..=now + 2).contains(&clock_gettime(ClockId::Realtime).tv_sec));
++}
++
++#[test]
++fn memory_is_there() {
++    let info = sysinfo();
++    // a Mac this runs on has 1 GiB at least, and every number is known
++    assert!(info.totalram >= 1 << 30);
++    assert!(info.freeram > 0 && info.freeram <= info.totalram);
++    for name in [c"vm.page_free_count", c"vm.page_pageable_external_count", c"hw.pagesize"] {
++        assert!(sysctl(name).is_ok(), "{name:?}");
++    }
++    assert!(sysctl(c"no.such.name").is_err());
++
++    let len = 1 << 28;
++    let p = mm::reserve(len).unwrap();
++    // SAFETY: inside the mapping, which is zeroed
++    unsafe {
++        assert_eq!(p.add(len - 1).read(), 0);
++        p.add(len - 1).write(1);
++        assert_eq!(p.add(len - 1).read(), 1);
++    }
++}
++
++#[test]
++fn threads_have_ids_of_their_own() {
++    let me = gettid();
++    assert!(me > 0);
++    assert_eq!(me, gettid());
++    assert_ne!(me, std::thread::spawn(gettid).join().unwrap());
++}

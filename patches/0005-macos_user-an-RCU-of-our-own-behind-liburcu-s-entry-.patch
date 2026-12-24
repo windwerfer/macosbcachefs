@@ -1,0 +1,692 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 22 Dec 2026 09:34:39 +0100
+Subject: [PATCH] macos_user: an RCU of our own behind liburcu's entry points
+
+macOS comes without liburcu. Readers publish the grace-period count they
+entered under; synchronize_rcu() bumps it and waits out the older ones.
+call_rcu() callbacks run once each on a thread of their own, a grace
+period after they were queued; polling and rcu_barrier() as liburcu's.
+
+portable.rs brings the parts of os/macos_user that name nothing of macOS's
+into Linux's test build, so their tests run there too.
+
+Taken from winbcachefs commit 70ed7d9eeb04,
+patches/0008-windows_user-an-RCU-of-our-own-behind-liburcu-s-entr.patch:
+urcu.rs, urcu_core.rs and rcu_tests.rs. Changed here: comments and messages
+for macOS; the tests call urcu.rs itself instead of going through rcu.rs,
+which on Linux would test liburcu; casts for bindgen's types there. Its
+test of leaving the process is not taken: exit() doesn't kill threads first.
+
+Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
+---
+ fs/mod.rs                   |   3 +
+ os/macos_user/portable.rs   |   7 +
+ os/macos_user/urcu.rs       | 160 +++++++++++++++++++
+ os/macos_user/urcu_core.rs  | 158 +++++++++++++++++++
+ os/macos_user/urcu_tests.rs | 296 ++++++++++++++++++++++++++++++++++++
+ 5 files changed, 624 insertions(+)
+ create mode 100644 os/macos_user/portable.rs
+ create mode 100644 os/macos_user/urcu.rs
+ create mode 100644 os/macos_user/urcu_core.rs
+ create mode 100644 os/macos_user/urcu_tests.rs
+
+diff --git a/fs/mod.rs b/fs/mod.rs
+index b2d8cd183bb3021ae7bc4d5c7918d9e3f1ce7195..1069ea9a8b5f154542a6f7b2c9c7e5d6c2e484b5 100644
+--- a/fs/mod.rs
++++ b/fs/mod.rs
+@@ -228,6 +228,9 @@ pub mod locking;
+ #[cfg_attr(kernel, path = "../os/linux_kernel/mod.rs")]
+ #[cfg_attr(not(kernel), path = "../os/linux_user/mod.rs")]
+ pub mod os;
++#[cfg(all(test, not(kernel), target_os = "linux"))]
++#[path = "../os/macos_user/portable.rs"]
++mod macos_user_portable;
+ pub use bcachefs_vstructs::{typeinfo, vstruct_family};
+ pub mod util;
+ /// The VFS, for its Rust entry points - kernel only.
+diff --git a/os/macos_user/portable.rs b/os/macos_user/portable.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf85c9826ecf5c65586697025ba2798adaef9c61
+--- /dev/null
++++ b/os/macos_user/portable.rs
+@@ -0,0 +1,7 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! What of macos_user names nothing of macOS's, in Linux's test build: tested
++//! there as well as on a Mac, and nowhere else part of a Linux build.
++
++#[path = "urcu_tests.rs"]
++mod urcu_tests;
+diff --git a/os/macos_user/urcu.rs b/os/macos_user/urcu.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6a48fb19cb56f0b5d7a48f73f5d9ac71295f46f
+--- /dev/null
++++ b/os/macos_user/urcu.rs
+@@ -0,0 +1,160 @@
++// SPDX-License-Identifier: GPL-2.0
++
++// RCU for macOS, in place of liburcu's memb flavour, a C library macOS hasn't
++// got: shim_bindings.rs include!s this, so os/linux_user/{rcu,srcu}.rs call
++// it by liburcu's names, unchanged. The grace periods are urcu_core.rs's.
++//
++// Threads register on their first read section and unregister as they exit, so
++// a thread nobody registered (a test harness's, std's) is still covered.
++// call_rcu()'s callbacks run on one thread of their own, a grace period after
++// they were queued, each exactly once.
++
++use std::sync::{Condvar, LazyLock, Mutex, OnceLock, PoisonError};
++
++use super::{rcu_head, urcu_gp_poll_state};
++use urcu_core::{lock, Local, Rcu};
++
++#[path = "urcu_core.rs"]
++mod urcu_core;
++
++mod sync {
++    pub use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize};
++    pub use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
++
++    // Spin briefly - most sections are short - then sleep: a reader may block
++    pub fn backoff(tries: &mut u32) {
++        *tries += 1;
++        if *tries < 64 {
++            std::thread::yield_now();
++        } else {
++            std::thread::sleep(std::time::Duration::from_millis(1));
++        }
++    }
++}
++
++pub static RCU: LazyLock<Rcu> = LazyLock::new(Rcu::new);
++
++std::thread_local!(static LOCAL: Local = Local::new(&RCU));
++
++pub unsafe fn rcu_init() {}
++
++// Registration is implicit, on the first read section
++pub unsafe fn rcu_register_thread() {}
++
++pub unsafe fn rcu_unregister_thread() {}
++
++// memb has no quiescent states to report; readers are tracked by their sections
++pub unsafe fn rcu_quiescent_state() {}
++
++pub unsafe fn rcu_read_lock() {
++    if LOCAL.try_with(|l| l.read_lock(&RCU)).is_err() {
++        RCU.orphan_lock();
++    }
++}
++
++pub unsafe fn rcu_read_unlock() {
++    if LOCAL.try_with(Local::read_unlock).is_err() {
++        RCU.orphan_unlock();
++    }
++}
++
++pub unsafe fn synchronize_rcu() {
++    RCU.synchronize();
++}
++
++struct Callback(*mut rcu_head);
++
++// The head is its caller's to hand over until its callback has run
++unsafe impl Send for Callback {}
++
++#[derive(Default)]
++struct Callbacks {
++    list:      Vec<Callback>,
++    // call_rcu()s ever, and callbacks run: rcu_barrier()'s
++    queued:    u64,
++    done:      u64,
++    // the furthest grace period start_poll_synchronize_rcu() asked for
++    poll_want: u64,
++}
++
++struct Queue {
++    cbs:  Mutex<Callbacks>,
++    work: Condvar,
++    ran:  Condvar,
++}
++
++fn queue() -> &'static Queue {
++    static Q: OnceLock<&'static Queue> = OnceLock::new();
++    Q.get_or_init(|| {
++        let q: &'static Queue = Box::leak(Box::new(Queue {
++            cbs:  Mutex::new(Callbacks::default()),
++            work: Condvar::new(),
++            ran:  Condvar::new(),
++        }));
++        std::thread::Builder::new()
++            .name("rcu-callbacks".into())
++            .spawn(move || callback_thread(q))
++            .unwrap_or_else(|e| panic!("macos_user: starting the RCU callback thread: {e}"));
++        q
++    })
++}
++
++fn callback_thread(q: &'static Queue) {
++    loop {
++        let batch = {
++            let mut cbs = lock(&q.cbs);
++            while cbs.list.is_empty() && RCU.is_done(cbs.poll_want) {
++                cbs = q.work.wait(cbs).unwrap_or_else(PoisonError::into_inner);
++            }
++            core::mem::take(&mut cbs.list)
++        };
++
++        RCU.synchronize();
++
++        let n = batch.len() as u64;
++        for Callback(head) in batch {
++            unsafe {
++                if let Some(func) = (*head).func {
++                    func(head);
++                }
++            }
++        }
++
++        lock(&q.cbs).done += n;
++        q.ran.notify_all();
++    }
++}
++
++pub unsafe fn call_rcu(head: *mut rcu_head, func: Option<unsafe extern "C" fn(*mut rcu_head)>) {
++    unsafe {
++        (*head).func = func;
++        (*head).next.next = core::ptr::null_mut();
++    }
++    let q = queue();
++    let mut cbs = lock(&q.cbs);
++    cbs.list.push(Callback(head));
++    cbs.queued += 1;
++    q.work.notify_one();
++}
++
++pub unsafe fn rcu_barrier() {
++    let q = queue();
++    let mut cbs = lock(&q.cbs);
++    let target = cbs.queued;
++    while cbs.done < target {
++        cbs = q.ran.wait(cbs).unwrap_or_else(PoisonError::into_inner);
++    }
++}
++
++pub unsafe fn start_poll_synchronize_rcu() -> urcu_gp_poll_state {
++    let cookie = RCU.next();
++    let q = queue();
++    let mut cbs = lock(&q.cbs);
++    cbs.poll_want = cbs.poll_want.max(cookie);
++    q.work.notify_one();
++    urcu_gp_poll_state { grace_period_id: cookie as _ }
++}
++
++pub unsafe fn poll_state_synchronize_rcu(state: urcu_gp_poll_state) -> bool {
++    RCU.is_done(state.grace_period_id as u64)
++}
+diff --git a/os/macos_user/urcu_core.rs b/os/macos_user/urcu_core.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..aad998143d23e2bdffb84c3887f4c27ffada461e
+--- /dev/null
++++ b/os/macos_user/urcu_core.rs
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! RCU's grace periods, for urcu.rs: who is reading, and waiting for them.
++//!
++//! A reader publishes the grace-period count it saw on entering its outermost
++//! section; synchronize() bumps the count and waits for every reader whose
++//! published count is older. A full fence on each side - after the reader's
++//! publish, before the updater's scan - means either the updater sees the
++//! reader, or the reader sees what the updater unlinked.
++//!
++//! What it synchronizes with is the including file's, in its sync module: std's
++//! here, a model checker's elsewhere.
++
++use super::sync::{backoff, fence, Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, MutexGuard, PoisonError};
++use std::cell::Cell;
++use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
++
++// A panicking callback must not wedge every later grace period.
++pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
++    m.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++struct Reader {
++    // 0 outside a read section, else Rcu::gp as its outermost lock saw it
++    snap: AtomicU64,
++    // Its thread has exited: whoever next holds Rcu::readers drops it
++    gone: AtomicBool,
++}
++
++type Readers = Vec<Arc<Reader>>;
++
++fn drop_gone(readers: &mut Readers) {
++    readers.retain(|r| !r.gone.load(Acquire));
++}
++
++pub struct Rcu {
++    // Grace periods started, from 1, so a reader's snap is never 0
++    gp:      AtomicU64,
++    // Every reader older than this count has left its section
++    gp_done: AtomicU64,
++    readers: Mutex<Readers>,
++    // Read sections on threads whose Local is already torn down
++    orphans: AtomicUsize,
++    // One grace period at a time: gp_done then only moves forward
++    sync:    Mutex<()>,
++}
++
++/// A thread, registered as a reader while this lives.
++pub struct Local {
++    reader:  Arc<Reader>,
++    nesting: Cell<u32>,
++}
++
++impl Local {
++    pub fn new(rcu: &Rcu) -> Self {
++        let reader = Arc::new(Reader { snap: AtomicU64::new(0), gone: AtomicBool::new(false) });
++        let mut readers = lock(&rcu.readers);
++        drop_gone(&mut readers);
++        readers.push(reader.clone());
++        drop(readers);
++        Local { reader, nesting: Cell::new(0) }
++    }
++
++    pub fn read_lock(&self, rcu: &Rcu) {
++        let n = self.nesting.get();
++        if n == 0 {
++            // Release: an updater that sees this, and not the 0 before it, has
++            // still seen the last section end
++            self.reader.snap.store(rcu.gp.load(Relaxed), Release);
++            fence(SeqCst);
++        }
++        self.nesting.set(n + 1);
++    }
++
++    pub fn read_unlock(&self) {
++        let n = self.nesting.get().saturating_sub(1);
++        self.nesting.set(n);
++        if n == 0 {
++            self.reader.snap.store(0, Release);
++        }
++    }
++}
++
++// Takes no lock: it runs as a thread's thread locals are torn down, exit()'s
++// included, where nothing should wait for another thread.
++impl Drop for Local {
++    fn drop(&mut self) {
++        self.reader.snap.store(0, Release);
++        self.reader.gone.store(true, Release);
++    }
++}
++
++impl Rcu {
++    pub fn new() -> Self {
++        Rcu {
++            gp:      AtomicU64::new(1),
++            gp_done: AtomicU64::new(1),
++            readers: Mutex::new(Vec::new()),
++            orphans: AtomicUsize::new(0),
++            sync:    Mutex::new(()),
++        }
++    }
++
++    pub fn orphan_lock(&self) {
++        self.orphans.fetch_add(1, SeqCst);
++        fence(SeqCst);
++    }
++
++    pub fn orphan_unlock(&self) {
++        self.orphans.fetch_sub(1, Release);
++    }
++
++    pub fn synchronize(&self) {
++        let _one = lock(&self.sync);
++
++        fence(SeqCst);
++        let target = self.gp.fetch_add(1, SeqCst) + 1;
++        fence(SeqCst);
++
++        let readers = {
++            let mut readers = lock(&self.readers);
++            drop_gone(&mut readers);
++            readers.clone()
++        };
++        for r in readers {
++            let mut tries = 0;
++            loop {
++                let s = r.snap.load(Acquire);
++                if s == 0 || s >= target {
++                    break;
++                }
++                backoff(&mut tries);
++            }
++        }
++        let mut tries = 0;
++        while self.orphans.load(Acquire) != 0 {
++            backoff(&mut tries);
++        }
++
++        fence(SeqCst);
++        self.gp_done.fetch_max(target, Release);
++    }
++
++    /// The next grace period to start: one the caller's readers predate.
++    pub fn next(&self) -> u64 {
++        fence(SeqCst);
++        self.gp.load(SeqCst) + 1
++    }
++
++    pub fn is_done(&self, gp: u64) -> bool {
++        self.gp_done.load(Acquire) >= gp
++    }
++
++    /// How many threads are registered, or gone and not yet dropped.
++    pub fn registered(&self) -> usize {
++        lock(&self.readers).len()
++    }
++}
+diff --git a/os/macos_user/urcu_tests.rs b/os/macos_user/urcu_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..08e210796e86a885216fe9d1e22dab550a0d360e
+--- /dev/null
++++ b/os/macos_user/urcu_tests.rs
+@@ -0,0 +1,296 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! urcu.rs, by the names linux_user's rcu.rs calls it by - directly, so that
++//! Linux's test build, where those are liburcu's, tests it too: a grace period
++//! waits for the readers before it and not for those after, and a callback
++//! runs once, after one. The last two tests have an RCU to themselves.
++
++use crate::c::{rcu_head, urcu_gp_poll_state};
++use std::collections::VecDeque;
++use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, SeqCst}};
++use std::sync::{mpsc, Arc, Mutex};
++use std::time::{Duration, Instant};
++
++#[path = "urcu.rs"]
++#[allow(dead_code)]
++mod shared;
++#[path = "urcu.rs"]
++#[allow(dead_code)]
++mod urcu;
++
++/// A read section, till it's dropped.
++struct ReadGuard;
++
++fn read_lock() -> ReadGuard {
++    unsafe { shared::rcu_read_lock() };
++    ReadGuard
++}
++
++impl Drop for ReadGuard {
++    fn drop(&mut self) {
++        unsafe { shared::rcu_read_unlock() };
++    }
++}
++
++fn synchronize() {
++    unsafe { shared::synchronize_rcu() };
++}
++
++fn barrier() {
++    unsafe { shared::rcu_barrier() };
++}
++
++#[test]
++fn nested_sections_and_an_idle_grace_period() {
++    {
++        let _a = read_lock();
++        let _b = read_lock();
++    }
++    synchronize();
++    synchronize();
++}
++
++#[test]
++fn grace_period_waits_for_an_older_reader() {
++    let released = Arc::new(AtomicBool::new(false));
++    let (entered_tx, entered_rx) = mpsc::channel();
++
++    let r = released.clone();
++    let reader = std::thread::spawn(move || {
++        let g = read_lock();
++        entered_tx.send(()).unwrap();
++        std::thread::sleep(Duration::from_millis(200));
++        r.store(true, SeqCst);
++        drop(g);
++    });
++
++    entered_rx.recv().unwrap();
++    synchronize();
++    assert!(released.load(SeqCst), "synchronize() returned inside an older read section");
++    reader.join().unwrap();
++}
++
++#[test]
++fn grace_period_does_not_wait_for_newer_readers() {
++    let stop = Arc::new(AtomicBool::new(false));
++    let s = stop.clone();
++    // A thread forever in and out of sections: each grace period must end anyway
++    let churn = std::thread::spawn(move || {
++        while !s.load(SeqCst) {
++            let _g = read_lock();
++            std::hint::spin_loop();
++        }
++    });
++
++    let start = Instant::now();
++    for _ in 0..20 {
++        synchronize();
++    }
++    stop.store(true, SeqCst);
++    churn.join().unwrap();
++    assert!(start.elapsed() < Duration::from_secs(30));
++}
++
++#[repr(C)]
++struct Counted {
++    head: rcu_head,
++    runs: Arc<AtomicU32>,
++    // set by the test while a reader blocks the grace period
++    early: Arc<AtomicBool>,
++}
++
++unsafe extern "C" fn counted_cb(head: *mut rcu_head) {
++    let obj = unsafe { Box::from_raw(head.cast::<Counted>()) };
++    assert!(!obj.early.load(SeqCst), "a callback ran before its grace period");
++    obj.runs.fetch_add(1, SeqCst);
++}
++
++fn queue_counted(runs: &Arc<AtomicU32>, early: &Arc<AtomicBool>) {
++    let obj = Box::into_raw(Box::new(Counted {
++        head:  rcu_head::default(),
++        runs:  runs.clone(),
++        early: early.clone(),
++    }));
++    unsafe { shared::call_rcu(&raw mut (*obj).head, Some(counted_cb)) };
++}
++
++#[test]
++fn callbacks_run_exactly_once() {
++    let early = Arc::new(AtomicBool::new(false));
++    let runs: Vec<_> = (0..500).map(|_| Arc::new(AtomicU32::new(0))).collect();
++    for r in &runs {
++        queue_counted(r, &early);
++    }
++    barrier();
++    assert!(runs.iter().all(|r| r.load(SeqCst) == 1));
++    barrier();
++    assert!(runs.iter().all(|r| r.load(SeqCst) == 1));
++}
++
++#[test]
++fn callback_waits_for_a_reader() {
++    let early = Arc::new(AtomicBool::new(true));
++    let runs = Arc::new(AtomicU32::new(0));
++    let (go_tx, go_rx) = mpsc::channel::<()>();
++    let (queued_tx, queued_rx) = mpsc::channel();
++
++    let (e, r) = (early.clone(), runs.clone());
++    let reader = std::thread::spawn(move || {
++        let g = read_lock();
++        queue_counted(&r, &e);
++        queued_tx.send(()).unwrap();
++        go_rx.recv().unwrap();
++        e.store(false, SeqCst);
++        drop(g);
++    });
++
++    queued_rx.recv().unwrap();
++    std::thread::sleep(Duration::from_millis(100));
++    assert_eq!(runs.load(SeqCst), 0);
++    go_tx.send(()).unwrap();
++    reader.join().unwrap();
++    barrier();
++    assert_eq!(runs.load(SeqCst), 1);
++}
++
++#[test]
++fn polled_grace_period_completes_after_its_readers() {
++    let (go_tx, go_rx) = mpsc::channel::<()>();
++    let (held_tx, held_rx) = mpsc::channel();
++    let reader = std::thread::spawn(move || {
++        let g = read_lock();
++        held_tx.send(()).unwrap();
++        go_rx.recv().unwrap();
++        drop(g);
++    });
++    held_rx.recv().unwrap();
++
++    let cookie = unsafe { shared::start_poll_synchronize_rcu() };
++    std::thread::sleep(Duration::from_millis(100));
++    assert!(!unsafe { shared::poll_state_synchronize_rcu(cookie) }, "a grace period ended under an older reader");
++
++    go_tx.send(()).unwrap();
++    reader.join().unwrap();
++    let deadline = Instant::now() + Duration::from_secs(30);
++    while !unsafe { shared::poll_state_synchronize_rcu(cookie) } {
++        assert!(Instant::now() < deadline, "a polled grace period never completed");
++        std::thread::sleep(Duration::from_millis(1));
++    }
++}
++
++#[test]
++fn threads_that_exit_leave_no_reader_behind() {
++    const THREADS: usize = 10_000;
++
++    let stop = AtomicBool::new(false);
++    std::thread::scope(|s| {
++        s.spawn(|| while !stop.load(Relaxed) {
++            unsafe { urcu::synchronize_rcu() };
++        });
++        for _ in 0..THREADS / 8 {
++            let threads: [_; 8] = std::array::from_fn(|_| s.spawn(|| unsafe {
++                urcu::rcu_read_lock();
++                urcu::rcu_read_unlock();
++            }));
++            threads.into_iter().for_each(|t| t.join().unwrap());
++        }
++        stop.store(true, Relaxed);
++    });
++    unsafe { urcu::synchronize_rcu() };
++    assert_eq!(urcu::RCU.registered(), 0);
++}
++
++const LIVE: u64 = 0x600d_600d_600d_600d;
++const DEAD: u64 = 0xdead_dead_dead_dead;
++
++/// Reused, the longest retired first, and never freed: a reader that outlives
++/// its grace period finds DEAD, not freed memory.
++#[repr(C)]
++struct Canary {
++    head:  rcu_head,
++    state: AtomicU64,
++}
++
++#[repr(align(64))]
++struct Line(AtomicU64);
++
++static IDLE: Mutex<VecDeque<&'static Canary>> = Mutex::new(VecDeque::new());
++
++unsafe impl Sync for Canary {}
++
++unsafe extern "C" fn retire(head: *mut rcu_head) {
++    let canary: &'static Canary = unsafe { &*head.cast() };
++    canary.state.store(DEAD, SeqCst);
++    IDLE.lock().unwrap().push_back(canary);
++}
++
++/// Readers follow a pointer that writers swap. It runs a hundred times as long
++/// as it took to notice rcu_read_lock() without its fence, the slowest of the
++/// mistakes tried: within 8 seconds, on x86, optimized.
++#[test]
++#[ignore = "runs for 800 seconds, and says little unless optimized"]
++fn stress() {
++    const RUN: Duration = Duration::from_secs(800);
++    const READERS: usize = 3;
++    const SPAWNERS: usize = 2;
++
++    IDLE.lock().unwrap().extend((0..64).map(|_| -> &Canary {
++        Box::leak(Box::new(Canary { head: rcu_head::default(), state: AtomicU64::new(DEAD) }))
++    }));
++    let fresh = || {
++        let canary = IDLE.lock().unwrap().pop_front().unwrap();
++        canary.state.store(LIVE, SeqCst);
++        std::ptr::from_ref(canary).cast_mut()
++    };
++    let current = AtomicPtr::new(fresh());
++
++    // Out of any cache: a reader's stores wait here, its section's own behind
++    // them, while its loads go ahead - which rcu_read_lock()'s fence must stop
++    const AWAY: usize = 48;
++    let memory: Vec<Line> = (0..1 << 20).map(|_| Line(AtomicU64::new(0))).collect();
++    let next = AtomicUsize::new(0);
++
++    let start = Instant::now();
++    let noticed = Mutex::new(None);
++    let running = || start.elapsed() < RUN && noticed.lock().unwrap().is_none();
++    let notice = |what: &str| {
++        noticed.lock().unwrap().get_or_insert_with(|| format!("{what} after {:?}", start.elapsed()));
++    };
++    let read = |sections: u32| for _ in 0..sections {
++        let at = next.fetch_add(AWAY, Relaxed) % (memory.len() - AWAY);
++        memory[at..][..AWAY].iter().for_each(|l| l.0.store(1, Relaxed));
++        unsafe { urcu::rcu_read_lock() };
++        let canary = unsafe { &*current.load(Acquire) };
++        if (0..256).any(|_| canary.state.load(Relaxed) != LIVE) {
++            notice("a reader found a retired object");
++        }
++        unsafe { urcu::rcu_read_unlock() };
++    };
++
++    std::thread::scope(|s| {
++        for _ in 0..READERS {
++            s.spawn(|| while running() { read(1000) });
++        }
++        for _ in 0..SPAWNERS {
++            s.spawn(|| while running() {
++                s.spawn(|| read(10)).join().unwrap();
++                // A thread that registers drops those that are gone
++                if urcu::RCU.registered() > READERS + SPAWNERS {
++                    notice("exited readers piled up");
++                }
++            });
++        }
++        s.spawn(|| while running() {
++            let old = current.swap(fresh(), AcqRel);
++            unsafe { urcu::synchronize_rcu() };
++            unsafe { retire(old.cast()) };
++        });
++        s.spawn(|| while running() {
++            let old = current.swap(fresh(), AcqRel);
++            unsafe { urcu::call_rcu(old.cast(), Some(retire)) };
++            unsafe { urcu::rcu_barrier() };
++        });
++    });
++    unsafe { urcu::rcu_barrier() };
++    assert_eq!(noticed.into_inner().unwrap(), None);
++}

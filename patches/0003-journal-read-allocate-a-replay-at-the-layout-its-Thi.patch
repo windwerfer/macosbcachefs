@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 15 Dec 2026 17:33:04 +0100
+Subject: [PATCH] journal/read: allocate a replay at the layout its ThinBox
+ frees
+
+JournalReplay::alloc() took its memory from kvzalloc(), which aligns to
+the size, up to a page; the ThinBox it goes into frees it by
+RcuFreeing::free(), at Layout::for_value(), aligned to 8. glibc's free()
+doesn't look at the layout, so nothing shows on Linux. Rust's std
+allocator on Windows does: an alignment past 16 is over-allocated, the
+heap block's address kept before the pointer returned, and freed at 8 it
+hands HeapFree() that pointer, inside the block. There the process ended
+with STATUS_HEAP_CORRUPTION once an unclean filesystem's journal replays
+were freed.
+
+ThinBox::pin_init() allocates at the layout ThinBox's drop frees at.
+
+Seen with a global allocator that keeps each allocation's alignment and
+compares it at dealloc: over the reads of our test images, these were
+the only ones that differed.
+
+Taken from winbcachefs commit 70ed7d9eeb04,
+patches/0004-journal-read-allocate-a-replay-at-the-layout-its-Thi.patch.
+---
+ fs/journal/read.rs | 19 ++++++++++++-------
+ 1 file changed, 12 insertions(+), 7 deletions(-)
+
+diff --git a/fs/journal/read.rs b/fs/journal/read.rs
+index d5693770fa641fa8947b1a3fb177e47315ba065b..1b0cf00c1409e067e553e099b44ecd67c4b488fc 100644
+--- a/fs/journal/read.rs
++++ b/fs/journal/read.rs
+@@ -23,14 +23,14 @@ use crate::os::kernel::local_clock;
+ use crate::os::workqueue::Queue;
+ use crate::sb::{members::{sb_member, DevIoRef, DevReadRefKind}, members_format::MemberErrorType};
+ use crate::types::{GenRadix, Le32};
+-use crate::util::alloc::{kvzalloc, AllocError, Flags, Vec};
++use crate::util::alloc::{AllocError, Flags, Vec};
+ use crate::util::par::{self, Backend};
+ use crate::util::thin::{ThinBox, ThinRef};
+-use crate::util::vstructs::{cast_plain, cast_plain_mut, UnvalidatedWalk, Head, SelfSized, Unvalidated};
++use crate::util::vstructs::{cast_plain, cast_plain_mut, UnvalidatedWalk, Head, SelfSized, Unsized, Unvalidated};
+ use crate::util::{DateTime, Printbuf, ToText};
+ use crate::{field, fs_fatal_error, fsck_err, fsck_err_on, message, new_lock, prt,
+     ratelimit, warn_on};
+-use pin_init::{stack_pin_init, zeroed, Zeroable};
++use pin_init::{pin_init_from_closure, stack_pin_init, zeroed, Zeroable};
+ 
+ pub use crate::format::JsetEntryType;
+ 
+@@ -86,11 +86,16 @@ impl JournalReplay {
+     /// A replay of jset @j, read with checksum @csum_good: no ptrs yet - its
+     /// fields zeroed are that.
+     fn alloc(fs: &Fs, j: &[u8], csum_good: bool) -> Result<Replay, BchError> {
+-        let p = kvzalloc::<Self>(Self::J_AT + j.len()).map_err(|_| fs.err(Errcode::ENOMEM_journal_entry_add))?;
+-        let mut r: Replay = unsafe {
+-            core::ptr::copy_nonoverlapping(j.as_ptr(), p.as_ptr().cast::<u8>().add(Self::J_AT), j.len());
+-            ThinBox::from_raw(p.cast())
++        // at the layout ThinBox's drop frees it at: not kvzalloc()'s, which
++        // aligns to its size, up to a page
++        let nr = core::ptr::metadata(<Self as Unsized>::from_raw(core::ptr::null(), Self::J_AT + j.len()));
++        let copy = unsafe {
++            pin_init_from_closure(|r: *mut Self| {
++                core::ptr::copy_nonoverlapping(j.as_ptr(), r.cast::<u8>().add(Self::J_AT), j.len());
++                Ok(())
++            })
+         };
++        let mut r = ThinBox::pin_init(nr, copy).map_err(|_: AllocError| fs.err(Errcode::ENOMEM_journal_entry_add))?;
+         r.csum_good = csum_good;
+         Ok(r)
+     }

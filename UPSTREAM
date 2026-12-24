@@ -1,0 +1,5 @@
+# Pinned upstream for the patch series in patches/. This project moves its pin on its own, not with its siblings.
+sha=66f0d4964a367d006e91e6a592eef4785eec3de5
+short=66f0d49
+date=2026-12-15
+url=https://github.com/koverstreet/bcachefs-tools.git

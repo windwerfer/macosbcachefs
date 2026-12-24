@@ -1,0 +1,36 @@
+# Pitfalls
+
+What broke, or will if nobody knows. Short entries: what, why, what to do. Newest first within a section.
+
+## Engine and macOS
+
+- **Error numbers differ between Linux and macOS** (`EAGAIN` is 35 here, 11 on Linux; 35 is `EDEADLK` on
+  Linux), and the compiler cannot notice a mix-up. The engine expects Linux's, so our layer translates. Make an engine error
+  from a `std` or `rustix` error with `?` or `Errno::from`, which use the one table, `os/macos_user/errno.rs`;
+  never with `Errno::new(e.raw_os_error())`. The other way has no table: an engine errno given to
+  `io::Error::from_raw_os_error`, or to macOS as a return value, means something else there. To find who uses the raw conversions, remove the four `impl From<...>` in a scratch copy
+  and build for a Mac: the compiler names every user.
+- **`cargo check` is not enough.** The engine has constants that are only evaluated during code generation
+  (RCU traits). Check with `cargo build`; no Mac or linker is needed for the library.
+- **`os_sync_*` needs macOS 14.4** and takes 4 or 8 bytes, not single bytes. The older `__ulock_*` calls
+  are private. The calls are linked directly, so an older macOS should refuse to start the program.
+- **A raw disk takes only whole blocks of its own**, and the engine reads single 512-byte sectors. `source.rs`
+  reads a disk through a buffer of whole blocks; do not bypass it.
+- **Opening a named pipe waits for its other end.** Look at what a path is before opening it.
+- **`shim_bindings.rs` is written by hand.** After moving the pin, compare it with what bindgen makes on Linux.
+- **Without a passphrase the open of an encrypted image waits for one.** Read the superblock first and refuse, or
+  pass the passphrase.
+- **Threads and RCU:** the engine's work belongs on one main thread that registers properly; test harness
+  threads caused trouble in `androidbcachefs` (`docs/pitfalls.md` there).
+
+- **Git run in a damaged `bcachefs-tools/` acts on this repository**, because git looks for a repository in
+  the parent folders. Scripts source `scripts/lib.sh`, which stops that; by hand, check
+  `git -C bcachefs-tools rev-parse --show-toplevel`.
+
+## Testing on Macs
+
+- **The owner's Macs are Intel machines patched with OpenCore Legacy Patcher**, which can relax system
+  security. A mount that works there may be refused on a normal Mac.
+- **macOS 26 is the last version for Intel.** Most users will have Apple Silicon, which we can only test in
+  GitHub's hosted CI.
+- **macOS offers to initialize a bcachefs disk.** Initializing erases it: Ignore or Eject.

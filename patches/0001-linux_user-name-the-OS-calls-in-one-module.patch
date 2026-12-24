@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Sun, 6 Dec 2026 20:53:44 +0700
+Subject: [PATCH] linux_user: name the OS calls in one module
+
+kernel, sched, shrinker and spinlock take their OS calls from a small sys
+module in linux_user/mod.rs, which re-exports rustix's, instead of naming
+rustix. A port to another OS can then reuse those files by path, with a sys
+of its own under the same names. No change in what is called.
+
+Taken from winbcachefs commit 70ed7d9eeb04,
+patches/0001-linux_user-name-the-OS-calls-in-one-module.patch.
+Changed here: the comment above sys named os/windows_user, which this tree
+does not have.
+
+Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
+---
+ os/linux_user/kernel.rs   |  6 +++---
+ os/linux_user/mod.rs      | 12 ++++++++++++
+ os/linux_user/sched.rs    |  6 +++---
+ os/linux_user/shrinker.rs |  2 +-
+ os/linux_user/spinlock.rs |  2 +-
+ 5 files changed, 20 insertions(+), 8 deletions(-)
+
+diff --git a/os/linux_user/kernel.rs b/os/linux_user/kernel.rs
+index 510ff0f9fa09370cb3eb8cb7142b8b94b8eb742d..e2fa7d7319b95239c85dd04f008d0814405befe6 100644
+--- a/os/linux_user/kernel.rs
++++ b/os/linux_user/kernel.rs
+@@ -5,7 +5,7 @@ mod common;
+ pub use bcachefs_shim::sync::SetOnce;
+ pub use common::*;
+ 
+-use rustix::time::{clock_gettime, ClockId, Timespec};
++use super::sys::{clock_gettime, ClockId, Timespec};
+ 
+ pub const PAGE_SIZE: usize = 4096;
+ /// A file offset is an i64.
+@@ -34,13 +34,13 @@ pub fn random_u64() -> u64 {
+ }
+ 
+ pub fn totalram_bytes() -> usize {
+-    let info = rustix::system::sysinfo();
++    let info = super::sys::sysinfo();
+     info.totalram as usize * info.mem_unit as usize
+ }
+ 
+ /// Free memory: sysinfo() has no MemAvailable.
+ pub fn mem_available_bytes() -> usize {
+-    let info = rustix::system::sysinfo();
++    let info = super::sys::sysinfo();
+     info.freeram as usize * info.mem_unit as usize
+ }
+ 
+diff --git a/os/linux_user/mod.rs b/os/linux_user/mod.rs
+index aecd6dab4d69044d271803effc23243110ec3a95..55ffebca8ecb25271a4895d403192a17796525d2 100644
+--- a/os/linux_user/mod.rs
++++ b/os/linux_user/mod.rs
+@@ -1,5 +1,17 @@
+ // SPDX-License-Identifier: GPL-2.0
+ 
++// What the modules another OS's port reuses by path take from the OS: its own
++// sys has the same names.
++mod sys {
++    pub use rustix::system::sysinfo;
++    pub use rustix::thread::futex;
++    pub use rustix::time::{clock_gettime, ClockId, Timespec};
++
++    pub fn gettid() -> i32 {
++        rustix::thread::gettid().as_raw_nonzero().get()
++    }
++}
++
+ pub mod alloc;
+ pub mod alloc_tag;
+ #[path = "../bio/mod.rs"]
+diff --git a/os/linux_user/sched.rs b/os/linux_user/sched.rs
+index ec98932e8405e4d9de9188f0f1ff9da872f02728..88a8a4273d2aa4aaf554778527c0066075fd51fc 100644
+--- a/os/linux_user/sched.rs
++++ b/os/linux_user/sched.rs
+@@ -10,7 +10,7 @@ use core::ffi::{c_char, c_int, c_void};
+ use crate::util::ffi::{c_long, c_ulong};
+ use core::ptr::{null_mut, NonNull};
+ use core::sync::atomic::{fence, AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
+-use rustix::thread::futex;
++use super::sys::futex;
+ use std::time::{Duration, Instant};
+ 
+ pub use bcachefs_futex::{TASK_FREEZABLE, TASK_IDLE, TASK_INTERRUPTIBLE, TASK_KILLABLE, TASK_NOLOAD,
+@@ -58,7 +58,7 @@ fn task_new() -> *mut task_struct {
+ 
+     unsafe {
+         (*p).state = AtomicU32::new(TASK_RUNNING);
+-        (*p).pid = rustix::thread::gettid().as_raw_nonzero().get();
++        (*p).pid = super::sys::gettid();
+         (*p).usage = AtomicU32::new(1);
+     }
+     p
+@@ -289,7 +289,7 @@ pub fn linux_thread_init() {
+ 
+     unsafe {
+         /* only knowable from in here */
+-        (*p).pid = rustix::thread::gettid().as_raw_nonzero().get();
++        (*p).pid = super::sys::gettid();
+         c::rcu_register_thread();
+         super::percpu::thread_init();
+     }
+diff --git a/os/linux_user/shrinker.rs b/os/linux_user/shrinker.rs
+index b8a445427fe5e9aa72930a9384fd131f0aa48ca5..ecdc05fc7864488ca2a41b2133f8bc42e44c0985 100644
+--- a/os/linux_user/shrinker.rs
++++ b/os/linux_user/shrinker.rs
+@@ -142,7 +142,7 @@ pub fn run_shrinkers(gfp: Flags, allocation_failed: bool) {
+         return;
+     }
+ 
+-    let info = rustix::system::sysinfo();
++    let info = super::sys::sysinfo();
+ 
+     /* Aim for 6% of physical RAM free without anything in swap */
+     let want_shrink = (info.totalram >> 4) as i64 - info.freeram as i64
+diff --git a/os/linux_user/spinlock.rs b/os/linux_user/spinlock.rs
+index f66eb35274a2f55edd963f476bc36b169dd24fd4..761245b499cee819d179c1af2066ae3f104d83d4 100644
+--- a/os/linux_user/spinlock.rs
++++ b/os/linux_user/spinlock.rs
+@@ -11,7 +11,7 @@ use crate::os::lockdep::LockClass;
+ use core::convert::Infallible;
+ use core::ffi::CStr;
+ use core::sync::atomic::{AtomicU32, Ordering::{Acquire, Relaxed, Release}};
+-use rustix::thread::futex;
++use super::sys::futex;
+ 
+ const UNLOCKED: u32 = 0;
+ const LOCKED: u32 = 1;

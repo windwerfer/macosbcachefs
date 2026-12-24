@@ -1,0 +1,6 @@
+/bcachefs-tools/
+target/
+/.claude/
+*.img
+*.img.gz
+.DS_Store

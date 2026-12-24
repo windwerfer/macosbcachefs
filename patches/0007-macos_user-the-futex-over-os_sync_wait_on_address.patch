@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 22 Dec 2026 09:39:47 +0100
+Subject: [PATCH] macos_user: the futex over os_sync_wait_on_address()
+
+futex/user.rs takes jiffies(), wait() and wake() from os/macos_user on
+macOS; its task states and its buckets, which a byte's waiters wait on, are
+used as they are. The calls are the public ones, macOS 14.4's.
+
+The tests go through futex_wait() and futex_wake(), so Linux's test build
+runs them over the syscall and the same buckets.
+
+Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
+---
+ futex/lib.rs                 |   4 ++
+ futex/user.rs                |  13 ++++
+ os/macos_user/futex.rs       |  73 +++++++++++++++++++
+ os/macos_user/futex_tests.rs | 136 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 226 insertions(+)
+ create mode 100644 os/macos_user/futex.rs
+ create mode 100644 os/macos_user/futex_tests.rs
+
+diff --git a/futex/lib.rs b/futex/lib.rs
+index da4b2d73575e68f9851ae7ba1d1a946a55152a86..977fd605ba30c0b27a64312fe2d08f6bc1a7869b 100644
+--- a/futex/lib.rs
++++ b/futex/lib.rs
+@@ -27,6 +27,10 @@ mod port;
+ #[path = "user.rs"]
+ mod port;
+ 
++#[cfg(all(test, not(kernel)))]
++#[path = "../os/macos_user/futex_tests.rs"]
++mod tests;
++
+ pub use port::{jiffies, HZ, TASK_FREEZABLE, TASK_IDLE, TASK_INTERRUPTIBLE, TASK_KILLABLE, TASK_NOLOAD,
+                TASK_RUNNING, TASK_UNINTERRUPTIBLE, TASK_WAKEKILL};
+ 
+diff --git a/futex/user.rs b/futex/user.rs
+index dc9f83b66fa05b7be6cb09bd67872dcb38ac2965..a8553461f87d1e230593b79d5baf0969041c80f4 100644
+--- a/futex/user.rs
++++ b/futex/user.rs
+@@ -5,9 +5,19 @@
+ //! hashed there bumps.
+ 
+ use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
++#[cfg(not(target_os = "macos"))]
+ use rustix::thread::futex;
++#[cfg(not(target_os = "macos"))]
+ use rustix::time::{clock_gettime, ClockId};
+ 
++#[cfg(target_os = "macos")]
++#[path = "../os/macos_user/futex.rs"]
++mod macos;
++#[cfg(target_os = "macos")]
++pub use macos::jiffies;
++#[cfg(target_os = "macos")]
++pub(crate) use macos::{wait, wake};
++
+ pub const TASK_RUNNING:         u32 = 0;
+ pub const TASK_INTERRUPTIBLE:   u32 = 1;
+ pub const TASK_UNINTERRUPTIBLE: u32 = 2;
+@@ -28,11 +38,13 @@ const NSEC_PER_JIFFY: u64 = NSEC_PER_SEC / HZ as u64;
+ 
+ /// The jiffies count: the kernel's computed from sched_clock(), the coarse
+ /// monotonic clock here.
++#[cfg(not(target_os = "macos"))]
+ pub fn jiffies() -> usize {
+     let t = clock_gettime(ClockId::MonotonicCoarse);
+     ((t.tv_sec as u64 * NSEC_PER_SEC + t.tv_nsec as u64) / NSEC_PER_JIFFY) as usize
+ }
+ 
++#[cfg(not(target_os = "macos"))]
+ pub(crate) fn wait(w: &AtomicU32, expected: u32, timeout: Option<usize>) -> bool {
+     let ns = timeout.map(|t| (t as u64).saturating_mul(NSEC_PER_JIFFY));
+     let to = ns.map(|ns| futex::Timespec { tv_sec: (ns / NSEC_PER_SEC) as _, tv_nsec: (ns % NSEC_PER_SEC) as _ });
+@@ -41,6 +53,7 @@ pub(crate) fn wait(w: &AtomicU32, expected: u32, timeout: Option<usize>) -> bool
+ 
+ /// By @w's address alone: it may be gone, which the syscall only looks up -
+ /// failing, or waking whatever waits there now.
++#[cfg(not(target_os = "macos"))]
+ pub(crate) fn wake(w: *const AtomicU32, n: usize) {
+     let n = i32::try_from(n).unwrap_or(i32::MAX);
+     let _ = unsafe { libc::syscall(libc::SYS_futex, w, libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, n) };
+diff --git a/os/macos_user/futex.rs b/os/macos_user/futex.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1cf9325833dc960d11d22dfcd3882755fd00a7bb
+--- /dev/null
++++ b/os/macos_user/futex.rs
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! macOS's futex, for the futex crate's user.rs: os_sync_wait_on_address() and
++//! os_sync_wake_by_address_*(), public since macOS 14.4 - on an older one the
++//! program doesn't start, for want of the symbols.
++//!
++//! No wake is lost. The kernel compares the word with @expected under a lock
++//! its wakes on the address take too, and sleeps before it's dropped. A waker
++//! writes the word, then wakes: a waiter that took the lock first is found
++//! asleep; one that takes it after sees the word written, and doesn't sleep.
++//!
++//! A wait may return for nothing: a signal, a word paged out, no memory for a
++//! waiter, or another primitive's waiter still leaving an address that was
++//! reused. All are reported as a wake, as futex_wait() allows: its callers
++//! check their condition again, and go back to sleep. Only a timeout that ran
++//! out is one.
++
++use super::{NSEC_PER_JIFFY, NSEC_PER_SEC};
++use core::sync::atomic::{AtomicU32, Ordering};
++use std::io::Error;
++
++/// Both calls take a word of 4 bytes or 8, and have to agree on which.
++const WORD: usize = size_of::<AtomicU32>();
++
++/// The jiffies count, from a clock that stops while the machine sleeps, as
++/// Linux's monotonic one does: the clock the waits' timeouts run on.
++pub fn jiffies() -> usize {
++    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
++    // SAFETY: @t is ours to write
++    let ret = unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut t) };
++    assert_eq!(ret, 0, "macos_user: clock_gettime(CLOCK_UPTIME_RAW): {}", Error::last_os_error());
++    ((t.tv_sec as u64 * NSEC_PER_SEC + t.tv_nsec as u64) / NSEC_PER_JIFFY) as usize
++}
++
++pub(crate) fn wait(w: &AtomicU32, expected: u32, timeout: Option<usize>) -> bool {
++    let ret = match timeout {
++        None => {
++            // SAFETY: @w is a live, aligned word
++            unsafe {
++                libc::os_sync_wait_on_address(w.as_ptr().cast(), expected.into(), WORD,
++                                              libc::OS_SYNC_WAIT_ON_ADDRESS_NONE)
++            }
++        }
++        // refused, as no timeout at all: the wait that's over at once
++        Some(0) => return w.load(Ordering::SeqCst) != expected,
++        Some(jiffies) => {
++            // capped, that the kernel's "now plus this" doesn't wrap: 292 years
++            let ns = (jiffies as u64).saturating_mul(NSEC_PER_JIFFY).min(i64::MAX as u64);
++            // SAFETY: @w is a live, aligned word
++            unsafe {
++                libc::os_sync_wait_on_address_with_timeout(w.as_ptr().cast(), expected.into(), WORD,
++                                                           libc::OS_SYNC_WAIT_ON_ADDRESS_NONE,
++                                                           libc::OS_CLOCK_MACH_ABSOLUTE_TIME, ns)
++            }
++        }
++    };
++    ret >= 0 || Error::last_os_error().raw_os_error() != Some(libc::ETIMEDOUT)
++}
++
++/// By @w's address alone, which the kernel only looks up: the word may be
++/// gone. An error is no waiter there, or one that isn't ours.
++pub(crate) fn wake(w: *const AtomicU32, n: usize) {
++    let w = w.cast_mut().cast();
++    // SAFETY: neither call reads or writes @w
++    let _ = unsafe {
++        match n {
++            0 => 0,
++            1 => libc::os_sync_wake_by_address_any(w, WORD, libc::OS_SYNC_WAKE_BY_ADDRESS_NONE),
++            // more than were asked for is a wake for nothing to the rest
++            _ => libc::os_sync_wake_by_address_all(w, WORD, libc::OS_SYNC_WAKE_BY_ADDRESS_NONE),
++        }
++    };
++}
+diff --git a/os/macos_user/futex_tests.rs b/os/macos_user/futex_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6caea48c4c6089474065eabdf6bdb1496d8eba02
+--- /dev/null
++++ b/os/macos_user/futex_tests.rs
+@@ -0,0 +1,136 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! The futex crate, by what fs/ calls: on macOS over macos_user's futex.rs, on
++//! Linux over the syscall, the bytes' buckets the same code on both.
++
++use super::{futex_wait, futex_wake, jiffies, FutexWord, Sleep, SleepError, HZ};
++use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering::SeqCst};
++use std::time::{Duration, Instant};
++
++/// A timed wait on @w, which holds @val and nobody wakes: it runs out, not
++/// early, and a wake for nothing is only waited out.
++fn runs_out<W: FutexWord>(w: &W, val: W::Val) {
++    const WAIT: usize = HZ / 20;
++    let start = Instant::now();
++    while futex_wait(w, val, Sleep::INTERRUPTIBLE.timeout(WAIT)) != Err(SleepError::Timeout) {
++        assert!(start.elapsed() < Duration::from_secs(30), "a timed wait that never times out");
++    }
++    assert!(start.elapsed() >= Duration::from_millis((WAIT * 1000 / HZ) as u64));
++}
++
++#[test]
++fn a_timed_wait_runs_out() {
++    runs_out(&AtomicU32::new(7), 7);
++    runs_out(&AtomicU8::new(7), 7);
++}
++
++#[test]
++fn no_time_at_all_is_a_timeout() {
++    let none = Sleep::INTERRUPTIBLE.timeout(0);
++    assert_eq!(futex_wait(&AtomicU32::new(7), 7, none), Err(SleepError::Timeout));
++    assert_eq!(futex_wait(&AtomicU32::new(7), 8, none), Ok(()));
++    assert_eq!(futex_wait(&AtomicU8::new(7), 8, none), Ok(()));
++}
++
++#[test]
++fn a_changed_word_is_not_slept_on() {
++    // no timeout and no waker: these return, or the test hangs
++    assert_eq!(futex_wait(&AtomicU32::new(1), 0, Sleep::UNINTERRUPTIBLE), Ok(()));
++    assert_eq!(futex_wait(&AtomicU8::new(1), 0, Sleep::UNINTERRUPTIBLE), Ok(()));
++    // the top bits are compared too
++    assert_eq!(futex_wait(&AtomicU32::new(1 << 31), 0, Sleep::UNINTERRUPTIBLE), Ok(()));
++}
++
++#[test]
++fn a_wake_of_nobody_does_nothing() {
++    futex_wake(&AtomicU32::new(0), 1);
++    futex_wake(&AtomicU32::new(0), usize::MAX);
++    futex_wake(&AtomicU8::new(0), 1);
++}
++
++#[test]
++fn jiffies_count_milliseconds() {
++    let (j, t) = (jiffies(), Instant::now());
++    std::thread::sleep(Duration::from_millis(100));
++    let (j, t) = (jiffies() - j, t.elapsed().as_millis() as usize);
++    // the coarse clock's tick, at either end
++    assert!(j + 20 >= t * HZ / 1000 && j <= t * HZ / 1000 + 20, "{j} jiffies in {t} ms");
++}
++
++/// Two threads take turns through a word each writes and wakes the other by,
++/// with no timeout: a lost wake is a hang.
++#[test]
++fn turns_lose_no_wake() {
++    const TURNS: u32 = 20_000;
++
++    let word = AtomicU32::new(0);
++    std::thread::scope(|s| for me in 0..2 {
++        let word = &word;
++        s.spawn(move || while { let v = word.load(SeqCst); v < TURNS } {
++            let v = word.load(SeqCst);
++            if v % 2 == me && v < TURNS {
++                word.store(v + 1, SeqCst);
++                futex_wake(word, 1);
++            } else {
++                let _ = futex_wait(word, v, Sleep::UNINTERRUPTIBLE);
++            }
++        });
++    });
++    assert!(word.load(SeqCst) >= TURNS);
++}
++
++/// The same with bytes, more of them than there are buckets, so that some
++/// share one: a wake for another's byte must not be taken for one's own, nor
++/// one's own be lost in it.
++#[test]
++fn bytes_sharing_a_bucket_lose_no_wake() {
++    const PAIRS: usize = 80;
++    const TURNS: u8 = 200;
++
++    let bytes: Vec<AtomicU8> = (0..PAIRS).map(|_| AtomicU8::new(0)).collect();
++    std::thread::scope(|s| for w in &bytes {
++        for me in 0..2 {
++            s.spawn(move || loop {
++                let v = w.load(SeqCst);
++                if v >= TURNS {
++                    break;
++                }
++                if v % 2 == me {
++                    w.store(v + 1, SeqCst);
++                    futex_wake(w, 1);
++                } else {
++                    let _ = futex_wait(w, v, Sleep::UNINTERRUPTIBLE);
++                }
++            });
++        }
++    });
++    assert!(bytes.iter().all(|w| w.load(SeqCst) == TURNS));
++}
++
++#[test]
++fn a_wake_of_all_wakes_all() {
++    const WAITERS: usize = 8;
++
++    let (go, asleep, woken) = (AtomicU32::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
++    let late = AtomicBool::new(false);
++    std::thread::scope(|s| {
++        for _ in 0..WAITERS {
++            s.spawn(|| {
++                asleep.fetch_add(1, SeqCst);
++                while go.load(SeqCst) == 0 {
++                    let _ = futex_wait(&go, 0, Sleep::UNINTERRUPTIBLE);
++                }
++                assert!(late.load(SeqCst), "a waiter past a word nobody had written");
++                woken.fetch_add(1, SeqCst);
++            });
++        }
++        while asleep.load(SeqCst) < WAITERS {
++            std::thread::yield_now();
++        }
++        std::thread::sleep(Duration::from_millis(20));
++        late.store(true, SeqCst);
++        go.store(1, SeqCst);
++        futex_wake(&go, usize::MAX);
++    });
++    assert_eq!(woken.load(SeqCst), WAITERS);
++}

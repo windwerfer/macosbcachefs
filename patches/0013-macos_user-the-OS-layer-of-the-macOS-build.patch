@@ -1,0 +1,323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 22 Dec 2026 10:14:24 +0100
+Subject: [PATCH] macos_user: the OS layer of the macOS build
+
+fs/ takes os/macos_user on macOS: linux_user's files, by path, but for the
+modules that are its own. Outside it, only what selects the one or the
+other: the prompt, the shim's bindings, which are by hand where there is no
+liburcu to run bindgen on, and the dependencies that are Linux's alone.
+
+fs/posix/dev.rs's test compares dev_t with the C library's makedev(), whose
+numbers on macOS are laid out differently: not built there.
+
+shim_bindings.rs is after os/windows_user/shim_bindings.rs, and the switch
+after winbcachefs 70ed7d9eeb04, patches 0006 and 0007.
+
+Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
+---
+ fs/Cargo.toml                  | 10 ++--
+ fs/mod.rs                      |  3 +-
+ fs/posix/dev.rs                |  2 +-
+ fs/util/mod.rs                 |  2 +-
+ fs/util/prompt.rs              |  1 +
+ os/linux_user/shim/build.rs    | 10 ++++
+ os/linux_user/workqueue.rs     |  1 +
+ os/macos_user/mod.rs           | 92 ++++++++++++++++++++++++++++++++++
+ os/macos_user/shim_bindings.rs | 73 +++++++++++++++++++++++++++
+ 9 files changed, 188 insertions(+), 6 deletions(-)
+ create mode 100644 os/macos_user/mod.rs
+ create mode 100644 os/macos_user/shim_bindings.rs
+
+diff --git a/fs/Cargo.toml b/fs/Cargo.toml
+index 03ddf8dd8855c714afe407bdb3aa95d4f9230fe0..6300cd390ff04445ef1ae6e3869b2624413c42c3 100644
+--- a/fs/Cargo.toml
++++ b/fs/Cargo.toml
+@@ -75,8 +75,6 @@ rustix   = { version = "1.1.4", features = ["event", "fs", "mm", "system", "term
+ # os/linux_user/blkdev.rs's preadv()/pwritev2(), and stacktrace.rs's signal
+ # and symbol lookups.
+ libc     = "0.2.69"
+-# os/linux_user/blkdev.rs's IO.
+-io-uring = "0.7"
+ # os/linux_user/stacktrace.rs's unwinding and symbols.
+ backtrace = "0.3"
+ # os/linux_user/checksum.rs's crc32c(), in hardware on x86 and arm64.
+@@ -91,9 +89,15 @@ sha2     = { version = "0.11", default-features = false }
+ scrypt   = { version = "0.12", default-features = false }
+ # os/linux_user's Mutex, RwSem and PercpuRwSem.
+ parking_lot = "0.12"
++zeroize  = { version = "1", optional = true, features = ["std", "zeroize_derive"] }
++
++# Linux's alone: os/linux_user's, and util/prompt/userspace.rs's. os/macos_user
++# does without.
++[target.'cfg(all(not(kernel), not(target_os = "macos")))'.dependencies]
+ owo-colors = "4"
+ log      = { version = "0.4", features = ["std"] }
+-zeroize  = { version = "1", optional = true, features = ["std", "zeroize_derive"] }
++# os/linux_user/blkdev.rs's IO.
++io-uring = "0.7"
+ # The keyring the passphrase key is looked for in (os/linux_user/keyring.rs):
+ # the kernel's in-kernel, these syscalls here.
+ linux-keyutils = { version = "0.2", optional = true }
+diff --git a/fs/mod.rs b/fs/mod.rs
+index 1069ea9a8b5f154542a6f7b2c9c7e5d6c2e484b5..b79186ccf27a754428f7e23e8718f7f88b52744e 100644
+--- a/fs/mod.rs
++++ b/fs/mod.rs
+@@ -226,7 +226,8 @@ pub mod types;
+ pub mod data_structures;
+ pub mod locking;
+ #[cfg_attr(kernel, path = "../os/linux_kernel/mod.rs")]
+-#[cfg_attr(not(kernel), path = "../os/linux_user/mod.rs")]
++#[cfg_attr(all(not(kernel), not(target_os = "macos")), path = "../os/linux_user/mod.rs")]
++#[cfg_attr(all(not(kernel), target_os = "macos"), path = "../os/macos_user/mod.rs")]
+ pub mod os;
+ #[cfg(all(test, not(kernel), target_os = "linux"))]
+ #[path = "../os/macos_user/portable.rs"]
+diff --git a/fs/posix/dev.rs b/fs/posix/dev.rs
+index 314ae42ef7281c98c04f0a0ba0d5ee894b93554a..4f904d1f9adeec2373d8708f2c4aabe5f17ab0c1 100644
+--- a/fs/posix/dev.rs
++++ b/fs/posix/dev.rs
+@@ -66,7 +66,7 @@ impl fmt::Display for dev_t {
+     }
+ }
+ 
+-#[cfg(test)]
++#[cfg(all(test, not(target_os = "macos")))]
+ mod tests {
+     use super::*;
+ 
+diff --git a/fs/util/mod.rs b/fs/util/mod.rs
+index d16059d92100058d3029ad1ab1b09323985e5d41..f058069f4926ec46a6ff0d3f881b4ffa656f95e4 100644
+--- a/fs/util/mod.rs
++++ b/fs/util/mod.rs
+@@ -20,7 +20,7 @@ pub mod once_either;
+ pub mod os_str;
+ pub mod par;
+ pub mod place;
+-#[cfg(not(kernel))]
++#[cfg(all(not(kernel), not(target_os = "macos")))]
+ pub mod plymouth;
+ mod printbuf;
+ pub mod projections;
+diff --git a/fs/util/prompt.rs b/fs/util/prompt.rs
+index d10e339c075cc2d61321ee1dcbb9c6db7d536198..1fad8144b1d65a04b9467a3a5313f5e437c2180f 100644
+--- a/fs/util/prompt.rs
++++ b/fs/util/prompt.rs
+@@ -16,6 +16,7 @@ use crate::util::Printbuf;
+ mod in_kernel;
+ #[cfg(kernel)]
+ pub use in_kernel::*;
++#[cfg_attr(target_os = "macos", path = "../../os/macos_user/prompt.rs")]
+ #[cfg(not(kernel))]
+ mod userspace;
+ #[cfg(not(kernel))]
+diff --git a/os/linux_user/shim/build.rs b/os/linux_user/shim/build.rs
+index 73c6e0a15130c03251e0a4e8c1c56db2c9682d47..1d5c3b305272c335f4526be38c3e556d3200ab7f 100644
+--- a/os/linux_user/shim/build.rs
++++ b/os/linux_user/shim/build.rs
+@@ -27,6 +27,16 @@ fn main() {
+     let top_dir: PathBuf = std::env::var_os("CARGO_MANIFEST_DIR")
+         .expect("ENV Var 'CARGO_MANIFEST_DIR' Expected")
+         .into();
++
++    // No liburcu, nor C compression libraries, on macOS: its bindings are
++    // os/macos_user's, by hand
++    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos") {
++        let by_hand = top_dir.join("../../macos_user/shim_bindings.rs");
++        println!("cargo:rerun-if-changed={}", by_hand.display());
++        std::fs::copy(by_hand, out_dir.join("bindings.rs"))
++            .expect("Copying os/macos_user/shim_bindings.rs failed");
++        return;
++    }
+     let root = top_dir
+         .ancestors()
+         .nth(3)
+diff --git a/os/linux_user/workqueue.rs b/os/linux_user/workqueue.rs
+index 3e7367f3c24fcf7ace0962d20a3a67ef7e347560..7992945e8f54af6581ce3d19e4194bddfc463994 100644
+--- a/os/linux_user/workqueue.rs
++++ b/os/linux_user/workqueue.rs
+@@ -26,6 +26,7 @@
+ //!
+ //! The kernel port's interface, over the shim's workqueues: queues.rs.
+ 
++#[path = "workqueue/queues.rs"]
+ mod queues;
+ 
+ pub use queues::{delayed_work, work_struct};
+diff --git a/os/macos_user/mod.rs b/os/macos_user/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b0c10dfdf612c6e20436f0f460d5e0bbf10f254
+--- /dev/null
++++ b/os/macos_user/mod.rs
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! The OS port for userspace on macOS, read-only: linux_user's modules, and
++//! their files, reused by path, where they name nothing of Linux's. The others
++//! are ours. sys.rs has the names of linux_user's sys, over macOS's calls, for
++//! the files that take theirs from it.
++
++pub(crate) mod sys;
++
++#[path = "../linux_user/alloc.rs"]
++pub mod alloc;
++#[path = "../linux_user/alloc_tag.rs"]
++pub mod alloc_tag;
++#[path = "../bio/mod.rs"]
++pub mod bio;
++pub mod blkdev;
++mod source;
++#[path = "../linux_user/c.rs"]
++pub mod c;
++#[path = "../linux_user/checksum.rs"]
++pub mod checksum;
++pub mod compress;
++#[path = "../linux_user/crypto.rs"]
++pub mod crypto;
++#[cfg(CONFIG_DEBUG_FS)]
++#[path = "../linux_user/debugfs.rs"]
++pub mod debugfs;
++// The kernel's, cfg(not(kernel)) inside, until userspace has its own
++#[path = "../linux_kernel/file.rs"]
++pub mod file;
++#[path = "../linux_user/fs.rs"]
++pub mod fs;
++#[path = "../iattr.rs"]
++pub mod iattr;
++#[path = "../linux_user/jump_label.rs"]
++pub mod jump_label;
++#[path = "../linux_user/kernel.rs"]
++pub mod kernel;
++pub mod keyring;
++#[path = "../linux_user/kobject.rs"]
++pub mod kobject;
++#[path = "../linux_user/kthread.rs"]
++pub mod kthread;
++#[path = "../linux_user/lockdep.rs"]
++pub mod lockdep;
++pub mod module;
++#[path = "../module_param.rs"]
++pub mod module_param;
++#[path = "../linux_user/mutex.rs"]
++pub mod mutex;
++#[path = "../linux_user/percpu.rs"]
++pub mod percpu;
++#[path = "../linux_user/percpu_rwsem.rs"]
++pub mod percpu_rwsem;
++#[path = "../linux_user/posix_acl.rs"]
++pub mod posix_acl;
++#[path = "../power_supply.rs"]
++pub mod power_supply;
++#[path = "../linux_user/printk.rs"]
++pub mod printk;
++#[path = "../linux_user/rcu.rs"]
++pub mod rcu;
++#[path = "../linux_user/rwsem.rs"]
++pub mod rwsem;
++#[path = "../linux_user/sched.rs"]
++pub mod sched;
++#[path = "../linux_user/shrinker.rs"]
++pub mod shrinker;
++#[path = "../linux_user/simd.rs"]
++pub mod simd;
++#[path = "../linux_user/slab.rs"]
++pub mod slab;
++#[path = "../linux_user/spinlock.rs"]
++pub mod spinlock;
++#[path = "../linux_user/srcu.rs"]
++mod srcu;
++pub mod stacktrace;
++#[path = "../linux_user/sysfs.rs"]
++pub mod sysfs;
++#[path = "../linux_user/timer.rs"]
++pub mod timer;
++#[path = "../linux_user/workqueue.rs"]
++pub mod workqueue;
++#[path = "../linux_kernel/ops.rs"]
++pub mod ops;
++#[path = "../linux_user/tracepoint.rs"]
++pub mod tracepoint;
++#[path = "../unicode/mod.rs"]
++pub mod unicode;
++// The struct, which InodeInfo lays out; userspace has no VFS for it
++#[path = "../vfs_inode.rs"]
++pub mod vfs_inode;
+diff --git a/os/macos_user/shim_bindings.rs b/os/macos_user/shim_bindings.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6de8fb077d5eb6b47ea086ae2f5d69c81d465b91
+--- /dev/null
++++ b/os/macos_user/shim_bindings.rs
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: GPL-2.0
++
++// What bcachefs-shim's bindgen gives Linux (liburcu), for macOS: the types
++// rcu_head's users lay out, and liburcu's calls, from our own RCU (urcu.rs).
++// The shim's build.rs copies this file in place of bindgen's output.
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct rcu_head {
++    pub next: cds_wfcq_node,
++    pub func: Option<unsafe extern "C" fn(*mut rcu_head)>,
++}
++
++#[repr(C)]
++#[derive(Debug, Clone, Copy)]
++pub struct cds_wfcq_node {
++    pub next: *mut cds_wfcq_node,
++}
++
++impl Default for cds_wfcq_node {
++    fn default() -> Self {
++        Self { next: core::ptr::null_mut() }
++    }
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct urcu_gp_poll_state {
++    pub grace_period_id: u64,
++}
++
++// The RCU itself: ours, liburcu's API (urcu.rs). include!d by absolute path,
++// as build.rs copies this file into OUT_DIR.
++mod urcu {
++    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../macos_user/urcu.rs"));
++}
++
++pub use urcu::{call_rcu, poll_state_synchronize_rcu, rcu_barrier, rcu_init, rcu_quiescent_state,
++               rcu_read_lock, rcu_read_unlock, rcu_register_thread, rcu_unregister_thread,
++               start_poll_synchronize_rcu, synchronize_rcu};
++
++// zlib's and zstd's constants, as the headers have them: fs/data/compress.rs maps their codes
++pub const MAX_WBITS: u32 = 15;
++pub const Z_DEFAULT_STRATEGY: u32 = 0;
++pub const Z_DEFAULT_COMPRESSION: i32 = -1;
++pub const Z_BEST_SPEED: u32 = 1;
++pub const Z_BEST_COMPRESSION: u32 = 9;
++pub const ZSTD_ErrorCode_ZSTD_error_GENERIC: u32 = 1;
++pub const ZSTD_ErrorCode_ZSTD_error_prefix_unknown: u32 = 10;
++pub const ZSTD_ErrorCode_ZSTD_error_version_unsupported: u32 = 12;
++pub const ZSTD_ErrorCode_ZSTD_error_frameParameter_unsupported: u32 = 14;
++pub const ZSTD_ErrorCode_ZSTD_error_frameParameter_windowTooLarge: u32 = 16;
++pub const ZSTD_ErrorCode_ZSTD_error_corruption_detected: u32 = 20;
++pub const ZSTD_ErrorCode_ZSTD_error_checksum_wrong: u32 = 22;
++pub const ZSTD_ErrorCode_ZSTD_error_dictionary_corrupted: u32 = 30;
++pub const ZSTD_ErrorCode_ZSTD_error_dictionary_wrong: u32 = 32;
++pub const ZSTD_ErrorCode_ZSTD_error_dictionaryCreation_failed: u32 = 34;
++pub const ZSTD_ErrorCode_ZSTD_error_parameter_unsupported: u32 = 40;
++pub const ZSTD_ErrorCode_ZSTD_error_parameter_outOfBound: u32 = 42;
++pub const ZSTD_ErrorCode_ZSTD_error_tableLog_tooLarge: u32 = 44;
++pub const ZSTD_ErrorCode_ZSTD_error_maxSymbolValue_tooLarge: u32 = 46;
++pub const ZSTD_ErrorCode_ZSTD_error_maxSymbolValue_tooSmall: u32 = 48;
++pub const ZSTD_ErrorCode_ZSTD_error_stage_wrong: u32 = 60;
++pub const ZSTD_ErrorCode_ZSTD_error_init_missing: u32 = 62;
++pub const ZSTD_ErrorCode_ZSTD_error_memory_allocation: u32 = 64;
++pub const ZSTD_ErrorCode_ZSTD_error_workSpace_tooSmall: u32 = 66;
++pub const ZSTD_ErrorCode_ZSTD_error_dstSize_tooSmall: u32 = 70;
++pub const ZSTD_ErrorCode_ZSTD_error_srcSize_wrong: u32 = 72;
++pub const ZSTD_ErrorCode_ZSTD_error_dstBuffer_null: u32 = 74;
++pub const ZSTD_ErrorCode_ZSTD_error_frameIndex_tooLarge: u32 = 100;
++pub const ZSTD_ErrorCode_ZSTD_error_seekableIO: u32 = 102;
++pub const ZSTD_ErrorCode_ZSTD_error_dstBuffer_wrong: u32 = 104;
++pub const ZSTD_ErrorCode_ZSTD_error_srcBuffer_wrong: u32 = 105;

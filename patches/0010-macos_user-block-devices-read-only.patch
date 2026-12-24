@@ -1,0 +1,350 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 22 Dec 2026 10:14:24 +0100
+Subject: [PATCH] macos_user: block devices, read-only
+
+An image file, or a raw disk, whose block size and count its driver says.
+Asking for write access is EACCES, which fs/sb/io.rs answers with a read-only
+open, and a bio that would change anything fails and is reported. There is
+no write call in the layer.
+
+After os/windows_user/blkdev.rs, winbcachefs 70ed7d9eeb04, patch 0010.
+
+Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
+---
+ os/macos_user/blkdev.rs       | 233 ++++++++++++++++++++++++++++++++++
+ os/macos_user/blkdev_tests.rs |  85 +++++++++++++
+ 2 files changed, 318 insertions(+)
+ create mode 100644 os/macos_user/blkdev.rs
+ create mode 100644 os/macos_user/blkdev_tests.rs
+
+diff --git a/os/macos_user/blkdev.rs b/os/macos_user/blkdev.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..40b963cd98b9a440a8738259f76bd21b09fe5fa5
+--- /dev/null
++++ b/os/macos_user/blkdev.rs
+@@ -0,0 +1,233 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! Block devices, read-only: an image file, or a raw disk - /dev/rdiskN,
++//! /dev/diskN, or a partition of one. Nothing here opens a device for writing,
++//! and every bio but a read, and a flush with no data, fails: there is no
++//! write to reach. IO is synchronous: a bio completes before submit_bio()
++//! returns, as linux_user's does without io_uring.
++
++use super::source::{Request, Source};
++use super::sys::errno;
++use crate::c;
++use crate::os::{bio::Bio, kobject::Kobject};
++use crate::posix::dev::dev_t;
++use crate::util::errno::Errno;
++use crate::util::Printbuf;
++use core::ffi::{c_void, CStr};
++use rustix::fs::FileType;
++use rustix::ioctl::{ioctl, opcode, Getter, Opcode};
++use std::ffi::OsStr;
++use std::fs::File;
++use std::os::unix::ffi::OsStrExt;
++use std::os::unix::fs::MetadataExt;
++
++/* <sys/disk.h>: _IOR('d', 24, uint32_t), a disk's logical block in bytes */
++const DKIOCGETBLOCKSIZE: Opcode = opcode::read::<u32>(b'd', 24);
++/* and _IOR('d', 25, uint64_t), how many there are */
++const DKIOCGETBLOCKCOUNT: Opcode = opcode::read::<u64>(b'd', 25);
++
++/* as <sys/ioccom.h> makes them: IOC_OUT | size << 16 | group << 8 | number */
++const _: () = assert!(DKIOCGETBLOCKSIZE == 0x4004_6418 && DKIOCGETBLOCKCOUNT == 0x4008_6419);
++
++#[repr(C)]
++pub struct blk_holder_ops {
++    _unused: [u8; 0],
++}
++
++pub struct BlockDevice {
++    name:   Vec<u8>,
++    dev:    dev_t,
++    source: Source,
++    kobj:   Kobject,
++}
++
++/// What open_by_path() opens: the device itself, closed as it drops.
++pub struct BdevFile(Box<BlockDevice>);
++
++impl BdevFile {
++    pub fn bdev(&self) -> &BlockDevice {
++        &self.0
++    }
++}
++
++/// @file's block size and how many of them it has, as a disk: an error if it's a
++/// device of another kind.
++fn disk_size(file: &File) -> std::io::Result<(u32, u64)> {
++    // SAFETY: each writes the integer its number was made with
++    let block = unsafe { ioctl(file, Getter::<DKIOCGETBLOCKSIZE, u32>::new()) }?;
++    // SAFETY: as above
++    let blocks = unsafe { ioctl(file, Getter::<DKIOCGETBLOCKCOUNT, u64>::new()) }?;
++    Ok((block, blocks))
++}
++
++/// A device's number. macOS's minors are 24 bits, dev_t's 20: a disk whose
++/// minor needs more has none.
++fn number(rdev: u64) -> dev_t {
++    let rdev = rdev as libc::dev_t;
++    match (u32::try_from(libc::major(rdev)), u32::try_from(libc::minor(rdev))) {
++        (Ok(major), Ok(minor)) if minor < 1 << 20 => dev_t::new(major, minor),
++        _ => dev_t::NONE,
++    }
++}
++
++/// @path opened for reading: bdev_file_open_by_path(). To be asked for write
++/// access is EACCES, which fs/ answers with a read-only, nochanges open.
++///
++/// BLK_OPEN_EXCL claims nothing, as macOS has no claim on a device to make:
++/// a writer beside us can't be kept out, and what it writes is what we read.
++/// BLK_OPEN_BUFFERED needs nothing: a read of any alignment is taken always.
++pub fn open_by_path(path: &CStr, mode: c::blk_mode_t, _holder: *const c_void,
++                    _ops: *const c::blk_holder_ops) -> Result<BdevFile, Errno> {
++    if mode & (c::BLK_OPEN_WRITE | c::BLK_OPEN_CREAT) != 0 {
++        return Err(Errno::EACCES);
++    }
++
++    let path_os = OsStr::from_bytes(path.to_bytes());
++    // Looked at before it's opened: opening a pipe waits for its other end
++    let kind = FileType::from_raw_mode(std::fs::metadata(path_os).map_err(|e| errno(&e))?.mode() as _);
++    if !matches!(kind, FileType::RegularFile | FileType::BlockDevice | FileType::CharacterDevice) {
++        return Err(Errno::ENOTBLK);
++    }
++
++    let file = File::open(path_os).map_err(|e| errno(&e))?;
++    let meta = file.metadata().map_err(|e| errno(&e))?;
++
++    let (dev, source) = match FileType::from_raw_mode(meta.mode() as _) {
++        FileType::RegularFile => (dev_t::NONE, Source::image(file, meta.len())),
++        FileType::BlockDevice | FileType::CharacterDevice => {
++            let (block, blocks) = disk_size(&file).map_err(|e| errno(&e))?;
++            (number(meta.rdev()), Source::disk(file, block, blocks))
++        }
++        _ => return Err(Errno::ENOTBLK),
++    };
++
++    let name = path.to_bytes();
++    let name = name.rsplit(|&b| b == b'/').next().unwrap_or(name);
++
++    Ok(BdevFile(Box::new(BlockDevice {
++        name: name.to_vec(),
++        dev,
++        source: source.ok_or(Errno::EINVAL)?,
++        kobj: ::pin_init::zeroed(),
++    })))
++}
++
++/// Its number, major and minor: a file's is 0.
++pub fn dev(bdev: &BlockDevice) -> dev_t {
++    bdev.dev
++}
++
++/// Its name: the path it was opened by, its last component.
++impl crate::util::ToText for BlockDevice {
++    fn to_text(&self, out: &mut Printbuf) {
++        out.write_bytes(&self.name);
++    }
++}
++
++pub fn kobj(bdev: &BlockDevice) -> &Kobject {
++    &bdev.kobj
++}
++
++/// @path's device, by number: lookup_bdev(), which userspace hasn't got.
++pub fn lookup(_path: &CStr) -> Result<dev_t, Errno> {
++    Err(Errno::EINVAL)
++}
++
++/// The device's size, in 512 byte sectors.
++pub fn capacity(bdev: &BlockDevice) -> u64 {
++    bdev.source.size() >> 9
++}
++
++pub fn logical_block_size(bdev: &BlockDevice) -> u32 {
++    bdev.source.logical_block_size()
++}
++
++pub fn max_discard_sectors(_bdev: &BlockDevice) -> u32 {
++    0
++}
++
++pub fn issue_discard(_bdev: &BlockDevice, _sector: u64, _nr_sectors: u64, _gfp: crate::util::alloc::Flags)
++    -> Result<(), Errno>
++{
++    Err(Errno::EROFS)
++}
++
++/// Not known: whether a disk is solid state, macOS tells only its kernel
++/// (DKIOCISSOLIDSTATE). It's for choosing where to read from, or write to.
++pub fn rotational(_bdev: &BlockDevice) -> bool {
++    false
++}
++
++/// Its page cache dropped: nothing was written past it.
++pub fn invalidate(_bdev: &BlockDevice) {}
++
++pub fn bio_set_dev(bio: &mut c::bio, bdev: *mut BlockDevice) {
++    bio.bi_bdev = bdev;
++}
++
++/// The device @bio is for, if it's set: bio_set_dev()'s.
++///
++/// # Safety
++/// @bio's device, if set, is open.
++pub unsafe fn bio_bdev<'a>(bio: &c::bio) -> Option<&'a BlockDevice> {
++    // SAFETY: the caller's
++    unsafe { bio.bi_bdev.as_ref() }
++}
++
++pub fn init() {}
++
++/// @bio done: Err its status, and said why, but for a read past the end, which
++/// is how a device too small for a superblock is found out.
++///
++/// # Safety
++/// As submit_bio()'s.
++unsafe fn handle(bio: &c::bio) -> Result<(), u8> {
++    // SAFETY: the caller's
++    let Some(bdev) = (unsafe { bio_bdev(bio) }) else {
++        eprintln!("submit_bio(): a bio with no device");
++        return Err(c::BLK_STS_IOERR);
++    };
++    let name = String::from_utf8_lossy(&bdev.name);
++
++    match Request::of(bio.bi_opf, bio.bi_iter.bi_size) {
++        Request::Nothing => Ok(()),
++        Request::Read => {
++            let sector = bio.bi_iter.bi_sector;
++            // SAFETY: a bio that's ready, its bvecs its own
++            let data = unsafe { Bio::from_raw(bio) }.range();
++            bdev.source.read(sector, data).map_err(|e| {
++                if e.kind() != std::io::ErrorKind::UnexpectedEof {
++                    eprintln!("{name}: error reading {} bytes at sector {sector}: {e}", data.len());
++                }
++                c::BLK_STS_IOERR
++            })
++        }
++        Request::Refused => {
++            eprintln!("{name}: opened read-only: refused a bio of op {}, {} bytes",
++                      bio.bi_opf & ((1 << c::REQ_OP_BITS) - 1), bio.bi_iter.bi_size);
++            Err(c::BLK_STS_IOERR)
++        }
++    }
++}
++
++/// submit_bio(): done, and its bi_end_io called, before this returns.
++///
++/// # Safety
++/// @bio is ours, ready, and nothing touches it till its endio.
++pub unsafe fn submit_bio(bio: *mut c::bio) {
++    // SAFETY: the caller's
++    if let Err(status) = unsafe { handle(&*bio) } {
++        // SAFETY: the same, and handle()'s borrow is over
++        unsafe { (*bio).bi_status = status };
++    }
++    // SAFETY: the same: it's done, once
++    unsafe { super::bio::sys::endio(bio) };
++}
++
++pub fn plugged<R>(f: impl FnOnce() -> R) -> R {
++    f()
++}
++
++#[cfg(test)]
++#[path = "blkdev_tests.rs"]
++mod tests;
+diff --git a/os/macos_user/blkdev_tests.rs b/os/macos_user/blkdev_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..58d910b290be702d33f5af735b8b29e35438d3a3
+--- /dev/null
++++ b/os/macos_user/blkdev_tests.rs
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! blkdev.rs over an image file, on a Mac: source_tests.rs has the reads
++//! themselves. A raw disk needs root and a disk: none here.
++
++use super::*;
++use crate::os::bio::{BioBox, BioOwner, BlkStatus};
++use std::ffi::CString;
++use std::path::{Path, PathBuf};
++use std::ptr::null;
++
++struct Image(PathBuf);
++
++impl Image {
++    fn new(name: &str, data: &[u8]) -> Self {
++        let path = std::env::temp_dir().join(format!("bcachefs-blkdev-{}-{name}", std::process::id()));
++        std::fs::write(&path, data).unwrap();
++        Image(path)
++    }
++
++    fn open(&self, mode: c::blk_mode_t) -> Result<BdevFile, Errno> {
++        open(&self.0, mode)
++    }
++}
++
++impl Drop for Image {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_file(&self.0);
++    }
++}
++
++fn open(path: &Path, mode: c::blk_mode_t) -> Result<BdevFile, Errno> {
++    open_by_path(&CString::new(path.as_os_str().as_bytes()).unwrap(), mode, null(), null())
++}
++
++fn read(bdev: &BlockDevice, sector: u64, len: usize) -> Result<Vec<u8>, BlkStatus> {
++    let mut out = vec![0u8; len];
++    let mut bio = BioBox::<Bio>::new::<Errno, _>(1, c::req_op_REQ_OP_READ, |bio| bio.init()).unwrap();
++    bio.remap_read(&mut out).unwrap().submit_wait(bdev, sector)?;
++    Ok(out)
++}
++
++#[test]
++fn reads_an_image_and_never_writes() {
++    let data: Vec<u8> = (0..8192u32).map(|i| (i * 7 + i / 512) as u8).collect();
++    let image = Image::new("read", &data);
++
++    for mode in [c::BLK_OPEN_WRITE, c::BLK_OPEN_READ | c::BLK_OPEN_WRITE, c::BLK_OPEN_READ | c::BLK_OPEN_CREAT] {
++        assert_eq!(image.open(mode).err(), Some(Errno::EACCES));
++    }
++
++    let file = image.open(c::BLK_OPEN_READ | c::BLK_OPEN_EXCL).unwrap();
++    let bdev = file.bdev();
++    assert_eq!((capacity(bdev), logical_block_size(bdev)), (16, 512));
++    assert!(dev(bdev) == dev_t::NONE);
++    assert_eq!(issue_discard(bdev, 0, 1, crate::util::alloc::Flags::empty()), Err(Errno::EROFS));
++
++    assert_eq!(read(bdev, 3, 1024).ok().unwrap(), data[3 * 512..5 * 512]);
++    assert!(read(bdev, 15, 1024).is_err());
++
++    let mut bio = BioBox::<Bio>::new::<Errno, _>(1, c::req_op_REQ_OP_WRITE, |bio| bio.init()).unwrap();
++    assert!(bio.remap_write(&[0xffu8; 512]).unwrap().submit_wait(bdev, 0).is_err());
++    drop(bio);
++    drop(file);
++    assert_eq!(std::fs::read(&image.0).unwrap(), data);
++}
++
++#[test]
++fn refuses_what_is_neither_image_nor_disk() {
++    assert_eq!(open(Path::new("/no/such/image"), c::BLK_OPEN_READ).err(), Some(Errno::ENOENT));
++    assert_eq!(open(&std::env::temp_dir(), c::BLK_OPEN_READ).err(), Some(Errno::ENOTBLK));
++    // which would wait for a writer, were it opened
++    let pipe = Image::new("pipe", &[]);
++    std::fs::remove_file(&pipe.0).unwrap();
++    assert!(std::process::Command::new("mkfifo").arg(&pipe.0).status().unwrap().success());
++    assert_eq!(pipe.open(c::BLK_OPEN_READ).err(), Some(Errno::ENOTBLK));
++    // a device, but no disk
++    assert!(open(Path::new("/dev/null"), c::BLK_OPEN_READ).is_err());
++}
++
++#[test]
++fn numbers_that_fit() {
++    assert!(number(libc::makedev(1, 5) as u64) == dev_t::new(1, 5));
++    assert!(number(libc::makedev(1, 1 << 20) as u64) == dev_t::NONE);
++}

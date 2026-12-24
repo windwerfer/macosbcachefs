@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 22 Dec 2026 10:14:24 +0100
+Subject: [PATCH] macos_user: a passphrase from a terminal or a pipe, and no
+ keyring
+
+macOS has no keyring of its kernel's: a key is never found, and fs/ asks for
+the passphrase - on a terminal, its echo off, or from a pipe or a file. fs/'s
+other questions are about changing a filesystem, and are refused by name.
+
+After os/windows_user's keyring.rs and prompt.rs, winbcachefs 70ed7d9eeb04,
+patches 0007 and 0013.
+
+Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
+---
+ os/macos_user/keyring.rs |  48 ++++++++++++
+ os/macos_user/prompt.rs  | 158 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 206 insertions(+)
+ create mode 100644 os/macos_user/keyring.rs
+ create mode 100644 os/macos_user/prompt.rs
+
+diff --git a/os/macos_user/keyring.rs b/os/macos_user/keyring.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6816d565b3a75e2c030ebf526150c640677a0be2
+--- /dev/null
++++ b/os/macos_user/keyring.rs
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! User keys: macOS has no keyring of the kernel's, so a key is never found
++//! and fs/ asks for the passphrase. The key derived from it is the open
++//! filesystem's alone: nothing keeps it for the next process.
++
++use crate::util::errno::Errno;
++use core::ffi::CStr;
++
++#[derive(Debug)]
++pub struct KeyError;
++
++/// There are none.
++pub enum Key {}
++
++impl Key {
++    pub fn read(&self, _buf: &mut [u8]) -> Result<usize, KeyError> {
++        match *self {}
++    }
++
++    pub fn revoke(&self) -> Result<(), KeyError> {
++        match *self {}
++    }
++}
++
++/// There are none.
++pub enum KeyRing {}
++
++impl KeyRing {
++    pub fn from_special_id(_id: KeyRingIdentifier, _create: bool) -> Result<KeyRing, KeyError> {
++        Err(KeyError)
++    }
++
++    pub fn search(&self, _desc: &str) -> Result<Key, KeyError> {
++        match *self {}
++    }
++}
++
++#[derive(Clone, Copy)]
++pub enum KeyRingIdentifier {
++    Session,
++    User,
++    UserSession,
++}
++
++pub fn request_key(_desc: &CStr) -> Result<Key, Errno> {
++    Err(Errno::ENOKEY)
++}
+diff --git a/os/macos_user/prompt.rs b/os/macos_user/prompt.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..357fb10aa4c166e7962c6d4f943d13b0f9e2b3bc
+--- /dev/null
++++ b/os/macos_user/prompt.rs
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! Asking the user, on macOS: for a passphrase, on stdin - a terminal, or a
++//! script's pipe or file. macOS has no password agents to ask through. A
++//! question of fs/'s, other than that, is about changing the filesystem: this
++//! port doesn't, and says that it can't ask.
++
++use crate::format::Sb;
++use crate::util::prompt::{Question, Reply};
++use rustix::fs::{fstat, FileType};
++use rustix::termios::{tcgetattr, tcsetattr, InputModes, LocalModes, OptionalActions, Termios};
++use std::io::{self, stdin, BufRead, IsTerminal, Result, Stdin};
++use zeroize::Zeroizing;
++
++pub fn fs_name(sb: &Sb) -> String {
++    let label = String::from_utf8_lossy(sb.label());
++
++    if label.is_empty() {
++        sb.uuid().hyphenated().to_string()
++    } else {
++        label.into_owned()
++    }
++}
++
++fn unsupported<T>(what: &str) -> Result<T> {
++    Err(io::Error::new(io::ErrorKind::Unsupported, format!("macos_user: {what} is not implemented")))
++}
++
++pub fn answer_record(_rec: &[u8]) -> Result<String> {
++    unsupported("answering a kernel's question")
++}
++
++/// What a caller waits on besides the answer: nothing here waits on one.
++pub trait Watch {
++    fn settled(&mut self) -> bool;
++}
++
++#[derive(Clone, Copy)]
++pub enum Prompt {
++    /// A terminal, or a script's pipe or file with its answers.
++    Stdin,
++}
++
++pub const NO_ONE_TO_ASK: &str = "nothing on stdin to answer";
++
++impl Prompt {
++    /// `None` when nobody can be reached: stdin is closed, or /dev/null.
++    pub fn detect() -> Option<Prompt> {
++        let answers = || fstat(stdin()).is_ok_and(|st| {
++            matches!(FileType::from_raw_mode(st.st_mode), FileType::Fifo | FileType::RegularFile | FileType::Socket)
++        });
++        (stdin().is_terminal() || answers()).then_some(Prompt::Stdin)
++    }
++
++    pub fn put<A: Copy + PartialEq>(&self, q: &Question<'_, A>, _watch: Option<&mut dyn Watch>) -> Result<Reply<A>> {
++        eprintln!("macos_user: can't ask: {}", q.prompt);
++        unsupported("asking a question")
++    }
++}
++
++/// What came of asking for a passphrase.
++pub enum Given<T> {
++    /// What @accept made of the one it took.
++    Taken(T),
++    /// A pipe's, wrong: a script gets one go.
++    Rejected,
++    /// A watch's: never, here.
++    Settled,
++    /// End of file on stdin: not an empty passphrase.
++    Ended,
++    /// An agent's: never, here.
++    Declined,
++}
++
++/// @sb's passphrase, asked for until @accept takes one.
++pub fn read_passphrase<T>(
++    _sb: &Sb,
++    mut watch: Option<&mut dyn Watch>,
++    mut accept: impl FnMut(&[u8]) -> Option<T>,
++) -> Result<Given<T>> {
++    if Prompt::detect().is_none() {
++        return Err(io::Error::other(NO_ONE_TO_ASK));
++    }
++
++    loop {
++        let watch = watch.as_mut().map(|w| &mut **w as &mut dyn Watch);
++        let Given::Taken(line) = read_secret_line("Enter passphrase: ", watch)? else {
++            return Ok(Given::Ended);
++        };
++        if let Some(t) = accept(&line) {
++            return Ok(Given::Taken(t));
++        }
++        if !stdin().is_terminal() {
++            return Ok(Given::Rejected);
++        }
++        eprintln!("incorrect passphrase");
++    }
++}
++
++/// @line, without its ending: CR, LF or both.
++pub fn without_line_ending(line: &[u8]) -> &[u8] {
++    let n = line.iter().rposition(|b| !matches!(b, b'\n' | b'\r')).map_or(0, |i| i + 1);
++    &line[..n]
++}
++
++/// A terminal that doesn't echo, until dropped.
++struct EchoOff {
++    tty: Stdin,
++    old: Termios,
++}
++
++impl EchoOff {
++    /// What was typed before is dropped: it was echoed.
++    fn new(tty: Stdin) -> Result<Self> {
++        let old = tcgetattr(&tty)?;
++        let mut new = old.clone();
++        new.local_modes.remove(LocalModes::ECHO);
++        new.local_modes.insert(LocalModes::ICANON);
++        new.input_modes.insert(InputModes::ICRNL);
++        tcsetattr(&tty, OptionalActions::Flush, &new)?;
++        Ok(EchoOff { tty, old })
++    }
++}
++
++impl Drop for EchoOff {
++    fn drop(&mut self) {
++        if let Err(e) = tcsetattr(&self.tty, OptionalActions::Flush, &self.old) {
++            eprintln!("cannot turn the terminal's echo back on: {e}");
++        }
++    }
++}
++
++/// A line from stdin, not echoed where it's a terminal: Taken is the line
++/// read, without_line_ending().
++pub fn read_secret_line(prompt: &str, watch: Option<&mut dyn Watch>) -> Result<Given<Zeroizing<Vec<u8>>>> {
++    if watch.is_some() {
++        return unsupported("a watch beside a passphrase prompt");
++    }
++
++    let mut line = Zeroizing::new(Vec::new());
++    let read = if stdin().is_terminal() {
++        let quiet = EchoOff::new(stdin())?;
++        eprint!("{prompt}");
++        let read = stdin().lock().read_until(b'\n', &mut line);
++        drop(quiet);
++        eprintln!();
++        read?
++    } else {
++        stdin().lock().read_until(b'\n', &mut line)?
++    };
++    if read == 0 {
++        return Ok(Given::Ended);
++    }
++
++    let n = without_line_ending(&line).len();
++    line.truncate(n);
++    Ok(Given::Taken(line))
++}

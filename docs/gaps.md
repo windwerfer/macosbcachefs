@@ -1,0 +1,15 @@
+# Gaps
+
+Known shortfalls. Numbers are never reused; a closed gap keeps its line.
+
+| Gap | What is missing | State |
+|---|---|---|
+| G1 | No way to run macOS code in the dev container. Tests need the owner's Macs, or hosted CI once the repository is public | open |
+| G2 | macOS error numbers were not mapped to Linux errnos ([pitfall](pitfalls.md)). `patches/0014` maps all of them in `os/macos_user/errno.rs`; the way back, a Linux errno shown or returned as macOS's, is a front end's job | written, not yet built |
+| G3 | Apple Silicon can only be tested in hosted CI; the owner's Macs are Intel | open until the first green run of `ci.yml` |
+| G4 | How to mount in Finder is undecided: NFS or FSKit ([comparison](architecture.md)) | open, goal 3 |
+| G5 | Symlinks in `bcachefs-test-images` have no row of their own yet | open, theirs |
+| G6 | `patches/0003` (the layout of a journal replay) has no regression test: only a scratch build with a layout-checking allocator shows the difference ([works](works.md)) | open |
+| G7 | On macOS a stack trace is the calling thread's only, and starts with the frames of taking it; another thread's is empty and says so | open |
+| G8 | On macOS nothing keeps another program from writing to a disk while we read it: `BLK_OPEN_EXCL` claims nothing | open |
+| G9 | No check in the repository links for macOS; a one-time link in a scratch folder worked ([works](works.md)) | open |

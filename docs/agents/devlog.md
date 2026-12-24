@@ -1,0 +1,23 @@
+# Devlog
+
+One short entry per finished piece of work, append-only, oldest first.
+
+- 2026-12-21/22, feasibility: read both sibling ports; a throwaway spike compiled the engine for both Mac
+  architectures ([works](../works.md)). Not run on a Mac.
+- 2026-12-22, foundation: rules, manager and worker roles, documents and `scripts/docs-check.sh`.
+- 2026-12-22, foundation: a fresh agent played a new manager from the files alone; 13 of its 14 findings fixed
+  (commit hook, start-up list, where code goes, when a session ends).
+- 2026-12-22, foundation: scripts that rebuild the engine clone, export its patches, lint and run every check
+  ([works](../works.md)).
+- 2026-12-22, goal 1: the engine's patch series starts with four of `winbcachefs`'s first five patches; Linux build
+  and tests as on plain upstream, both changes confirmed ([works](../works.md)); its 0003 left out
+  ([choices](choices.md)).
+- 2026-12-22, goal 1: `os/macos_user` written as patches 0005 to 0013; the engine library compiles for both Mac
+  architectures and Linux is unchanged ([works](../works.md)). Not run on a Mac. Next: the errno table
+  ([G2](../gaps.md)).
+- 2026-12-24, foundation: `scripts/heavy.sh` and `scripts/env.sh`, after `winbcachefs`'s: heavy jobs share one lock with
+  the sibling projects; all output and temporary files are below `/var/tmp/macbcachefs`.
+- 2026-12-24, goal 1: every macOS error number has its Linux errno, in one table that Linux tests and the Mac test
+  build checks against `libc` (`patches/0014`, [G2](../gaps.md)); what was built is in [works](../works.md).
+- 2026-12-24, foundation: GitHub workflow, `scripts/test-macos.sh`, `scripts/cloud-setup.sh` ([cloud jobs](cloud-jobs.md)).
+  The set-up was tried in an Ubuntu 24.04 folder; nothing has run on GitHub or a Mac yet.
