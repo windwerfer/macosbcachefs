@@ -1,0 +1,4 @@
+# As bcachefs-tools/.cargo/config.toml: fs/, errno/ and vstructs/ use unstable
+# features, and only those crates are built as if on nightly.
+[env]
+RUSTC_BOOTSTRAP = "bcachefs_kernel,bcachefs_errno,bcachefs_vstructs"
