@@ -1,16 +1,25 @@
 name: Set up the engine
 description: >-
-  The patched engine clone (scripts/apply-patches.sh), the Rust that rust-toolchain.toml names, and a build
-  cache. Check the repository out first.
+  On Linux the packages the builds need, the patched engine clone (scripts/apply-patches.sh), the Rust that
+  rust-toolchain.toml names, and a build cache. Check the repository out first.
 
 inputs:
   target-dir:
     description: The folder below /var/tmp/macbcachefs that the job's script builds in
     required: true
+  workspace:
+    description: The folder with the Cargo.lock that the job builds by
+    default: bcachefs-tools
 
 runs:
   using: composite
   steps:
+    - name: Install packages
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        xargs -a scripts/apt-packages.txt sudo apt-get install -y --no-install-recommends
     # git am needs a committer; nothing made here leaves the runner.
     - name: Apply the patches on the pinned upstream
       shell: bash
@@ -28,7 +37,10 @@ runs:
     - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
         toolchain: ${{ steps.version.outputs.channel }}
+    - name: The toolchain's components and targets
+      shell: bash
+      run: rustup toolchain install --no-self-update
     # rust-cache joins the folder to the workspace's path, even an absolute one; more ".." than needed end at /.
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        workspaces: bcachefs-tools -> ../../../../../../../../../../var/tmp/macbcachefs/${{ inputs.target-dir }}
+        workspaces: ${{ inputs.workspace }} -> ../../../../../../../../../../var/tmp/macbcachefs/${{ inputs.target-dir }}

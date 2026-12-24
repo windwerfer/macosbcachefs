@@ -77,8 +77,8 @@ Siblings in the parent folder: `winbcachefs` and `androidbcachefs` (same engine,
 | The engine builds on Linux and passes upstream's tests: after a change to `patches/` or the clone. Slow, so not in `check-all.sh` | `scripts/build-linux.sh` |
 | Shell files with shellcheck, GitHub workflows with actionlint, `crates/` with rustfmt and clippy (Linux x86_64). clippy needs the clone and waits for the lock of heavy jobs | `scripts/lint.sh` |
 | The command-line reader: its unit tests on Linux; it and its tests compile for both Macs. Slow, so not in `check-all.sh` | `scripts/test-reader.sh` |
-| The tests of the engine library, its errno and its futex crate, linked and run natively on a Mac (macOS 14.4 or newer) | `scripts/test-macos.sh` |
-| The quick checks, the Linux build and the Mac tests on GitHub's computers, for each push ([cloud jobs](docs/agents/cloud-jobs.md)) | `.github/workflows/ci.yml` |
+| The tests of the engine library, its errno and its futex crate, and of the reader, linked and run natively on a Mac (macOS 14.4 or newer) | `scripts/test-macos.sh` |
+| The quick checks, the Linux build, the reader's tests and the Mac tests on GitHub's computers, for each push ([cloud jobs](docs/agents/cloud-jobs.md)) | `.github/workflows/ci.yml` |
 
 Each new check gets a row here in the commit that adds it, and a place in `scripts/check-all.sh`.
 
