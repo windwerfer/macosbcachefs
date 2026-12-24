@@ -8,16 +8,22 @@ macOS has no keyring of its kernel's: a key is never found, and fs/ asks for
 the passphrase - on a terminal, its echo off, or from a pipe or a file. fs/'s
 other questions are about changing a filesystem, and are refused by name.
 
+Ctrl-C at the prompt stops the program as ever, but not before the terminal
+echoes again: until then the key ends the line, and its signal is ours to send.
+
 After os/windows_user's keyring.rs and prompt.rs, winbcachefs 70ed7d9eeb04,
 patches 0007 and 0013.
 
 Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
 ---
- os/macos_user/keyring.rs |  48 ++++++++++++
- os/macos_user/prompt.rs  | 158 +++++++++++++++++++++++++++++++++++++++
- 2 files changed, 206 insertions(+)
+ os/macos_user/keyring.rs      |  48 ++++++
+ os/macos_user/portable.rs     |   3 +
+ os/macos_user/prompt.rs       | 254 +++++++++++++++++++++++++++++++
+ os/macos_user/prompt_tests.rs | 276 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 581 insertions(+)
  create mode 100644 os/macos_user/keyring.rs
  create mode 100644 os/macos_user/prompt.rs
+ create mode 100644 os/macos_user/prompt_tests.rs
 
 diff --git a/os/macos_user/keyring.rs b/os/macos_user/keyring.rs
 new file mode 100644
@@ -73,12 +79,26 @@ index 0000000000000000000000000000000000000000..6816d565b3a75e2c030ebf526150c640
 +pub fn request_key(_desc: &CStr) -> Result<Key, Errno> {
 +    Err(Errno::ENOKEY)
 +}
+diff --git a/os/macos_user/portable.rs b/os/macos_user/portable.rs
+index 38b39827f72ddbc6782101a9adb78b2cbbb5a8c1..6a4db18381c39df9ee4a2f17641f25d99bb13b85 100644
+--- a/os/macos_user/portable.rs
++++ b/os/macos_user/portable.rs
+@@ -6,6 +6,9 @@
+ #[path = "compress.rs"]
+ #[allow(dead_code)]
+ mod compress;
++#[path = "prompt.rs"]
++#[allow(dead_code)]
++mod prompt;
+ #[path = "source.rs"]
+ mod source;
+ #[path = "urcu_tests.rs"]
 diff --git a/os/macos_user/prompt.rs b/os/macos_user/prompt.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..357fb10aa4c166e7962c6d4f943d13b0f9e2b3bc
+index 0000000000000000000000000000000000000000..b1ffb6dfc70293e5800a300fc1a046ac92e831e8
 --- /dev/null
 +++ b/os/macos_user/prompt.rs
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,254 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +//! Asking the user, on macOS: for a passphrase, on stdin - a terminal, or a
@@ -88,9 +108,11 @@ index 0000000000000000000000000000000000000000..357fb10aa4c166e7962c6d4f943d13b0
 +
 +use crate::format::Sb;
 +use crate::util::prompt::{Question, Reply};
++use core::ffi::c_int;
 +use rustix::fs::{fstat, FileType};
-+use rustix::termios::{tcgetattr, tcsetattr, InputModes, LocalModes, OptionalActions, Termios};
-+use std::io::{self, stdin, BufRead, IsTerminal, Result, Stdin};
++use rustix::termios::{tcgetattr, tcsetattr, InputModes, LocalModes, OptionalActions, SpecialCodeIndex, Termios};
++use std::io::{self, stdin, BufRead, IsTerminal, Result};
++use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 +use zeroize::Zeroizing;
 +
 +pub fn fs_name(sb: &Sb) -> String {
@@ -157,21 +179,33 @@ index 0000000000000000000000000000000000000000..357fb10aa4c166e7962c6d4f943d13b0
 +pub fn read_passphrase<T>(
 +    _sb: &Sb,
 +    mut watch: Option<&mut dyn Watch>,
-+    mut accept: impl FnMut(&[u8]) -> Option<T>,
++    accept: impl FnMut(&[u8]) -> Option<T>,
 +) -> Result<Given<T>> {
 +    if Prompt::detect().is_none() {
 +        return Err(io::Error::other(NO_ONE_TO_ASK));
 +    }
 +
-+    loop {
++    ask_until(accept, stdin().is_terminal(), || {
 +        let watch = watch.as_mut().map(|w| &mut **w as &mut dyn Watch);
-+        let Given::Taken(line) = read_secret_line("Enter passphrase: ", watch)? else {
++        read_secret_line("Enter passphrase: ", watch)
++    })
++}
++
++/// What @accept makes of a line of @read's: of the first, or where @again, of
++/// the first it takes.
++fn ask_until<T>(
++    mut accept: impl FnMut(&[u8]) -> Option<T>,
++    again: bool,
++    mut read: impl FnMut() -> Result<Given<Zeroizing<Vec<u8>>>>,
++) -> Result<Given<T>> {
++    loop {
++        let Given::Taken(line) = read()? else {
 +            return Ok(Given::Ended);
 +        };
 +        if let Some(t) = accept(&line) {
 +            return Ok(Given::Taken(t));
 +        }
-+        if !stdin().is_terminal() {
++        if !again {
 +            return Ok(Given::Rejected);
 +        }
 +        eprintln!("incorrect passphrase");
@@ -184,22 +218,70 @@ index 0000000000000000000000000000000000000000..357fb10aa4c166e7962c6d4f943d13b0
 +    &line[..n]
 +}
 +
-+/// A terminal that doesn't echo, until dropped.
++/// The keys that stop a program: which code has the key, the code of a line's
++/// end it's made one of meanwhile, and its signal.
++const STOP_KEYS: [(SpecialCodeIndex, SpecialCodeIndex, c_int); 2] = [
++    (SpecialCodeIndex::VINTR, SpecialCodeIndex::VEOL,  libc::SIGINT),
++    (SpecialCodeIndex::VQUIT, SpecialCodeIndex::VEOL2, libc::SIGQUIT),
++];
++
++/// A terminal that doesn't echo, until dropped. Ctrl-C and Ctrl-\ would end
++/// the program with the echo still off: here each ends the line instead, and
++/// is its last byte, for read_line() to find.
 +struct EchoOff {
-+    tty: Stdin,
-+    old: Termios,
++    tty:   OwnedFd,
++    old:   Termios,
++    stops: [Option<(u8, c_int)>; STOP_KEYS.len()],
 +}
 +
 +impl EchoOff {
 +    /// What was typed before is dropped: it was echoed.
-+    fn new(tty: Stdin) -> Result<Self> {
++    fn new(tty: BorrowedFd<'_>) -> Result<Self> {
++        let tty = tty.try_clone_to_owned()?;
 +        let old = tcgetattr(&tty)?;
 +        let mut new = old.clone();
 +        new.local_modes.remove(LocalModes::ECHO);
-+        new.local_modes.insert(LocalModes::ICANON);
++        // VEOL2 is IEXTEN's
++        new.local_modes.insert(LocalModes::ICANON | LocalModes::IEXTEN);
 +        new.input_modes.insert(InputModes::ICRNL);
++
++        let mut stops = [None; STOP_KEYS.len()];
++        if old.local_modes.contains(LocalModes::ISIG) {
++            for (stop, (key, end, signal)) in stops.iter_mut().zip(STOP_KEYS) {
++                let byte = old.special_codes[key];
++                if byte != libc::_POSIX_VDISABLE {
++                    new.special_codes[key] = libc::_POSIX_VDISABLE;
++                    new.special_codes[end] = byte;
++                    *stop = Some((byte, signal));
++                }
++            }
++        }
++
 +        tcsetattr(&tty, OptionalActions::Flush, &new)?;
-+        Ok(EchoOff { tty, old })
++        Ok(EchoOff { tty, old, stops })
++    }
++
++    /// A line of @input, this terminal, into @line - or the signal of the key
++    /// that ended it. A read of a terminal ends where a line does.
++    fn read_line(&self, input: &mut impl BufRead, line: &mut Vec<u8>) -> Result<Option<c_int>> {
++        loop {
++            let buf = match input.fill_buf() {
++                Ok(buf) => buf,
++                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++                Err(e) => return Err(e),
++            };
++            let n = buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1);
++            line.extend_from_slice(&buf[..n]);
++            input.consume(n);
++
++            let last = line.last().copied();
++            if n == 0 || last == Some(b'\n') {
++                return Ok(None);
++            }
++            if let Some((_, signal)) = self.stops.iter().flatten().find(|(key, _)| last == Some(*key)) {
++                return Ok(Some(*signal));
++            }
++        }
 +    }
 +}
 +
@@ -211,29 +293,345 @@ index 0000000000000000000000000000000000000000..357fb10aa4c166e7962c6d4f943d13b0
 +    }
 +}
 +
++/// What was typed, or came from a pipe or a file.
++enum Typed {
++    /// Without its ending.
++    Line(Zeroizing<Vec<u8>>),
++    /// End of file, and nothing before it.
++    Ended,
++    /// A key that stops the program: its signal, which nobody has sent yet.
++    Stop(c_int),
++}
++
++/// A line of @input, not echoed where it's a terminal, which is as it was
++/// again on return.
++fn secret_line(input: &mut (impl BufRead + AsFd), prompt: &str) -> Result<Typed> {
++    let mut line = Zeroizing::new(Vec::new());
++    if input.as_fd().is_terminal() {
++        let quiet = EchoOff::new(input.as_fd())?;
++        eprint!("{prompt}");
++        let read = quiet.read_line(input, &mut line);
++        drop(quiet);
++        eprintln!();
++        if let Some(signal) = read? {
++            return Ok(Typed::Stop(signal));
++        }
++    } else {
++        input.read_until(b'\n', &mut line)?;
++    }
++    if line.is_empty() {
++        return Ok(Typed::Ended);
++    }
++
++    let n = without_line_ending(&line).len();
++    line.truncate(n);
++    Ok(Typed::Line(line))
++}
++
 +/// A line from stdin, not echoed where it's a terminal: Taken is the line
-+/// read, without_line_ending().
++/// read, without_line_ending(). Ctrl-C is what it always is, but for the
++/// terminal, which is as it was: an error only where its signal ends nothing.
 +pub fn read_secret_line(prompt: &str, watch: Option<&mut dyn Watch>) -> Result<Given<Zeroizing<Vec<u8>>>> {
 +    if watch.is_some() {
 +        return unsupported("a watch beside a passphrase prompt");
 +    }
 +
-+    let mut line = Zeroizing::new(Vec::new());
-+    let read = if stdin().is_terminal() {
-+        let quiet = EchoOff::new(stdin())?;
-+        eprint!("{prompt}");
-+        let read = stdin().lock().read_until(b'\n', &mut line);
-+        drop(quiet);
-+        eprintln!();
-+        read?
-+    } else {
-+        stdin().lock().read_until(b'\n', &mut line)?
-+    };
-+    if read == 0 {
-+        return Ok(Given::Ended);
++    match secret_line(&mut stdin().lock(), prompt)? {
++        Typed::Line(line) => Ok(Given::Taken(line)),
++        Typed::Ended      => Ok(Given::Ended),
++        Typed::Stop(signal) => {
++            // To our process group, as the terminal sends it.
++            // SAFETY: two integers
++            if unsafe { libc::kill(0, signal) } != 0 {
++                return Err(io::Error::last_os_error());
++            }
++            Err(io::Error::other("stopped from the keyboard"))
++        }
++    }
++}
++
++#[cfg(test)]
++#[path = "prompt_tests.rs"]
++mod tests;
+diff --git a/os/macos_user/prompt_tests.rs b/os/macos_user/prompt_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..978df3d78b1e149ca39360d7b55c088e6fb34691
+--- /dev/null
++++ b/os/macos_user/prompt_tests.rs
+@@ -0,0 +1,276 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! prompt.rs over pipes and pseudo-terminals. Not here: stdin itself, which is
++//! the test program's, and the signal a key sends, which would end it.
++
++use super::*;
++use core::ptr::null_mut;
++use rustix::event::{poll, PollFd, PollFlags, Timespec};
++use std::fs::File;
++use std::io::{pipe, BufReader, Read, Write};
++use std::os::fd::FromRawFd;
++use std::time::{Duration, Instant};
++
++const CTRL_C: u8 = 0x03;
++const CTRL_D: u8 = 0x04;
++const CTRL_BACKSLASH: u8 = 0x1c;
++
++/// Buffered, with its descriptor, as stdin().lock() is.
++struct Input<F>(BufReader<F>);
++
++impl<F: Read> Input<F> {
++    fn new(file: F) -> Self {
++        Input(BufReader::new(file))
++    }
++}
++
++impl<F: Read> Read for Input<F> {
++    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
++        self.0.read(buf)
++    }
++}
++
++impl<F: Read> BufRead for Input<F> {
++    fn fill_buf(&mut self) -> Result<&[u8]> {
++        self.0.fill_buf()
 +    }
 +
-+    let n = without_line_ending(&line).len();
-+    line.truncate(n);
-+    Ok(Given::Taken(line))
++    fn consume(&mut self, n: usize) {
++        self.0.consume(n)
++    }
++}
++
++impl<F: AsFd> AsFd for Input<F> {
++    fn as_fd(&self) -> BorrowedFd<'_> {
++        self.0.get_ref().as_fd()
++    }
++}
++
++/// A script's: a pipe with @data in it, closed after it.
++fn piped(data: &[u8]) -> Input<impl Read + AsFd> {
++    let (rx, mut tx) = pipe().unwrap();
++    tx.write_all(data).unwrap();
++    Input::new(rx)
++}
++
++#[derive(Debug, PartialEq)]
++enum Got {
++    Line(Vec<u8>),
++    Ended,
++    Stop(c_int),
++}
++
++fn got(typed: Typed) -> Got {
++    match typed {
++        Typed::Line(line)   => Got::Line(line.to_vec()),
++        Typed::Ended        => Got::Ended,
++        Typed::Stop(signal) => Got::Stop(signal),
++    }
++}
++
++fn line(s: &[u8]) -> Got {
++    Got::Line(s.to_vec())
++}
++
++#[test]
++fn line_endings() {
++    let cases: [(&[u8], &[u8]); 7] = [
++        (b"secret", b"secret"),
++        (b"secret\n", b"secret"),
++        (b"secret\r", b"secret"),
++        (b"secret\r\n", b"secret"),
++        // what's inside is the passphrase's own, blanks at its end too
++        (b" a\rb \r\n", b" a\rb "),
++        (b"\r\n", b""),
++        (b"", b""),
++    ];
++    for (all, want) in cases {
++        assert_eq!(without_line_ending(all), want, "{all:?}");
++    }
++}
++
++#[test]
++fn a_line_from_a_pipe() {
++    let cases: [(&[u8], Got); 7] = [
++        (b"secret\n", line(b"secret")),
++        (b"secret\r\n", line(b"secret")),
++        (b"no newline", line(b"no newline")),
++        // no terminal, so no key: it's a byte like any other
++        (b"a\x03", line(b"a\x03")),
++        // an empty passphrase is one, and nothing at all is none
++        (b"\n", line(b"")),
++        (b"\r\n", line(b"")),
++        (b"", Got::Ended),
++    ];
++    for (data, want) in cases {
++        assert_eq!(got(secret_line(&mut piped(data), "").unwrap()), want, "{data:?}");
++    }
++
++    let mut two = piped(b"one\ntwo");
++    assert_eq!(got(secret_line(&mut two, "").unwrap()), line(b"one"));
++    assert_eq!(got(secret_line(&mut two, "").unwrap()), line(b"two"));
++    assert_eq!(got(secret_line(&mut two, "").unwrap()), Got::Ended);
++}
++
++/// ask_until() over the lines of @data, "right" being the right one: what came
++/// of it, and which lines were tried.
++fn asked(data: &[u8], again: bool) -> (Given<usize>, Vec<Vec<u8>>) {
++    let mut input = piped(data);
++    let mut tried = Vec::new();
++    let accept = |line: &[u8]| {
++        tried.push(line.to_vec());
++        (line == b"right").then_some(line.len())
++    };
++    let given = ask_until(accept, again, || Ok(match secret_line(&mut input, "")? {
++        Typed::Line(line) => Given::Taken(line),
++        _                 => Given::Ended,
++    })).unwrap();
++    (given, tried)
++}
++
++#[test]
++fn a_script_has_one_try_and_a_person_many() {
++    let (given, tried) = asked(b"right\n", false);
++    assert!(matches!(given, Given::Taken(5)));
++    assert_eq!(tried, [b"right"]);
++
++    let (given, tried) = asked(b"wrong\nright\n", false);
++    assert!(matches!(given, Given::Rejected));
++    assert_eq!(tried, [b"wrong"]);
++
++    let (given, tried) = asked(b"wrong\n\nright\nmore\n", true);
++    assert!(matches!(given, Given::Taken(5)));
++    assert_eq!(tried, [&b"wrong"[..], b"", b"right"]);
++
++    // nothing to try isn't a wrong one
++    for again in [false, true] {
++        let (given, tried) = asked(b"", again);
++        assert!(matches!(given, Given::Ended));
++        assert!(tried.is_empty());
++    }
++    let (given, tried) = asked(b"wrong\n", true);
++    assert!(matches!(given, Given::Ended));
++    assert_eq!(tried, [b"wrong"]);
++}
++
++/// A pseudo-terminal: the keyboard's end, and the program's.
++struct Tty {
++    keyboard: File,
++    program:  File,
++}
++
++/// What of a terminal's settings the prompt changes.
++fn settings(tty: impl AsFd) -> (LocalModes, InputModes, Vec<u8>) {
++    let t = tcgetattr(tty).unwrap();
++    let codes = STOP_KEYS.iter().flat_map(|&(key, end, _)| [t.special_codes[key], t.special_codes[end]]).collect();
++    (t.local_modes, t.input_modes, codes)
++}
++
++impl Tty {
++    /// Set as a shell has it, but for what @change does.
++    fn new(change: impl FnOnce(&mut Termios)) -> Self {
++        let (mut keyboard, mut program) = (-1, -1);
++        // SAFETY: two descriptors to write; no name, settings or size, as null
++        // says
++        let ret = unsafe {
++            libc::openpty(&mut keyboard, &mut program, null_mut(), null_mut::<libc::termios>(),
++                          null_mut::<libc::winsize>())
++        };
++        assert_eq!(ret, 0, "openpty(): {}", io::Error::last_os_error());
++        // SAFETY: openpty()'s, and nobody else's
++        let keyboard = unsafe { File::from_raw_fd(keyboard) };
++        // SAFETY: as above
++        let program = unsafe { File::from_raw_fd(program) };
++
++        let mut t = tcgetattr(&program).unwrap();
++        t.local_modes |= LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG | LocalModes::IEXTEN;
++        t.input_modes |= InputModes::ICRNL;
++        t.special_codes[SpecialCodeIndex::VINTR] = CTRL_C;
++        t.special_codes[SpecialCodeIndex::VQUIT] = CTRL_BACKSLASH;
++        t.special_codes[SpecialCodeIndex::VEOF] = CTRL_D;
++        change(&mut t);
++        tcsetattr(&program, OptionalActions::Now, &t).unwrap();
++        Tty { keyboard, program }
++    }
++
++    /// What the prompt makes of @keys, typed once the echo is off. The
++    /// terminal shows nothing of them, and is as it was after.
++    fn types(mut self, keys: &[u8]) -> Got {
++        let before = settings(&self.program);
++        let mut input = Input::new(self.program.try_clone().unwrap());
++        let prompt = std::thread::spawn(move || got(secret_line(&mut input, "").unwrap()));
++
++        let start = Instant::now();
++        while settings(&self.program).0.contains(LocalModes::ECHO) {
++            assert!(start.elapsed() < Duration::from_secs(30), "the echo is never turned off");
++            std::thread::sleep(Duration::from_millis(1));
++        }
++        self.keyboard.write_all(keys).unwrap();
++        let got = prompt.join().unwrap();
++
++        assert_eq!(settings(&self.program), before);
++        let mut shown = [PollFd::new(&self.keyboard, PollFlags::IN)];
++        assert_eq!(poll(&mut shown, Some(&Timespec { tv_sec: 0, tv_nsec: 0 })).unwrap(), 0, "{keys:?} was echoed");
++        got
++    }
++}
++
++#[test]
++fn a_line_from_a_terminal() {
++    assert_eq!(Tty::new(|_| ()).types(b"secret\n"), line(b"secret"));
++    assert_eq!(Tty::new(|_| ()).types(b"\n"), line(b""));
++    assert_eq!(Tty::new(|_| ()).types(&[CTRL_D]), Got::Ended);
++
++    // one that sends CR for enter, and gives each key as it's typed
++    let raw = |t: &mut Termios| {
++        t.local_modes.remove(LocalModes::ICANON);
++        t.input_modes.remove(InputModes::ICRNL);
++    };
++    assert_eq!(Tty::new(raw).types(b"secret\r"), line(b"secret"));
++
++    // and one that had no echo to begin with has none after
++    let quiet = |t: &mut Termios| t.local_modes.remove(LocalModes::ECHO);
++    let tty = Tty::new(quiet);
++    drop(EchoOff::new(tty.program.as_fd()).unwrap());
++    assert!(!settings(&tty.program).0.contains(LocalModes::ECHO));
++}
++
++/// The key's signal is sent once the terminal is as it was: types() checks
++/// that it is.
++#[test]
++fn a_key_that_stops_the_program() {
++    assert_eq!(Tty::new(|_| ()).types(&[CTRL_C]), Got::Stop(libc::SIGINT));
++    assert_eq!(Tty::new(|_| ()).types(b"sec\x03"), Got::Stop(libc::SIGINT));
++    assert_eq!(Tty::new(|_| ()).types(&[CTRL_BACKSLASH]), Got::Stop(libc::SIGQUIT));
++
++    // where they aren't such keys, they are a passphrase's
++    let no_signals = |t: &mut Termios| t.local_modes.remove(LocalModes::ISIG);
++    assert_eq!(Tty::new(no_signals).types(b"a\x03b\n"), line(b"a\x03b"));
++    let no_key = |t: &mut Termios| t.special_codes[SpecialCodeIndex::VINTR] = libc::_POSIX_VDISABLE;
++    assert_eq!(Tty::new(no_key).types(b"a\x03b\n"), line(b"a\x03b"));
++}
++
++/// A terminal whose reads fail.
++struct Broken(File);
++
++impl Read for Broken {
++    fn read(&mut self, _buf: &mut [u8]) -> Result<usize> {
++        assert!(!settings(&self.0).0.contains(LocalModes::ECHO), "read while it echoes");
++        Err(io::Error::other("broken"))
++    }
++}
++
++impl AsFd for Broken {
++    fn as_fd(&self) -> BorrowedFd<'_> {
++        self.0.as_fd()
++    }
++}
++
++#[test]
++fn the_echo_is_back_after_an_error() {
++    let tty = Tty::new(|_| ());
++    let before = settings(&tty.program);
++    let mut input = Input::new(Broken(tty.program.try_clone().unwrap()));
++    assert_eq!(secret_line(&mut input, "").err().unwrap().to_string(), "broken");
++    assert_eq!(settings(&tty.program), before);
 +}

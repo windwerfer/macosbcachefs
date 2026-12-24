@@ -29,3 +29,6 @@ One short entry per finished piece of work, append-only, oldest first.
   of symlinks and failed reads of a disk ([choices](choices.md), [G15](../gaps.md)). Not compiled or run yet.
 - 2026-12-25, goal 2: `scripts/images/`: bundles of real test images made on Linux, `bcm` checked on them there and on any
   other computer ([test images](../test-images.md)), and tests of the check itself. No bundle was made with our engine yet.
+- 2026-12-25, goal 1: the points of a review of `os/macos_user` fixed: tests for the prompt, the stack traces and the
+  start-up, an open that never waits, free memory in the kernel's pages, Ctrl-C at the prompt; two wrong look-ups of
+  symbols found on the way ([G19, G20](../gaps.md)). Not compiled or run yet.

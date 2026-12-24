@@ -12,18 +12,18 @@ After os/windows_user/blkdev.rs, winbcachefs 70ed7d9eeb04, patch 0010.
 
 Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
 ---
- os/macos_user/blkdev.rs       | 233 ++++++++++++++++++++++++++++++++++
- os/macos_user/blkdev_tests.rs |  85 +++++++++++++
- 2 files changed, 318 insertions(+)
+ os/macos_user/blkdev.rs       | 248 ++++++++++++++++++++++++++++++++++
+ os/macos_user/blkdev_tests.rs | 103 ++++++++++++++
+ 2 files changed, 351 insertions(+)
  create mode 100644 os/macos_user/blkdev.rs
  create mode 100644 os/macos_user/blkdev_tests.rs
 
 diff --git a/os/macos_user/blkdev.rs b/os/macos_user/blkdev.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..40b963cd98b9a440a8738259f76bd21b09fe5fa5
+index 0000000000000000000000000000000000000000..af8c17eddc46807720221f51acdbc442fd6eb519
 --- /dev/null
 +++ b/os/macos_user/blkdev.rs
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,248 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +//! Block devices, read-only: an image file, or a raw disk - /dev/rdiskN,
@@ -40,12 +40,12 @@ index 0000000000000000000000000000000000000000..40b963cd98b9a440a8738259f76bd21b
 +use crate::util::errno::Errno;
 +use crate::util::Printbuf;
 +use core::ffi::{c_void, CStr};
-+use rustix::fs::FileType;
++use rustix::fs::{fcntl_getfl, fcntl_setfl, FileType, OFlags};
 +use rustix::ioctl::{ioctl, opcode, Getter, Opcode};
 +use std::ffi::OsStr;
-+use std::fs::File;
++use std::fs::{File, Metadata};
 +use std::os::unix::ffi::OsStrExt;
-+use std::os::unix::fs::MetadataExt;
++use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 +
 +/* <sys/disk.h>: _IOR('d', 24, uint32_t), a disk's logical block in bytes */
 +const DKIOCGETBLOCKSIZE: Opcode = opcode::read::<u32>(b'd', 24);
@@ -96,6 +96,22 @@ index 0000000000000000000000000000000000000000..40b963cd98b9a440a8738259f76bd21b
 +    }
 +}
 +
++/// @path, opened for reading, and what it is. It never waits: not for a serial
++/// line's carrier, and not for the other end of a pipe that took @path's place
++/// since it was looked at.
++///
++/// O_NONBLOCK does that, and is taken off a file again. On a disk it stays: its
++/// driver never looks at it, and has no FIONBIO, without which F_SETFL fails
++/// (IOStorageFamily's IOMediaBSDClient.cpp, XNU's kern_descrip.c).
++fn open_without_waiting(path: &OsStr) -> std::io::Result<(File, Metadata)> {
++    let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
++    let meta = file.metadata()?;
++    if meta.is_file() {
++        fcntl_setfl(&file, fcntl_getfl(&file)?.difference(OFlags::NONBLOCK))?;
++    }
++    Ok((file, meta))
++}
++
 +/// @path opened for reading: bdev_file_open_by_path(). To be asked for write
 +/// access is EACCES, which fs/ answers with a read-only, nochanges open.
 +///
@@ -109,14 +125,13 @@ index 0000000000000000000000000000000000000000..40b963cd98b9a440a8738259f76bd21b
 +    }
 +
 +    let path_os = OsStr::from_bytes(path.to_bytes());
-+    // Looked at before it's opened: opening a pipe waits for its other end
++    // Looked at before it's opened: a pipe, or some devices, notice an open
 +    let kind = FileType::from_raw_mode(std::fs::metadata(path_os).map_err(|e| errno(&e))?.mode() as _);
 +    if !matches!(kind, FileType::RegularFile | FileType::BlockDevice | FileType::CharacterDevice) {
 +        return Err(Errno::ENOTBLK);
 +    }
 +
-+    let file = File::open(path_os).map_err(|e| errno(&e))?;
-+    let meta = file.metadata().map_err(|e| errno(&e))?;
++    let (file, meta) = open_without_waiting(path_os).map_err(|e| errno(&e))?;
 +
 +    let (dev, source) = match FileType::from_raw_mode(meta.mode() as _) {
 +        FileType::RegularFile => (dev_t::NONE, Source::image(file, meta.len())),
@@ -259,10 +274,10 @@ index 0000000000000000000000000000000000000000..40b963cd98b9a440a8738259f76bd21b
 +mod tests;
 diff --git a/os/macos_user/blkdev_tests.rs b/os/macos_user/blkdev_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..58d910b290be702d33f5af735b8b29e35438d3a3
+index 0000000000000000000000000000000000000000..ea1988c690694a32fe00864a79281c743d9cad0e
 --- /dev/null
 +++ b/os/macos_user/blkdev_tests.rs
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,103 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +//! blkdev.rs over an image file, on a Mac: source_tests.rs has the reads
@@ -281,6 +296,14 @@ index 0000000000000000000000000000000000000000..58d910b290be702d33f5af735b8b29e3
 +        let path = std::env::temp_dir().join(format!("bcachefs-blkdev-{}-{name}", std::process::id()));
 +        std::fs::write(&path, data).unwrap();
 +        Image(path)
++    }
++
++    /// A named pipe, with nobody at its other end.
++    fn pipe(name: &str) -> Self {
++        let pipe = Image::new(name, &[]);
++        std::fs::remove_file(&pipe.0).unwrap();
++        assert!(std::process::Command::new("mkfifo").arg(&pipe.0).status().unwrap().success());
++        pipe
 +    }
 +
 +    fn open(&self, mode: c::blk_mode_t) -> Result<BdevFile, Errno> {
@@ -334,13 +357,23 @@ index 0000000000000000000000000000000000000000..58d910b290be702d33f5af735b8b29e3
 +fn refuses_what_is_neither_image_nor_disk() {
 +    assert_eq!(open(Path::new("/no/such/image"), c::BLK_OPEN_READ).err(), Some(Errno::ENOENT));
 +    assert_eq!(open(&std::env::temp_dir(), c::BLK_OPEN_READ).err(), Some(Errno::ENOTBLK));
-+    // which would wait for a writer, were it opened
-+    let pipe = Image::new("pipe", &[]);
-+    std::fs::remove_file(&pipe.0).unwrap();
-+    assert!(std::process::Command::new("mkfifo").arg(&pipe.0).status().unwrap().success());
-+    assert_eq!(pipe.open(c::BLK_OPEN_READ).err(), Some(Errno::ENOTBLK));
++    assert_eq!(Image::pipe("pipe").open(c::BLK_OPEN_READ).err(), Some(Errno::ENOTBLK));
 +    // a device, but no disk
 +    assert!(open(Path::new("/dev/null"), c::BLK_OPEN_READ).is_err());
++}
++
++/// As when a pipe takes a path's place after it was looked at: without
++/// O_NONBLOCK this waits for a writer that never comes.
++#[test]
++fn opening_does_not_wait() {
++    let pipe = Image::pipe("swapped");
++    let (_file, meta) = open_without_waiting(pipe.0.as_os_str()).unwrap();
++    assert!(!meta.is_file());
++
++    let image = Image::new("flags", &[0; 512]);
++    let (file, meta) = open_without_waiting(image.0.as_os_str()).unwrap();
++    assert!(meta.is_file());
++    assert!(!fcntl_getfl(&file).unwrap().contains(OFlags::NONBLOCK));
 +}
 +
 +#[test]

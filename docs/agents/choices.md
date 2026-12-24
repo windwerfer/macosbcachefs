@@ -2,6 +2,9 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: At the passphrase prompt Ctrl-C and Ctrl-\ end the line instead of sending their signal; `prompt.rs` turns
+  the echo back on and then sends it itself. A signal handler would have been the whole process's.
+- 2026-12-25: `O_NONBLOCK` stays set on an open disk: its driver ignores the flag, and clearing it returns an error.
 - 2026-12-25: `heavy.sh` limits each process to 6 GiB of memory of its own (`ulimit -d`), so that a job that grows too far
   fails and the computer stays usable. Mapped files are not counted: big images are read in blocks.
 - 2026-12-25: A folder whose own inode lies in a damaged node gets its mode and time all the same, and is named as not

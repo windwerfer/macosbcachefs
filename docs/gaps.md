@@ -22,3 +22,5 @@ Known shortfalls. Numbers are never reused; a closed gap keeps its line.
 | G16 | A snapshot taken while a truncate, insert or collapse was running can hold the half-done state; the unfinished operation names only the subvolume it ran in, so the copy in the snapshot is not reported | open |
 | G17 | The checks of `trust.rs` have unit tests only; none has run on an image yet | open |
 | G18 | `export` is checked on real images only with `--export` ([test images](test-images.md)); that step has run with a stand-in only | open, goal 2 |
+| G19 | The RCU stress test (`urcu_tests::stress`, ignored by default) has run on Linux only, not on Apple Silicon. Memory order is weaker there, and the ordinary tests would hardly notice a missing fence | open |
+| G20 | The passphrase prompt puts the terminal's echo back after Ctrl-C and Ctrl-\, but not when another signal ends the program there (`kill`, a hangup): only a handler for the whole process could | open |

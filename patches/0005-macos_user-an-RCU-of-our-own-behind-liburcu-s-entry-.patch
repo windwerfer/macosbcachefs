@@ -22,10 +22,10 @@ Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
 ---
  fs/mod.rs                   |   3 +
  os/macos_user/portable.rs   |   7 +
- os/macos_user/urcu.rs       | 160 +++++++++++++++++++
+ os/macos_user/urcu.rs       | 166 ++++++++++++++++++++
  os/macos_user/urcu_core.rs  | 158 +++++++++++++++++++
  os/macos_user/urcu_tests.rs | 296 ++++++++++++++++++++++++++++++++++++
- 5 files changed, 624 insertions(+)
+ 5 files changed, 630 insertions(+)
  create mode 100644 os/macos_user/portable.rs
  create mode 100644 os/macos_user/urcu.rs
  create mode 100644 os/macos_user/urcu_core.rs
@@ -60,10 +60,10 @@ index 0000000000000000000000000000000000000000..bf85c9826ecf5c65586697025ba2798a
 +mod urcu_tests;
 diff --git a/os/macos_user/urcu.rs b/os/macos_user/urcu.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a6a48fb19cb56f0b5d7a48f73f5d9ac71295f46f
+index 0000000000000000000000000000000000000000..a44f8620a804af3c1647dc00871b4ef8ab320fc4
 --- /dev/null
 +++ b/os/macos_user/urcu.rs
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,166 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +// RCU for macOS, in place of liburcu's memb flavour, a C library macOS hasn't
@@ -130,7 +130,8 @@ index 0000000000000000000000000000000000000000..a6a48fb19cb56f0b5d7a48f73f5d9ac7
 +
 +struct Callback(*mut rcu_head);
 +
-+// The head is its caller's to hand over until its callback has run
++// SAFETY: call_rcu()'s caller gives the head up till its callback has run, on
++// whichever thread that is
 +unsafe impl Send for Callback {}
 +
 +#[derive(Default)]
@@ -179,10 +180,12 @@ index 0000000000000000000000000000000000000000..a6a48fb19cb56f0b5d7a48f73f5d9ac7
 +
 +        let n = batch.len() as u64;
 +        for Callback(head) in batch {
-+            unsafe {
-+                if let Some(func) = (*head).func {
-+                    func(head);
-+                }
++            // SAFETY: call_rcu()'s: live, and ours till its callback has run
++            let func = unsafe { (*head).func };
++            if let Some(func) = func {
++                // SAFETY: the callback this head was queued with, called this
++                // once, a grace period later
++                unsafe { func(head) };
 +            }
 +        }
 +
@@ -191,11 +194,14 @@ index 0000000000000000000000000000000000000000..a6a48fb19cb56f0b5d7a48f73f5d9ac7
 +    }
 +}
 +
++/// # Safety
++/// @head is live, and nobody else's till @func has been called with it; @func
++/// may be called on any thread.
 +pub unsafe fn call_rcu(head: *mut rcu_head, func: Option<unsafe extern "C" fn(*mut rcu_head)>) {
-+    unsafe {
-+        (*head).func = func;
-+        (*head).next.next = core::ptr::null_mut();
-+    }
++    // SAFETY: the caller's
++    unsafe { (*head).func = func };
++    // SAFETY: the caller's
++    unsafe { (*head).next.next = core::ptr::null_mut() };
 +    let q = queue();
 +    let mut cbs = lock(&q.cbs);
 +    cbs.list.push(Callback(head));
