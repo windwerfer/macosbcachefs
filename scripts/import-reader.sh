@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Merges the sibling winbcachefs's image reader, as of COMMIT, into ours. crates/ORIGIN names the files, the
 # commit last taken and our program's name. Each file is a three-way merge: theirs then, theirs now, ours;
-# both of theirs with our names. Reads only the sibling's git objects, commits nothing. Exits 1 when
-# something is left to do by hand: a conflict, or a file there that ORIGIN does not name.
+# both of theirs with our names. Reads only the sibling's git objects, commits nothing. Changes nothing when
+# the sibling has a file that ORIGIN does not name. Exits 1 when something is left to do by hand.
 # usage: scripts/import-reader.sh [--any-branch] COMMIT   COMMIT must be on the sibling's main, or --any-branch
 #        scripts/import-reader.sh --name NAME             gives our program and its crates another name
 # WINBCACHEFS=DIR: the sibling's repository, if it is not beside our main checkout.
@@ -12,7 +12,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/lib.sh
 . "$ROOT/scripts/lib.sh"
 ORIGIN=$ROOT/crates/ORIGIN
-usage() { sed -n 's/^# usage: /usage: /p; s/^#  \{8\}/       /p' "$0" >&2; exit 2; }
+usage() { sed -n 's/^# usage: /usage: /p; s/^# \{8\}/       /p' "$0" >&2; exit 2; }
 
 origin_field() { sed -n "s/^$1=//p" "$ORIGIN"; }
 
@@ -36,7 +36,7 @@ sibling_git() { git -C "$SIBLING" "$@"; }
 
 NAME=$(origin_field name)
 [[ -n "$NAME" ]] || die "$ORIGIN needs name="
-changes=$(git -C "$ROOT" status --porcelain -- crates)
+changes=$(git -C "$ROOT" status --porcelain -- crates ':!crates/ORIGIN')
 [[ -z "$changes" ]] || die "crates/ has uncommitted changes; commit or discard them first"
 
 any_branch=
@@ -60,9 +60,12 @@ trap 'rm -rf "$WORK"' EXIT
 todo=0
 left() { echo "import-reader: $*" >&2; todo=1; }
 
-declare -A known=()
+while IFS= read -r there; do
+  grep -qF "$there " "$ORIGIN" || left "new there: $there"
+done < <(sibling_git ls-tree -r --name-only "$new" -- crates/bcw crates/bcw-core)
+[[ "$todo" -eq 0 ]] || die "nothing was changed: name each new file in $ORIGIN, then run this again"
+
 while read -r there here; do
-  known[$there]=1
   [[ "$here" != - ]] || continue
   theirs "$new" "$there" > "$WORK/new" || { left "gone there: $there, here $here"; continue; }
   if [[ ! -e "$ROOT/$here" ]]; then
@@ -83,10 +86,6 @@ while read -r there here; do
     *) die "git merge-file failed on $here" ;;
   esac
 done < <(grep '^crates/' "$ORIGIN")
-
-while IFS= read -r there; do
-  [[ -n "${known[$there]:-}" ]] || left "new there: $there; name it in crates/ORIGIN, then run this again"
-done < <(sibling_git ls-tree -r --name-only "$new" -- crates/bcw crates/bcw-core)
 
 sed -i "s/^commit=.*/commit=$new/" "$ORIGIN"
 [[ "$todo" -eq 0 ]] || die "crates/ is at $new but for what is named above"
