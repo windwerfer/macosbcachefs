@@ -227,8 +227,15 @@ impl TestTree {
     }
 
     /// A file in the root with a name that no path can have.
-    pub fn file_named(mut self, name: &[u8], data: &[u8]) -> Self {
-        self = self.file("\u{1}", data);
+    pub fn file_named(self, name: &[u8], data: &[u8]) -> Self {
+        self.file("\u{1}", data).last_named(name)
+    }
+
+    pub fn dir_named(self, name: &[u8]) -> Self {
+        self.dir("\u{1}").last_named(name)
+    }
+
+    fn last_named(mut self, name: &[u8]) -> Self {
         let root = self.nodes.get_mut(&SubvolInum::ROOT.inum).unwrap();
         root.entries.last_mut().unwrap().0 = name.to_vec();
         self
@@ -288,7 +295,7 @@ impl TestTree {
         self
     }
 
-    /// A dirent at @path to the directory at @to.
+    /// A dirent at @path to the directory, or the file, at @to.
     pub fn loop_to(mut self, path: &str, to: &str) -> Self {
         self.link(path, self.find(to));
         self

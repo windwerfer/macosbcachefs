@@ -144,7 +144,7 @@ pub struct Spot {
 
 /// The most directories open at a time, besides the target itself: macOS lets a
 /// program have 256 files open.
-const MAX_OPEN: usize = 64;
+const MAX_OPEN: usize = 32;
 
 /// The directories below the target, opened one from the other. The last ones on
 /// the way to the one last asked for stay open.
@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn only_some_of_the_directories_on_a_long_way_stay_open() {
-        const DEPTH: usize = 5 * MAX_OPEN;
+        const DEPTH: usize = 3 * MAX_OPEN;
         let to = Scratch::new("host-deep");
         let mut dirs = Dirs::below(&to.0).unwrap();
         let host = Counting(Cell::new(0));

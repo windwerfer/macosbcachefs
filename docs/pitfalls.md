@@ -27,6 +27,17 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
   the parent folders. Scripts source `scripts/lib.sh`, which stops that; by hand, check
   `git -C bcachefs-tools rev-parse --show-toplevel`.
 
+## Writing files on macOS
+
+- **On a disk that ignores case a link can stand where a directory is wanted:** with `A -> /elsewhere` and `a/` in one image,
+  a writer that goes by whole paths writes to `/elsewhere`. Open each directory from the one above it without
+  following links, and make links last. `host.rs` does both; make nothing on the host past it.
+- **A name's limit is not 255 bytes everywhere:** APFS took 200 times `é`, 400 bytes. A test that needs a name no system
+  takes uses more than 255 characters.
+- **How much space a hole takes is up to the file system:** a test of allocated blocks passed on Linux and failed on macOS 26
+  on Apple Silicon. Test that the zeroes were not written, not what `st_blocks` says.
+- **A program may have only 256 files open by default,** so tests that hold many directories open can fail each other.
+
 ## Testing on Macs
 
 - **The owner's Macs are Intel machines patched with OpenCore Legacy Patcher**, which can relax system

@@ -23,3 +23,5 @@ One short entry per finished piece of work, append-only, oldest first.
   The set-up was tried in an Ubuntu 24.04 folder; nothing has run on GitHub or a Mac yet.
 - 2026-12-24, goal 2: `winbcachefs`'s reader imported as `bcm`, with a script that merges later changes, lints,
   `scripts/test-reader.sh` and CI jobs.
+- 2026-12-24, goal 2: `bcm export` has a writer of its own that also works on macOS: below open directories, links, modes,
+  times, and names the target refuses left out alone ([G10](../gaps.md), [G14](../gaps.md)). Not built or run yet.

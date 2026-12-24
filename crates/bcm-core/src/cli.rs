@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 //! The command line. A path inside an image is given as `list` prints it:
 //! `/`-separated, with `\xHH` and `\\` escapes, so any byte name can be
-//! named from a Windows command line.
+//! named from any command line.
 
 use crate::error::{Class, Error, Result};
 use crate::names::unescape;
@@ -18,7 +18,6 @@ Reads a bcachefs image file, read-only.
   bcm cat [limit] <image> <path>      a file's contents, to stdout
   bcm export [limit] [--rescue [--all]] <image> <dir> [path]
                                       the tree below path (default: all), into dir
-                                      (not on macOS yet)
   bcm subvolumes <image>              every subvolume and snapshot: ID, flags,
                                       the subvolume it was made from, the one
                                       it lives in, and its path
@@ -47,6 +46,15 @@ code stays 6. bcm repairs nothing: copy a dying disk with ddrescue first, then
 give bcm the copy.
 A large file that export was writing when it was killed is NAME.incomplete too.
 
+Export gives files and directories their permissions and the time of their last
+change, but not their owner, nor setuid, setgid and sticky. Symlinks are written as
+they are, wherever they lead, and never followed. Each name of a file with several
+hard links becomes a file of its own. Pipes, sockets and devices are left out and
+counted. Extended attributes are not copied, and nothing says which files had some.
+A name that dir's disk does not take, or takes for the same as one before it (README
+and Readme on most Macs), is left out, a directory with all in it. It is named, never
+changed, and the rest is exported: exit code 7.
+
 An encrypted filesystem's passphrase is asked for on the console, or read as one
 line from a pipe or file on stdin; --passphrase-file reads it from FILE.
 
@@ -54,9 +62,10 @@ An image on several files is given as a list, separated by `:` as in
 PATH. Paths inside the image are /-separated; write a byte as \\xHH and a backslash as \\\\.
 Exit codes: 0 ok, 2 usage, 3 host I/O, 4 image refused, 5 not found, 6 read error,
 or the image is damaged and files may be missing or wrong in what was read (stderr says
-so), 7 a name export cannot write yet, 8 over the output limit: nothing written.
+so), 7 export left out a name that the target does not take, 8 over the output limit:
+nothing written.
 If several apply: that of the error that ended the command early; else 3, a file that
-could not be written; else 6.";
+could not be written; else 6; else 7.";
 
 /// What cat or export may write without --max-output: a damaged inode can
 /// claim an exabyte, and its holes would be written out as zeroes.

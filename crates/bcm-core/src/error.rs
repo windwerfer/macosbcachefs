@@ -21,8 +21,8 @@ pub enum Class {
     /// it was read, but part of what it was read from is damaged, so files
     /// may be missing or wrong.
     Read,
-    /// A name inside the image cannot be represented on Windows; nothing was
-    /// mangled.
+    /// The target does not take a name inside the image, or not beside another:
+    /// what has it was left out, and no name was changed.
     Name,
     /// The output would pass the --max-output cap (a damaged image's claimed
     /// size, or a tree bigger than the default); nothing was written.

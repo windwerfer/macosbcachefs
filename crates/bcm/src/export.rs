@@ -140,7 +140,7 @@ pub fn export(
 /// How many entries of @plan are below each of its directories, which come before
 /// what is in them.
 fn inside(plan: &[Entry]) -> HashMap<&[u8], u64> {
-    let mut inside = HashMap::new();
+    let mut inside: HashMap<&[u8], u64> = HashMap::new();
     for e in plan.iter().rev() {
         let below = inside.get(&*e.path).copied().unwrap_or(0);
         *inside.entry(parent(&e.path)).or_insert(0) += 1 + below;
@@ -410,15 +410,23 @@ impl<'a> Export<'a> {
 
     fn make(&mut self, e: &'a Entry) -> Done<'a, ()> {
         let spot = self.spot(&e.path).map_err(Failed::Host)?;
-        let made = self.target.make_dir(spot.dir.as_fd(), &spot.name);
         let there = |e: &io::Error| e.kind() == io::ErrorKind::AlreadyExists;
-        match made {
-            Ok(()) => self.made.push(e),
-            Err(why) if there(&why) && !self.how.good() => {}
+        let new = match self.target.make_dir(spot.dir.as_fd(), &spot.name) {
+            Ok(()) => true,
+            Err(why) if there(&why) && !self.how.good() => false,
             Err(why) => return Err(self.refused(&spot, why)),
+        };
+        if new {
+            self.made.push(e);
         }
         let id = self.target.id(spot.dir.as_fd(), &spot.name);
-        self.enter(e, id.map_err(Failed::Host)?)
+        let id = id.map_err(Failed::Host)?;
+        if new {
+            // whatever had this id before is gone: some file systems use one again
+            self.ours.insert(id, &e.path);
+            return Ok(());
+        }
+        self.enter(e, id)
     }
 
     /// The directory @path made, and those above it, as far as they are not there.
@@ -1297,9 +1305,12 @@ mod tests {
         let (code, said) = exported(&img, &to);
         assert_eq!(code, 6, "{said}");
         let lines = lines(&said);
-        assert_eq!(lines[0], "not read: /a: damaged: its extents are wrong");
-        assert_eq!(lines[1], "not read: /b: damaged: reading file data: EIO");
-        assert_eq!(lines[2], format!("not read: /d: {DOUBTFUL_NAMES}"));
+        assert_eq!(
+            lines[1],
+            "not read: /a: damaged: reading file data: EIO; its extents are wrong"
+        );
+        assert_eq!(lines[2], "not read: /b: damaged: reading file data: EIO");
+        assert_eq!(lines[0], format!("not read: /d: {DOUBTFUL_NAMES}"));
         assert_eq!(lines[3], "Export finished with errors.");
         assert_eq!(to.holds(), ["bcm-skipped.txt", "d/", "e/", "e/f", "g"]);
     }
@@ -1604,14 +1615,16 @@ mod tests {
 
     /// The system, which tells every name, and makes a file at @taken with it.
     fn while_somebody_makes(made: &RefCell<Vec<String>>, taken: Option<PathBuf>) -> impl Host {
-        Making(move |at: BorrowedFd<'_>, name: &[u8]| {
-            let out = System.create(at, name)?;
-            if let Some(taken) = &taken {
-                std::fs::write(taken, b"somebody's")?;
-            }
-            made.borrow_mut().push(escape(name));
-            Ok(out)
-        })
+        Making(
+            move |at: BorrowedFd<'_>, name: &[u8]| -> io::Result<Box<dyn Out>> {
+                let out = System.create(at, name)?;
+                if let Some(taken) = &taken {
+                    std::fs::write(taken, b"somebody's")?;
+                }
+                made.borrow_mut().push(escape(name));
+                Ok(out)
+            },
+        )
     }
 
     #[test]
@@ -1879,11 +1892,13 @@ mod tests {
         ] {
             let to = Scratch::new("no-part");
             let made = RefCell::new(Vec::<String>::new());
-            let make = Making(|at: BorrowedFd<'_>, name: &[u8]| {
-                let out = no_part(at, name)?;
-                made.borrow_mut().push(escape(name));
-                Ok(out)
-            });
+            let make = Making(
+                |at: BorrowedFd<'_>, name: &[u8]| -> io::Result<Box<dyn Out>> {
+                    let out = no_part(at, name)?;
+                    made.borrow_mut().push(escape(name));
+                    Ok(out)
+                },
+            );
             let (code, said) = ended(|report| export(&img, &make, &[], &to.0, how, report));
             assert_eq!(code, 6, "{said}");
             assert_eq!(to.holds(), ["bcm-skipped.txt", "y"]);
@@ -2001,6 +2016,45 @@ mod tests {
         assert_eq!(exported(&img, &to).0, 3);
         assert_eq!(to.holds(), ["a", "b"]);
         assert_eq!(to.read("b"), b"mine");
+    }
+
+    #[test]
+    fn a_directory_or_a_link_that_is_there_ends_the_export_too() {
+        for img in [
+            TestTree::new().file("a", b"1").dir("b").file("b/f", b"2"),
+            TestTree::new().file("a", b"1").symlink("b", b"a"),
+        ] {
+            let to = Scratch::new("exists-too");
+            std::fs::create_dir_all(to.0.join("b")).unwrap();
+            let (code, said) = exported(&img, &to);
+            assert_eq!(code, 3, "{said}");
+            assert!(said.contains("Export stopped at /b: "), "{said}");
+            assert!(
+                said.contains("; nothing is overwritten, so export into an empty folder. "),
+                "{said}"
+            );
+            assert_eq!(to.holds(), ["a", "b/"]);
+        }
+    }
+
+    #[test]
+    fn each_name_of_a_file_becomes_a_file_of_its_own() {
+        let to = Scratch::new("hard-links");
+        let large = data(2 * PIECE);
+        let img = TestTree::new()
+            .file("a", b"1")
+            .file("b", &large)
+            .dir("d")
+            .loop_to("d/a", "a")
+            .loop_to("d/b", "b");
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 0, "{said}");
+        assert_eq!(to.holds(), ["a", "b", "d/", "d/a", "d/b"]);
+        assert_eq!(to.read("d/a"), b"1");
+        assert!(to.read("d/b") == large);
+        for path in ["a", "b", "d/a", "d/b"] {
+            assert_eq!(std::fs::metadata(to.0.join(path)).unwrap().nlink(), 1);
+        }
     }
 
     /// Too long for a Mac too, whether it counts bytes or characters.
@@ -2296,7 +2350,10 @@ mod tests {
             held.retain(|p| p.starts_with("a/"));
             assert_eq!(held, ["a/", "a/d/", "a/d/large", "a/f"]);
             // here a Mac, or a test on one, has only the folder
-            let link = to.0.join("A").symlink_metadata().unwrap().is_symlink();
+            let link =
+                to.0.join("A")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_symlink());
             assert_eq!(code, if link { 0 } else { 7 }, "{said}");
             let same = "left out: /A: in the target this is the same name as /a\n";
             assert_eq!(said.contains(same), !link, "{said}");
@@ -2434,20 +2491,23 @@ mod tests {
     }
 
     #[test]
-    fn a_name_that_leads_elsewhere_is_left_out() {
+    fn a_name_that_leads_elsewhere_is_left_out_and_nothing_else() {
         let to = Scratch::new("elsewhere");
         let up = Scratch::new("elsewhere-up");
+        // a second entry of the same name would lead to the first one's inode
         let img = TestTree::new()
-            .file_named(b"..", b"1")
             .file_named(b".", b"1")
             .file_named(b"", b"1")
             .file_named(b"nul\0", b"1")
             .file_named(b"../elsewhere-up", b"1")
             .file_named(b"/etc", b"1")
+            .dir_named(b"")
+            .dir_named(b"..")
             .file("z", b"1");
         let (code, said) = exported(&img, &to);
-        assert_ne!(code, 0, "{said}");
+        assert_eq!(code, 6, "{said}");
         assert_eq!(to.holds(), ["bcm-skipped.txt", "z"]);
+        assert_eq!(list(&to).len(), 7, "{said}");
         assert!(!up.0.exists());
     }
 
