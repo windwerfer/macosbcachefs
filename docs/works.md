@@ -3,6 +3,21 @@
 Only what ran, with command, machine and date.
 
 
+## The reader's tests and the RCU stress test on Linux (2026-12-24)
+
+A cloud computer, Ubuntu 24.04, 4 processors, Rust 1.100.0:
+
+- **RCU stress test** (`urcu_tests::stress`) at 0bc2e65: passed, 800 s each as a debug and as a `--release` build.
+- **`scripts/test-reader.sh`** at 6af084a (since rebased, same `crates/` but for two libraries): exit 0; `bcm` 107 tests
+  passed, `read_only` 2, `bcm-core` 25; compiled for both Macs. `scripts/check-all.sh` with rustfmt and clippy: exit 0.
+- **`scripts/sonar-reports.sh`**: exit 0, 85.41 % of the lines of `crates/` covered, no clippy finding there. Lowest:
+  `engine.rs` 19.59 %, `origin.rs` 31.25 %, `unlock.rs` 36.54 %; they need disk images.
+- **`cargo deny`**: licences, bans and sources passed. It and `cargo audit` refused `ctutils` 0.4.2 and `rustix` 1.1.4;
+  both were updated since, not checked again yet.
+
+**On Macs** (GitHub, run 51669550224, older reader): 105 of 107 and, on Apple Silicon, 24 of 25 passed. One failure was a
+test's path and is fixed; a name that APFS accepts and holes in files belong to the new writer.
+
 ## The macOS layer runs on real Macs (2026-12-24)
 
 GitHub's computers, `ci.yml` run 51669181983 at 0bc2e65, and 51669550224 (a test branch with the same `patches/`), Rust

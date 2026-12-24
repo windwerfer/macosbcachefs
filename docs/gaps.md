@@ -16,3 +16,4 @@ Known shortfalls. Numbers are never reused; a closed gap keeps its line.
 | G10 | `bcm export` refuses to run on macOS until it has its own writer | open, goal 2 |
 | G11 | No licence check (cargo-deny) of `crates/`; all its third-party crates are in the engine's lockfile too | open until the first green run of `quality.yml` |
 | G12 | `scripts/import-reader.sh` has no automatic test; it was tried by hand ([works](works.md)) | open |
+| G13 | Upstream's lockfile pins `ctutils` 0.4.2 and `serde_json` 1.0.150, which have published advisories (RUSTSEC-2026-0385, -0649, -0650, -0659). Our programs are built from `crates/Cargo.lock`, which has a fixed `ctutils` and no `serde_json`; only the `bcachefs` program of `build-linux.sh`, a test tool, has them | open until the upstream pin moves |

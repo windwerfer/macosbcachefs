@@ -44,7 +44,11 @@ jobs:
         run: cargo audit -f crates/Cargo.lock
       - name: Known vulnerabilities, the engine as we patch it
         if: always()
-        run: cargo audit -f bcachefs-tools/Cargo.lock
+        # Upstream's own pins, which our programs do not use: known ones are named here and in docs/gaps.md G13, so
+        # that a new one still fails.
+        run: >-
+          cargo audit -f bcachefs-tools/Cargo.lock --ignore RUSTSEC-2026-0385 --ignore RUSTSEC-2026-0649
+          --ignore RUSTSEC-2026-0650 --ignore RUSTSEC-2026-0659
       - name: Licences and sources, our crates
         if: always()
         working-directory: crates
