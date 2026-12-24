@@ -296,7 +296,7 @@ mod tests {
         let (code, paths, said) = listed(&img);
         assert_eq!((code, paths.len()), (6, 131), "{said}");
         assert!(paths[130].ends_with("/z"));
-        assert!(said.contains(": a directory whose path is longer than Windows can hold;"));
+        assert!(said.contains(": a directory whose path is too long;"));
         assert!(said.len() < 2000, "{}", said.len());
     }
 

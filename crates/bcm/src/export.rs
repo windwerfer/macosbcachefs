@@ -218,7 +218,7 @@ fn check_names(plan: &[Entry]) -> Result<()> {
             return Err(Error::new(
                 Class::Name,
                 format!(
-                    "{}: {problem}; nothing was exported (Windows names are phase 2)",
+                    "{}: {problem}; nothing was exported",
                     shown(&[join(parent, &name)])
                 ),
             ));
@@ -1913,8 +1913,7 @@ mod tests {
                     .file("b:", b"2")
                     .no_inode("c"),
                 7,
-                "/b:: contains ':', reserved on Windows; nothing was exported \
-                 (Windows names are phase 2)",
+                "/b:: contains ':', which export cannot write yet; nothing was exported",
             ),
         ] {
             let to = Scratch::new(name);
