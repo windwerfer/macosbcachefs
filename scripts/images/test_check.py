@@ -609,6 +609,11 @@ class Test(unittest.TestCase):
         self.assertIn(": cat: d0/f00000 is missing", out)
         self.lie({"command": "export", "code": 6, "more": "x\n", "tree": [["append", "d0/f00000", "x"]]})
         self.assert_fails("export: exit 6: d0/f00000: size, mtime, sha256: not a word of it", self.attack_once("unclean"))
+        newer = {"command": "export", "code": 6, "err": "x\n", "tree": [["touch", "d0", [9, 9]]]}
+        self.lie(newer)
+        self.assert_fails("export: exit 6: d0: mtime: not a word of it", self.attack_once("unclean"))
+        self.lie(dict(newer, more="bcm: not verified: /d0: x; %s\n" % check.FOLDER_ONLY.decode()))
+        self.assertEqual(self.attack_once("unclean")[0], 0)
         self.lie(*[dict(lie, more="these are left out; this is the state just before them.\n") for lie in OLDER_LIES])
         self.assertIn("not decided: %s: " % hostile.OLDER_SAID, self.attack_once("unclean")[1])
         self.lie(*OLDER_LIES)

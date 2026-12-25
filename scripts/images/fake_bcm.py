@@ -157,7 +157,7 @@ STEPS = {
     "mkfifo": os.mkfifo,
     "rename": rename,
     "symlink": lambda path, target: os.symlink(target, path),
-    "touch": os.utime,
+    "touch": lambda path, times=None: os.utime(path, times and tuple(times)),
     "unlink": os.unlink,
     "unlink unseen": unlink_unseen,
     "write": write,

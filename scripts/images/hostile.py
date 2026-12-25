@@ -186,7 +186,7 @@ class Attack:
         self.failures, self.codes = [], []
         self.undecided, self.example = collections.Counter(), {}
         self.torn = False  # bcm said that it left out the newest changes
-        # The journal of a filesystem that was shut down cleanly is not read, so no older state is right there.
+        # The journal of a filesystem that was shut down cleanly is not read, so no other state is right there.
         self.may_be_older = target.unclean and touches(task.how, target.journals[task.number])
 
     def content(self, number):
@@ -251,8 +251,9 @@ class Attack:
 
     def older(self, command, path, entry):
         """Whether @entry, None if it is missing, can be what @path was before the last changes: a file of the row that
-        is not there yet, or not all of it. To be asked only for an answer that says nothing of damage: else bcm knows
-        that something is wrong, and has to name the file."""
+        is not there yet, or not all of it. To be asked only for an answer that says nothing of damage. If bcm knows of
+        some, the state can also be newer than the right one, as nothing tells any more which changes in the btrees never
+        got into the journal; then it has to name everything that is not right, whatever its age."""
         if not self.may_be_older:
             return False
         whole = self.target.manifest.get(path)
