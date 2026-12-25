@@ -3,7 +3,7 @@
 //! them before the first mount in old versions.
 
 use std::io::Result;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The superblock of the row v1.37-empty of bcachefs-test-images: its words that
@@ -97,9 +97,19 @@ impl Made {
 
     /// The exit code of `show-super`, its output and its messages.
     fn shown(&self) -> Result<(Option<i32>, String, String)> {
+        self.asked(&["show-super"], None)
+    }
+
+    /// The same of the command @before the image, with @after it.
+    fn asked(
+        &self,
+        before: &[&str],
+        after: Option<&Path>,
+    ) -> Result<(Option<i32>, String, String)> {
         let bcm = Command::new(env!("CARGO_BIN_EXE_bcm"))
-            .arg("show-super")
+            .args(before)
             .arg(&self.0)
+            .args(after)
             .output()?;
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         Ok((bcm.status.code(), text(&bcm.stdout), text(&bcm.stderr)))
@@ -132,6 +142,36 @@ fn a_changed_bit_in_one_copy_is_damage() {
         said.contains("(Damaged: the superblock: its copies differ)"),
         "{said}"
     );
+}
+
+/// `fs/` makes such a filesystem in memory, with an empty lost+found: with copies that
+/// differ nothing in it can be verified.
+#[test]
+fn copies_that_differ_put_all_in_doubt() {
+    let why = "the index that leads to it is damaged, or not all of it could be read (all of it)";
+    let named = format!("bcm: not verified: /lost+found: {why}");
+    for (name, changed) in [("sound", 0), ("doubted", 1 << 6)] {
+        let made = Made::new(name, LABEL, changed).unwrap();
+        let want = Some(if changed == 0 { 0 } else { 6 });
+        let doubted = changed != 0;
+
+        let (code, out, said) = made.asked(&["list", "-R"], None).unwrap();
+        assert_eq!(code, want, "{said}");
+        assert!(out.ends_with(" lost+found\n"), "{out}");
+        assert_eq!(said.contains(&named), doubted, "{said}");
+
+        let to = made.0.with_extension("export");
+        let (code, _, said) = made.asked(&["export"], Some(&to)).unwrap();
+        let there = to.join("lost+found").is_dir();
+        let _ = std::fs::remove_dir_all(&to);
+        assert_eq!(code, want, "{said}");
+        assert!(there);
+        assert_eq!(
+            said.contains("bcm: not verified: /lost+found: "),
+            doubted,
+            "{said}"
+        );
+    }
 }
 
 /// The first copy is found where it always is, not where the changed one says.
