@@ -18,8 +18,8 @@ pub enum Left {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LastUse {
     left: Left,
-    /// When the state that is read was written, if that can be right: seconds since 1970.
-    state: Option<u64>,
+    /// When it began, if that can be right: seconds since 1970.
+    mounted: Option<u64>,
 }
 
 /// 2015-01-01, before which there was no bcachefs: a clock that was not set.
@@ -28,33 +28,40 @@ const TOO_OLD: u64 = 1_420_070_400;
 const DAY: u64 = 86400;
 
 impl LastUse {
-    /// @written is the time of the newest journal entry that is used, 0 if it has none.
-    pub fn new(left: Left, written: u64) -> Self {
-        LastUse::at(left, written, now())
+    /// @mounted is the time of the last mount, and @written that of the newest journal entry,
+    /// each 0 if there is none, by the clock of the computer that wrote.
+    pub fn new(left: Left, mounted: u64, written: u64) -> Self {
+        LastUse::at(left, mounted, written, now())
     }
 
-    fn at(left: Left, written: u64, now: u64) -> Self {
+    fn at(left: Left, mounted: u64, written: u64, now: u64) -> Self {
+        let last = if written == 0 { now } else { written.min(now) };
         LastUse {
             left,
-            state: (TOO_OLD..=now).contains(&written).then_some(written),
+            mounted: (TOO_OLD..=last).contains(&mounted).then_some(mounted),
         }
     }
 
     /// What is said of a filesystem that was not shut down; no error, as it is no
-    /// damage. Nothing is called unaffected unless all that was read is good (@whole).
-    /// Nor is all that was saved by then: a computer writes it later, nobody can tell when.
+    /// damage. Nothing is called fine unless all that was read is (@whole). How long
+    /// before the end something had to be saved nobody can tell: a computer writes it
+    /// much later. So the time is that of the last mount.
     pub fn note(self, whole: bool) -> Option<String> {
+        self.note_at(whole, now())
+    }
+
+    fn note_at(self, whole: bool, now: u64) -> Option<String> {
         let last = match self.left {
             Left::ShutDown => return None,
             Left::InUse => "may be lost",
             Left::CutOff => "were cut off and are lost",
         };
-        let rest = match self.state {
+        let rest = match self.mounted {
             _ if !whole => String::new(),
             Some(time) => format!(
-                " The state of {} is shown. Everything that was on it then and was not changed \
-                 since is not affected. Newer or changed files may be missing, empty or cut off.",
-                shown(time)
+                " Everything that was on it at {}, when it was last plugged in, and was not \
+                 changed since is fine. Newer or changed files may be missing, empty or cut off.",
+                shown(time, now)
             ),
             None => {
                 format!(" The last changes {last}; what was saved before them is not affected.")
@@ -64,16 +71,9 @@ impl LastUse {
     }
 
     /// The same for the last words of an export.
-    pub fn in_short(self) -> Option<String> {
-        if self.left == Left::ShutDown {
-            return None;
-        }
-        let state = self.state.map_or(String::new(), |time| {
-            format!(" this is the state of {},", shown(time))
-        });
-        Some(format!(
-            "This disk was not removed safely:{state} newer or changed files may be missing"
-        ))
+    pub fn in_short(self) -> Option<&'static str> {
+        (self.left != Left::ShutDown)
+            .then_some("This disk was not removed safely: newer or changed files may be missing")
     }
 }
 
@@ -83,15 +83,16 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// @time as UTC. Local time needs a call that no safe code we have makes.
-fn shown(time: u64) -> String {
-    let (year, month, day) = date(time / DAY);
+/// @time as UTC, with its date if that is not @now's. Local time needs a call
+/// that no safe code we have makes.
+fn shown(time: u64, now: u64) -> String {
     let minutes = time % DAY / 60;
-    format!(
-        "{:02}:{:02} UTC on {year}-{month:02}-{day:02}",
-        minutes / 60,
-        minutes % 60
-    )
+    let clock = format!("{:02}:{:02} UTC", minutes / 60, minutes % 60);
+    if time / DAY == now / DAY {
+        return clock;
+    }
+    let (year, month, day) = date(time / DAY);
+    format!("{clock} on {year}-{month:02}-{day:02}")
 }
 
 /// Year, month and day of the @days-th day after 1970-01-01, as `fs/`'s own
@@ -121,22 +122,28 @@ mod tests {
 
     #[test]
     fn a_time_is_used_only_if_it_can_be_right() {
-        for (time, want) in [
-            (TIME, true),
-            (TIME + 1, false),
-            (TOO_OLD, true),
-            (TOO_OLD - 1, false),
-            (0, false),
-            (u64::MAX, false),
+        for (mounted, written, want) in [
+            (TIME, 0, true),
+            (TIME + 1, 0, false),
+            (TOO_OLD, 0, true),
+            (TOO_OLD - 1, 0, false),
+            (0, 0, false),
+            (0, TIME, false),
+            (u64::MAX, u64::MAX, false),
+            // later than the newest journal entry
+            (TIME - 5, TIME - 5, true),
+            (TIME - 5, TIME - 6, false),
+            (TIME + 1, TIME + 2, false),
         ] {
-            let state = LastUse::at(Left::InUse, time, TIME).state;
-            assert_eq!(state, want.then_some(time), "{time}");
+            let got = LastUse::at(Left::InUse, mounted, written, TIME).mounted;
+            assert_eq!(got, want.then_some(mounted), "{mounted} {written}");
         }
     }
 
     #[test]
-    fn dates_are_right() {
-        assert_eq!(shown(TIME), "14:05 UTC on 2026-12-25");
+    fn the_date_is_shown_if_it_is_not_today() {
+        assert_eq!(shown(TIME, TIME + 60), "14:05 UTC");
+        assert_eq!(shown(TIME, TIME + DAY), "14:05 UTC on 2026-12-25");
         for (days, want) in [
             (0, (1970, 1, 1)),
             (16_436, (2015, 1, 1)),
@@ -157,10 +164,9 @@ mod tests {
                            and are lost; what was saved before them is not affected.";
         const MAY: &str = "note: This disk was not removed safely. The last changes may be lost; \
                            what was saved before them is not affected.";
-        const TIMED: &str = "note: This disk was not removed safely. The state of 14:05 UTC on \
-                             2026-12-25 is shown. Everything that was on it then and was not \
-                             changed since is not affected. Newer or changed files may be \
-                             missing, empty or cut off.";
+        const TIMED: &str = "note: This disk was not removed safely. Everything that was on it at \
+                             14:05 UTC, when it was last plugged in, and was not changed since is \
+                             fine. Newer or changed files may be missing, empty or cut off.";
         const DAMAGED: &str = "note: This disk was not removed safely.";
         for (left, time, whole, want) in [
             (Left::CutOff, 0, true, Some(CUT)),
@@ -172,31 +178,8 @@ mod tests {
             (Left::ShutDown, TIME, true, None),
             (Left::ShutDown, 0, false, None),
         ] {
-            let said = LastUse::at(left, time, TIME).note(whole);
+            let said = LastUse::at(left, time, 0, TIME).note_at(whole, TIME);
             assert_eq!(said.as_deref(), want, "{left:?} {time} {whole}");
-        }
-    }
-
-    #[test]
-    fn an_export_ends_with_it_in_one_line() {
-        for (left, time, want) in [
-            (Left::ShutDown, TIME, None),
-            (
-                Left::InUse,
-                0,
-                Some("This disk was not removed safely: newer or changed files may be missing"),
-            ),
-            (
-                Left::CutOff,
-                TIME,
-                Some(
-                    "This disk was not removed safely: this is the state of 14:05 UTC on \
-                     2026-12-25, newer or changed files may be missing",
-                ),
-            ),
-        ] {
-            let said = LastUse::at(left, time, TIME).in_short();
-            assert_eq!(said.as_deref(), want);
         }
     }
 }

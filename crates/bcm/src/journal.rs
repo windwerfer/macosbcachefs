@@ -13,11 +13,11 @@ use crate::left::{LastUse, Left};
 use bcachefs_kernel::btree::journal_overlay::JournalPtr;
 use bcachefs_kernel::c;
 use bcachefs_kernel::errcode::BchError;
-use bcachefs_kernel::format::{CsumType, Jset, Sb};
-use bcachefs_kernel::fs::Fs;
+use bcachefs_kernel::format::{CsumType, Jset, Sb, SbFieldClean};
+use bcachefs_kernel::fs::{Fs, FsFlag};
 use bcachefs_kernel::journal::seq_blacklist_format::SbFieldJournalSeqBlacklist;
 use bcachefs_kernel::os::bio::{Bio, BioBox, BioSubmit, Buffer, IoBuf, io_buf};
-use bcachefs_kernel::sb::members::{DevIoRef, DevReadRefKind};
+use bcachefs_kernel::sb::members::{DevIoRef, DevReadRefKind, sb_member};
 use bcachefs_kernel::util::alloc::Flags;
 use bcachefs_kernel::util::vstructs::{Head, SelfSized, Unvalidated, cast_plain_mut};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,7 +32,9 @@ pub struct Journal {
     /// More than one flush newer than all that are replayed was left out, or may have been.
     pub older: Option<Older>,
     left: Left,
-    /// When the newest entry replayed was written, 0 if it does not say.
+    /// When the last use began, 0 if no disk says it.
+    mounted: u64,
+    /// When the newest entry was written, 0 if none says it.
     written: u64,
 }
 
@@ -87,9 +89,18 @@ impl Entry {
 }
 
 impl Journal {
-    /// Of @fs, just opened from devices with the superblocks @sbs: a clean filesystem's
-    /// is not read.
-    pub fn of<'a>(fs: &Fs, sbs: impl Iterator<Item = &'a Sb>) -> Self {
+    /// Of @fs, just opened from devices with the superblocks @sbs, as they are on the disks:
+    /// the open puts the time of now in memory. A clean filesystem's journal is not read.
+    pub fn of(fs: &Fs, sbs: &[&Sb]) -> Self {
+        let mounted = last_mount(sbs);
+        if fs.flags.get(FsFlag::clean_recovery) {
+            let used = used_since_clean(fs, sbs);
+            return Journal {
+                left: if used { Left::InUse } else { Left::ShutDown },
+                mounted,
+                ..Journal::default()
+            };
+        }
         let Some(keys) = fs.journal_keys_get() else {
             return Journal::default();
         };
@@ -103,13 +114,14 @@ impl Journal {
             .all_replays()
             .flat_map(|(i, j)| i.ptrs().iter().map(move |p| (j.seq.get(), p)))
             .collect();
-        let newest = keys
+        let times = keys
             .value()
             .all_replays()
-            .filter(|(i, _)| !i.ignored())
-            .max_by_key(|(_, j)| j.seq.get());
+            .filter(|(i, _)| i.csum_good)
+            .map(|(i, _)| i.datetime());
         Journal {
-            written: newest.map_or(0, |(i, _)| i.datetime()),
+            mounted,
+            written: times.max().unwrap_or(0),
             ..Journal::new(&entries, &skipped(sbs), |newest| {
                 missed(fs, &copies, newest)
             })
@@ -117,7 +129,7 @@ impl Journal {
     }
 
     pub fn last_use(&self) -> LastUse {
-        LastUse::new(self.left, self.written)
+        LastUse::new(self.left, self.mounted, self.written)
     }
 
     /// Of @entries. One not replayed changes no answer, unless it is newer than all that
@@ -155,6 +167,7 @@ impl Journal {
             } else {
                 Left::CutOff
             },
+            mounted: 0,
             written: 0,
         }
     }
@@ -180,10 +193,48 @@ fn absent(newest: u64, found: &BTreeSet<u64>, unused: &[Range<u64>]) -> u64 {
 
 /// The journal sequence numbers the superblocks @sbs say an earlier recovery skipped. The
 /// open adds its own, in memory: not those.
-fn skipped<'a>(sbs: impl Iterator<Item = &'a Sb>) -> Vec<Range<u64>> {
-    sbs.filter_map(|sb| sb.field::<SbFieldJournalSeqBlacklist>())
+fn skipped(sbs: &[&Sb]) -> Vec<Range<u64>> {
+    sbs.iter()
+        .filter_map(|sb| sb.field::<SbFieldJournalSeqBlacklist>())
         .flat_map(|f| f.start.iter().map(|r| r.start.get()..r.end.get()))
         .collect()
+}
+
+/// When the devices with the superblocks @sbs were last mounted: the oldest of the times, as
+/// one may have been away since. 0 if there is none.
+fn last_mount(sbs: &[&Sb]) -> u64 {
+    sbs.iter()
+        .filter_map(|&sb| sb_member(sb, sb.dev_idx.into()))
+        .map(|m| m.last_mount.get())
+        .filter(|&time| time != 0)
+        .min()
+        .unwrap_or(0)
+}
+
+/// Whether something was written to @fs after its superblocks @sbs were marked clean: the
+/// mark is taken away only some seconds after a mount, and a disk pulled out before has lost
+/// what was changed. `fs/` then reads the clean state, not the journal; the mark says where
+/// the journal goes on.
+fn used_since_clean(fs: &Fs, sbs: &[&Sb]) -> bool {
+    let marks = sbs.iter().filter_map(|sb| sb.field::<SbFieldClean>());
+    let Some(newest) = marks.map(|c| c.journal_seq.get()).max() else {
+        return false;
+    };
+    fs.online_members().any(|ca| {
+        let own = sbs.iter().find(|sb| sb.dev_idx == ca.dev_idx);
+        let Some(member) = own.and_then(|&sb| sb_member(sb, ca.dev_idx.into())) else {
+            return false;
+        };
+        let ring = ca.with_journal_ring(|r| r.buckets().to_vec());
+        let last = member.last_journal_bucket.get() as usize;
+        let mut newer = Missed::default();
+        for b in [last, (last + 1) % ring.len().max(1)] {
+            if let Some(mut data) = ring.get(b).and_then(|&nr| read_bucket(&ca, nr)) {
+                newer.look(&mut data, &BTreeSet::new(), newest, fs);
+            }
+        }
+        !newer.flushes.is_empty() || !newer.others.is_empty()
+    })
 }
 
 /// What is newer than the newest entry replayed and was not kept by the open.

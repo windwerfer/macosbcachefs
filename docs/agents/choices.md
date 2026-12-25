@@ -8,8 +8,12 @@ Engineering choices agents made on their own, dated, newest first, one or two li
 - 2026-12-25: A journal that was not shut down cleanly gives a note and exit code 0 if `fs/` went back by one flush at most, and
   exit code 6 if it was more or cannot be told: the owner wants a disk that was only not removed safely to be no error. One missing
   number is at most one flush; a whole flush that was not read is damage, as it was written only after all before it. The
-  note gives the time of the newest entry that is used, and says that what was on the disk then is not affected, not that all
-  saved by then is: a computer writes that later. No time in the future or before 2015. The files keep their own names.
+  note gives the time of the last mount, of several disks the oldest: a computer writes what was saved much later, so no time
+  before the end is sure. No time if it is before 2015, in the future or later than the newest journal entry, by the clock
+  that wrote both. The files keep their own names.
+- 2026-12-25: The superblock says "clean" for some seconds after a mount, and `fs/` then does not read the journal. `bcm` looks in
+  the last journal bucket and the next one for an entry newer than the mark, and gives the same note. It does not compare the
+  time with that entry's: nothing has checked the entry.
 - 2026-12-25: "Not a directory" and "not a regular file" are exit code 6, not 2, if nobody can verify the very inode that says so,
   as `list` asks. Damage elsewhere in the image leaves them 2: `cat` of a folder is a mistake, whatever data is lost.
 - 2026-12-25: The superblocks are read again once for an open, and what is needed of them is kept: a layout can claim 61 copies of

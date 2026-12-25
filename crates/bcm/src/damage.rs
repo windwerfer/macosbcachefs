@@ -198,11 +198,12 @@ impl Watch {
         let explained = fs.flags.get(FsFlag::clean_recovery)
             && (0..BTREES).any(|b| fs.btree_lost_data(Btree(b)));
         let newest = newest(devs, opts);
+        let on_disk: Vec<_> = newest.iter().map(|(_, h)| h.sb()).collect();
         let watch = Watch {
             superblocks: Superblocks::new(&newest, opts),
             marked: marked(&newest),
             repaired: fs.flags.get(FsFlag::errors_fixed) && !explained,
-            journal: Journal::of(fs, newest.iter().map(|(_, h)| h.sb())),
+            journal: Journal::of(fs, &on_disk),
             rootless: rootless(fs),
             unverified: Cell::new(0),
             checksums: Cell::new(checksum_errors(fs)),

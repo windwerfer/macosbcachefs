@@ -11,6 +11,9 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
   is whole proves nothing about the flush before it: writes land in any order. A missing number may have been a flush. An
   entry whose header is damaged is not even kept, nor is what comes after it in its bucket, so `journal.rs` reads the end of
   the journal on the disk again.
+- **A disk can be marked clean though it was not removed safely:** the mark stays for some seconds after a mount, and a disk
+  pulled out then has lost what was changed. `fs/` reads the clean state and says nothing. `used_since_clean()` in `journal.rs`
+  compares the mark's `journal_seq` with the journal.
 - **Finder writes a `.DS_Store` into any folder whose window is open,** also into the target of a running export. It must not
   count as "this folder is not empty", nor be replaced: `FINDERS` in `crates/bcm/src/export.rs`.
 - **A name or label of an image can hold what a terminal obeys** (colours, its title, text over other text). Our own messages

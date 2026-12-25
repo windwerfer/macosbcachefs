@@ -61,6 +61,6 @@ One short entry per finished piece of work, append-only, oldest first.
 - 2026-12-25, goal 2: the points of a review of the damaged copies fixed: `hostile.py` takes for an older state only what a killed
   `format` can leave, and `bcm` reads the superblocks again once for an open ([choices](choices.md)). Only the tests of the image
   check ran; the reader is not compiled yet.
-- 2026-12-25, goal 2: `bcm` says when a disk was not removed safely, of what time the state is that it shows, and ends with 6 if
+- 2026-12-25, goal 2: `bcm` says when a disk was not removed safely and when it was last plugged in, and ends with 6 if
   that is more than one flush back ([choices](choices.md), [pitfalls](../pitfalls.md), [G28](../gaps.md)); `hostile.py` checks
   it against the journal of the undamaged image. Only the tests of the image check ran; this state of `bcm` is not compiled yet.

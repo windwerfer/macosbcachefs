@@ -49,7 +49,7 @@ pub struct Ending {
     /// The image was read in an older state than its newest.
     pub older: bool,
     /// What to say of a disk that was not removed safely.
-    pub last_use: Option<String>,
+    pub last_use: Option<&'static str>,
     /// What was to be exported could not be read at all.
     pub nothing: bool,
     pub rescue: bool,
@@ -478,7 +478,7 @@ mod tests {
     #[test]
     fn a_disk_not_removed_safely_is_said_after_the_first_line() {
         let end = Ending {
-            last_use: Some("This disk was not removed safely".into()),
+            last_use: Some("This disk was not removed safely"),
             damaged: 1,
             good: copied(2),
             ..Ending::default()

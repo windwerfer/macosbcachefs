@@ -176,8 +176,8 @@ fn listed(image: &Image) -> Result<(Vec<String>, Option<i32>, String)> {
 
 const OLDER: &str = "this is an older state of the image";
 const NOTE: &str = "bcm: note: This disk was not removed safely. ";
-/// 2026-12-25 14:05:09 UTC.
-const TIME: u64 = 1_798_207_509;
+/// The time of the last mount in the superblock: 2026-12-25 06:54:46 UTC.
+const MOUNTED: u64 = 1_798_181_686;
 
 /// The state that is read of the image with @entries after the first flush.
 fn assert_state(name: &str, entries: &[(u64, Vec<u8>)], newest: bool, code: i32) -> Result<()> {
@@ -191,8 +191,6 @@ fn assert_state(name: &str, entries: &[(u64, Vec<u8>)], newest: bool, code: i32)
     assert_eq!(got, Some(code), "{name}: {said}");
     assert_eq!(said.contains(OLDER), code != 0, "{name}: {said}");
     assert_eq!(said.contains(NOTE), code == 0, "{name}: {said}");
-    let cut_off = said.contains("were cut off and are lost");
-    assert_eq!(cut_off, code == 0 && !newest, "{name}: {said}");
     Ok(())
 }
 
@@ -320,15 +318,18 @@ fn each_command_says_that_the_state_is_older() {
 }
 
 #[test]
-fn the_time_of_the_state_is_said() {
-    let mut keys = unpacked(NEWER_KEYS, NEWER_KEYS_LENGTH);
-    // an entry of one word, of the type datetime (JsetEntryType)
-    keys.extend([1, 0, 0, 0, 12, 0, 0, 0]);
-    keys.extend(TIME.to_le_bytes());
-    let made = image("time", &[(SECOND_AT, entry(FIRST + 1, true, &keys))]).unwrap();
-    let (names, code, said) = listed(&made).unwrap();
-    assert_eq!(names, ["d0", "lost+found"], "{said}");
-    assert_eq!(code, Some(0), "{said}");
-    let state = "The state of 14:05 UTC on 2026-12-25 is shown.";
-    assert!(said.contains(&format!("{NOTE}{state}")), "{said}");
+fn the_time_of_the_last_mount_is_said_unless_the_journal_is_older() {
+    let time = "Everything that was on it at 06:54 UTC";
+    let vague = "The last changes may be lost; what was saved before them is not affected.";
+    for (name, written, text) in [("time", MOUNTED, time), ("older", MOUNTED - 1, vague)] {
+        let mut keys = unpacked(NEWER_KEYS, NEWER_KEYS_LENGTH);
+        // an entry of one word, of the type datetime (JsetEntryType)
+        keys.extend([1, 0, 0, 0, 12, 0, 0, 0]);
+        keys.extend(written.to_le_bytes());
+        let made = image(name, &[(SECOND_AT, entry(FIRST + 1, true, &keys))]).unwrap();
+        let (names, code, said) = listed(&made).unwrap();
+        assert_eq!(names, ["d0", "lost+found"], "{said}");
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains(&format!("{NOTE}{text}")), "{said}");
+    }
 }

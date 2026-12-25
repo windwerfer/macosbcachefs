@@ -716,7 +716,7 @@ mod tests {
             let mut err = Vec::new();
             let damage = damaged.then(|| Damage::of_btrees(&["inodes"]));
             let notes = Notes {
-                last_use: LastUse::new(left, 0),
+                last_use: LastUse::new(left, 0, 0),
                 ..Notes::default()
             };
             let r = Report::new(&mut err).end(Ok(()), damage, notes);
@@ -732,7 +732,7 @@ mod tests {
         report.keep();
         report.ended(Good::default(), false, None, |_| Ok("list".into()));
         let notes = Notes {
-            last_use: LastUse::new(Left::CutOff, 0),
+            last_use: LastUse::new(Left::CutOff, 0, 0),
             ..Notes::default()
         };
         assert_eq!(report.end(Ok(()), None, notes), Ok(()));
