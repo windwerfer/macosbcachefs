@@ -15,6 +15,21 @@ The Linux dev container, debug build, at 1610f2b, images made there by `bcachefs
   comparison of what an export names was added for that ([test images](test-images.md)). With it that program is red on
   `damaged-inodes` only, export and rescue, and the unchanged one is green on all 27 rows,
   509 runs.
+## `main` on four kinds of Mac (2026-12-25)
+
+GitHub's computers, `ci.yml` run 51735336081 at b20c1fa, **macOS 15.8.3 and 26.7.3, each on Intel and on Apple Silicon**, debug
+builds, the same on all four: `scripts/test-macos.sh` with 381 tests, none failed, and `scripts/images/check.sh` with export, 22
+rows, 409 runs of `bcm`, no failure. The first run on macOS 26 Intel and macOS 15 Apple Silicon.
+
+## The damaged images with the reader after its review (2026-12-25)
+
+The Linux dev container, `damaged-images` at 250bbb6, two processors:
+
+- **`scripts/images/bundle.sh small --export`** with the profile `trust`: exit 0, 27 rows, 509 runs of `bcm`, no failure.
+- **Each of six checks of `bcm` switched off once,** the five rows of `trust` checked: every time red. They are a wrong entry, a
+  name an inode remembers, a type, a file that was cut off, a link's target, and the folders of a damaged node.
+- **`scripts/images/test-check.sh`** at b6a26fb, the stand-in with named steps: exit 0.
+
 ## The reader after its review, on real Macs (2026-12-25)
 GitHub's computers, `ci.yml` run 51732435204 at 6759e12, **macOS 15.8.3 on Intel and macOS 26.7.3 on Apple Silicon**, debug
 builds, the same on both:
