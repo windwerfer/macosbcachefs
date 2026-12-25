@@ -4,7 +4,7 @@
 //! upstream's `list` and `fusemount` open one. Names are bytes throughout.
 
 use crate::damage::{Damage, Watch, devices_given, missing_devices, not_all_given};
-use crate::doubt::{Doubt, Evidence, Extent, Extents, Said};
+use crate::doubt::{ALL, Doubt, Evidence, Extent, Extents, Said};
 use crate::report::Notes;
 use crate::trust::{self, CutOff, Named};
 use crate::walk::{File, Listed, Tree, host_shown};
@@ -688,7 +688,7 @@ impl Tree for Image {
         ];
         let (doubt, unchecked) = self.extents(inum, bi, &mut keys);
         let index = if self.watch.untied(self.fs()) {
-            Some("all of it".to_owned())
+            Some(ALL.to_owned())
         } else {
             let bad = |k: &&(Btree, _)| origin::damaged(self.fs(), k.0, &k.1);
             keys.iter().find(bad).map(|k| k.0.to_string())

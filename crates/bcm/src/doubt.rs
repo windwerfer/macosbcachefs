@@ -117,6 +117,9 @@ pub struct Evidence {
     pub noted: Option<String>,
 }
 
+/// The index, when no part of it is tied to the rest: a journal that is damaged.
+pub const ALL: &str = "all of it";
+
 impl Evidence {
     /// @doubt, of the extents of a file. It counts only on an image that is known to
     /// be @damaged: on another a count can be wrong with all data there.
@@ -184,6 +187,11 @@ impl Evidence {
             )),
             None => Ok(()),
         }
+    }
+
+    /// Whether it is found through a damaged index of the inodes.
+    pub fn of_the_inodes(&self) -> bool {
+        matches!(self.index.as_deref(), Some("inodes" | ALL))
     }
 
     /// Whether its inode, which says what kind of file it is, may be wrong.

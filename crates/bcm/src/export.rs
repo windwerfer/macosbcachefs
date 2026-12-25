@@ -629,7 +629,7 @@ impl<'a> Export<'a> {
         } else if !above && (self.img.doubtful_names(e.inum) || file()) {
             report.unread_folder(&path, DOUBTFUL_NAMES);
         } else {
-            if entry.is_empty() && evidence.index.as_deref() == Some("inodes") {
+            if entry.is_empty() && evidence.of_the_inodes() {
                 let why = evidence.reasons(damaged).join("; ");
                 report.unverified_folder(&path, format_args!("{why}; {MAY_BE_WRONG}"));
             }
@@ -1558,6 +1558,21 @@ mod tests {
             "{said}"
         );
         assert!(!said.contains("--rescue"), "{said}");
+    }
+
+    #[test]
+    fn with_the_whole_index_in_doubt_each_folder_is_named_too() {
+        let to = Scratch::new("folder-journal");
+        let img = TestTree::new()
+            .damaged()
+            .doubtful_dir("")
+            .dir("d")
+            .unverified_by("d", crate::doubt::ALL);
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 6, "{said}");
+        let line = format!("; {MAY_BE_WRONG}");
+        let named = |l: &String| l.starts_with("not verified: /d: ") && l.ends_with(&line);
+        assert_eq!(list(&to).iter().filter(|l| named(l)).count(), 1, "{said}");
     }
 
     #[test]
