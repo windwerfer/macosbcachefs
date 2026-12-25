@@ -4,12 +4,13 @@
 # in crates/, for this Mac's processor, links them with Apple's linker and runs them, the reader's also when the
 # engine's failed. One test at a time, so that the last name printed is the test that hung or
 # crashed. Takes clone and crates/ as they are, uncommitted changes included. Works with macOS's own bash 3.2.
-# usage: scripts/test-macos.sh
+# usage: scripts/test-macos.sh [--stress]
+#        --stress: instead of all that only the RCU stress test, optimized: 800 seconds
 #        (TEST_LIMIT: the seconds one test program may take, 900 by default)
 #        scripts/test-macos.sh --watch PROGRAM [ARG...]   for cargo: runs one test program within TEST_LIMIT
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-usage() { echo "usage: scripts/test-macos.sh" >&2; exit 2; }
+usage() { echo "usage: scripts/test-macos.sh [--stress]" >&2; exit 2; }
 # shellcheck source=scripts/lib.sh
 . "$ROOT/scripts/lib.sh"
 export TEST_LIMIT=${TEST_LIMIT:-900}
@@ -57,7 +58,7 @@ if [[ "${1:-}" = --watch ]]; then
   [[ $# -gt 0 ]] || usage
   watch "$@"
 fi
-[[ $# -eq 0 ]] || usage
+[[ $# -eq 0 || ($# -eq 1 && "$1" = --stress) ]] || usage
 
 # version_number X.Y[.Z]: X.Y as one number that can be compared.
 version_number() {
@@ -79,17 +80,28 @@ export MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN
 name_commit
 
 # run_tests DIR ARG...: the tests that ARG... selects in the workspace DIR, each program watched.
+harness=(--test-threads=1)
 run_tests() {
   local dir=$1
   shift
   (cd "$dir" && cargo test --locked --no-fail-fast "$@" --target "$target" \
-    --config "target.$target.runner=['$ROOT/scripts/test-macos.sh', '--watch']" -- --test-threads=1)
+    --config "target.$target.runner=['$ROOT/scripts/test-macos.sh', '--watch']" -- "${harness[@]}")
 }
 
 # The toolchain is the one rust-toolchain.toml names: both workspaces lie below it.
 cd "$ROOT"
 target=$(rustc -vV | sed -n 's/^host: //p')
 echo "test-macos: macOS $macos on $(uname -m), SDK $sdk, $(rustc -V) for $target"
+if [[ "${1:-}" = --stress ]]; then
+  harness+=(--ignored urcu_tests::stress)
+  log=$(mktemp "$TMPDIR/stress.XXXXXX")
+  run_tests "$ENGINE" --release --lib -p bcachefs-kernel 2>&1 | tee "$log" || die "FAILED: the stress test"
+  # A name that selects no test would pass too.
+  grep -q '^test result: ok\. 1 passed;' "$log" || die "the stress test did not run"
+  rm -f "$log"
+  echo "test-macos: ok: the RCU stress test of $(engine_git describe --always --dirty) on macOS $macos, $target"
+  exit 0
+fi
 failed=
 run_tests "$ENGINE" --lib -p bcachefs-errno -p bcachefs-futex -p bcachefs-kernel || failed="the engine's tests"
 run_tests "$ROOT/crates" --workspace --lib --test '*' || failed="${failed:+$failed and }the reader's tests"

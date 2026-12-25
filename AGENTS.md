@@ -78,6 +78,7 @@ Siblings in the parent folder: `winbcachefs` and `androidbcachefs` (same engine,
 | Shell files with shellcheck, GitHub workflows with actionlint, `crates/` with rustfmt and clippy (Linux x86_64). clippy needs the clone and waits for the lock of heavy jobs | `scripts/lint.sh` |
 | The command-line reader: its unit tests on Linux; it and its tests compile for both Macs. Slow, so not in `check-all.sh` | `scripts/test-reader.sh` |
 | The tests of the engine library, its errno and its futex crate, and of the reader, linked and run natively on a Mac (macOS 14.4 or newer) | `scripts/test-macos.sh` |
+| The RCU stress test, optimized, on Apple Silicon: after a change to the RCU in `os/macos_user/`. Takes 15 minutes | `scripts/test-macos.sh --stress`, `.github/workflows/stress.yml` |
 | The reader on real images, against the generator's manifests: makes the images and a bundle, on Linux only, with no device, mount or root ([test images](docs/test-images.md)). Slow | `scripts/images/bundle.sh small` |
 | The same checks on any computer, a Mac too, with a bundle made before | `scripts/images/check.sh BUNDLE` |
 | The tests of that check, with a stand-in for the reader that tells one lie at a time; Linux, after a change in `scripts/images/`. Takes minutes, so not in `check-all.sh` | `scripts/images/test-check.sh` |

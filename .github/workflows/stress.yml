@@ -1,0 +1,30 @@
+name: RCU stress test
+
+# Once after a change to the RCU of os/macos_user, by hand or by a branch stress/NAME: a quarter of an hour on one Mac.
+# Apple Silicon, because its memory order is weaker than that of x86.
+on:
+  push:
+    branches: ['stress/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stress-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  stress:
+    name: RCU stress test on Apple Silicon
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/engine
+        with:
+          target-dir: target-macos
+      - run: /bin/bash scripts/test-macos.sh --stress
