@@ -63,10 +63,9 @@ impl Ending {
         read + self.unwritten + self.too_large + self.names != 0
     }
 
-    /// It in words, of an image in this @state. @why is what stopped it.
-    pub fn text(&self, state: State, why: &str) -> String {
-        let copied = count(self.good.copied, "file copied", "files copied");
-        let mut text = match (&self.stopped, state) {
+    /// The first line of it.
+    fn headline(&self, state: State, why: &str, copied: &str) -> String {
+        match (&self.stopped, state) {
             (Some(path), _) => {
                 format!(
                     "Export stopped at {path}: {why}. What comes after it was not copied; links come last."
@@ -85,7 +84,13 @@ impl Ending {
                 "Export finished. There is nothing to rescue.".into()
             }
             (None, _) => format!("Export finished. {copied}."),
-        };
+        }
+    }
+
+    /// It in words, of an image in this @state. @why is what stopped it.
+    pub fn text(&self, state: State, why: &str) -> String {
+        let copied = count(self.good.copied, "file copied", "files copied");
+        let mut text = self.headline(state, why, &copied);
         if let (Some(_), State::DiskMissing(given, disks)) = (&self.stopped, state) {
             text +=
                 &format!("\n  a disk of this file system is missing ({given} of {disks} given)");
