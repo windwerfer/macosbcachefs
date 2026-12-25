@@ -493,6 +493,19 @@ fn missing_device(given: usize, devices: usize) -> String {
     format!("a device of this filesystem is missing ({given} of {devices} found)")
 }
 
+/// What to say of a filesystem of which not all @devices were @given, though nothing
+/// that was read shows a loss: what the others have that is newer is not known.
+pub fn not_all_given(given: usize, devices: usize) -> Option<String> {
+    (given < devices).then(|| {
+        format!(
+            "note: {}. Nothing read so far shows a loss, but if the filesystem was used later \
+             without what you gave, this is an old state of it. {}",
+            missing_device(given, devices),
+            give_all()
+        )
+    })
+}
+
 /// What to do about a missing device.
 pub fn give_all() -> String {
     format!(
@@ -755,6 +768,15 @@ mod tests {
                  bcm: Give all its image files together, joined by `{sep}`."
             )
         );
+    }
+
+    #[test]
+    fn a_missing_device_is_said_also_when_nothing_is_lost() {
+        assert_eq!(not_all_given(2, 2), None);
+        let said = not_all_given(1, 2).unwrap();
+        assert!(said.starts_with("note: a device of this filesystem is missing (1 of 2 found)."));
+        assert!(said.contains("an old state of it. Give all its image files together"));
+        assert_eq!(said.lines().count(), 1);
     }
 
     #[test]

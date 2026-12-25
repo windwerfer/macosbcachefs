@@ -60,7 +60,8 @@ An encrypted filesystem's passphrase is asked for on the console, or read as one
 line from a pipe or file on stdin; --passphrase-file reads it from FILE.
 
 An image on several files is given as a list, separated by `:` as in
-PATH; a file whose own name has a `:` is taken as it is. Paths inside the image
+PATH; a file whose own name has a `:` is taken as it is. Give all disks of a filesystem:
+if one is missing a note says so, as the others can be an old state. Paths inside the image
 are /-separated; write a byte as \\xHH and a backslash as \\\\.
 Exit codes: 0 ok, 2 usage, 3 host I/O, 4 image refused, 5 not found, 6 read error,
 or the image is damaged and files may be missing or wrong in what was read (stderr says

@@ -3,8 +3,9 @@
 //! changes (no write is ever issued, the journal replays in memory), as
 //! upstream's `list` and `fusemount` open one. Names are bytes throughout.
 
-use crate::damage::{Damage, Watch, devices_given, missing_devices};
+use crate::damage::{Damage, Watch, devices_given, missing_devices, not_all_given};
 use crate::doubt::{Doubt, Evidence, Extent, Extents, Said};
+use crate::report::Notes;
 use crate::trust::{self, CutOff, Named};
 use crate::walk::{File, Listed, Tree, host_shown};
 use crate::{host, origin, unlock};
@@ -188,9 +189,13 @@ impl Image {
             .damage(&self.fs, &self.devs, &read_only_opts(), unread)
     }
 
-    /// Whether the journal's newest entry was left out, as after a power cut.
-    pub fn torn(&self) -> bool {
-        self.watch.torn()
+    /// What to say of the image though nothing of it is known to be lost.
+    pub fn notes(&self) -> Notes {
+        let (given, devices) = devices_given(&self.fs);
+        Notes {
+            torn: self.watch.torn(),
+            missing: not_all_given(given, devices),
+        }
     }
 
     /// @r, a read's: whether it met damage noted.

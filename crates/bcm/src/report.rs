@@ -20,6 +20,15 @@ const MAX_NAMED: u64 = 100;
 const TORN: &str = "note: the last changes before a crash or power cut were incomplete and are \
                     left out; this is the state just before them.";
 
+/// What is no error, but to be said.
+#[derive(Debug, Default)]
+pub struct Notes {
+    /// The journal's newest entry was left out, as after a power cut.
+    pub torn: bool,
+    /// Not all disks were given: the words for that.
+    pub missing: Option<String>,
+}
+
 /// The most bytes kept of what an export did not copy, for its list: a
 /// hostile image can have any number of long paths.
 const MAX_KEPT: usize = 16 << 20;
@@ -335,13 +344,23 @@ impl<'a> Report<'a> {
         }
     }
 
-    /// The end of a command that came to @done on an image with @damage, or
-    /// whose newest changes were left out (@torn). All there is to say is said,
+    /// What there is to say of an image that is not known to be damaged.
+    pub fn notes(&mut self, notes: Notes) {
+        if notes.torn {
+            self.say(TORN);
+        }
+        if let Some(missing) = notes.missing {
+            self.say(missing);
+        }
+    }
+
+    /// The end of a command that came to @done on an image with @damage, or else
+    /// with @notes. All there is to say is said,
     /// but for the last, which is its error; its class is that of @done, else
     /// of what was not written, else of what was not read, else of a name.
-    pub fn end(&mut self, done: Result<()>, damage: Option<Damage>, torn: bool) -> Result<()> {
-        if damage.is_none() && torn {
-            self.say(TORN);
+    pub fn end(&mut self, done: Result<()>, damage: Option<Damage>, notes: Notes) -> Result<()> {
+        if damage.is_none() {
+            self.notes(notes);
         }
         let class = match &done {
             Err(e) => Some(e.class),
@@ -394,7 +413,7 @@ mod tests {
         let r = report.end(
             done,
             damage.then(|| Damage::of_btrees(&["snapshots"])),
-            false,
+            Notes::default(),
         );
         (r, String::from_utf8_lossy(&err).into_owned())
     }
@@ -433,7 +452,7 @@ mod tests {
             text = t.into();
             Ok("list".into())
         });
-        report.end(Ok(()), None, false).unwrap_err();
+        report.end(Ok(()), None, Notes::default()).unwrap_err();
         (text, String::from_utf8(err).unwrap())
     }
 
@@ -445,7 +464,11 @@ mod tests {
         report.unwritten("/f", "refused");
         report.ended(GOOD, false, None, |_| Ok("list".into()));
         let e = report
-            .end(Ok(()), Some(Damage::of_btrees(&["inodes"])), false)
+            .end(
+                Ok(()),
+                Some(Damage::of_btrees(&["inodes"])),
+                Notes::default(),
+            )
             .unwrap_err();
         assert_eq!(e.class, Class::HostIo);
         assert_eq!(
@@ -556,12 +579,38 @@ mod tests {
         report.bad_file("/f", Verdict::Damaged, false, "EIO");
         report.ended(GOOD, false, None, |_| Ok("bcm-skipped.txt".into()));
         let e = report
-            .end(Ok(()), Some(Damage::of_a_missing_device()), false)
+            .end(
+                Ok(()),
+                Some(Damage::of_a_missing_device()),
+                Notes::default(),
+            )
             .unwrap_err();
         assert_eq!(e.class, Class::Read);
         assert_eq!(e.msg.matches("missing").count(), 1, "{}", e.msg);
         assert!(!e.msg.contains("damaged") && !e.msg.contains("--rescue"));
         assert_eq!(String::from_utf8(err).unwrap(), "bcm: not read: /f: EIO\n");
+    }
+
+    #[test]
+    fn a_missing_disk_is_said_without_any_other_error() {
+        for damaged in [false, true] {
+            let mut err = Vec::new();
+            let damage = damaged.then(Damage::of_a_missing_device);
+            let notes = Notes {
+                torn: false,
+                missing: Some("note: one is missing".into()),
+            };
+            let r = Report::new(&mut err).end(Ok(()), damage, notes);
+            assert_eq!(r.is_err(), damaged);
+            let said = String::from_utf8(err).unwrap();
+            // the error says it too
+            let want = if damaged {
+                ""
+            } else {
+                "bcm: note: one is missing\n"
+            };
+            assert_eq!(said, want);
+        }
     }
 
     #[test]
@@ -574,7 +623,11 @@ mod tests {
             let mut err = Vec::new();
             let damage = damage.then(|| Damage::of_btrees(&["inodes"]));
             let good = damage.is_none();
-            let r = Report::new(&mut err).end(Ok(()), damage, torn);
+            let notes = Notes {
+                torn,
+                missing: None,
+            };
+            let r = Report::new(&mut err).end(Ok(()), damage, notes);
             assert_eq!(r.is_ok(), good);
             let said = String::from_utf8(err).unwrap();
             assert_eq!(said.starts_with("bcm: note: the last changes"), noted);
@@ -588,7 +641,7 @@ mod tests {
         let mut report = Report::new(&mut err);
         let full = || Err(Error::new(Class::HostIo, "standard output: full"));
         assert_eq!(report.past_unread("/f", full(), false), full());
-        assert_eq!(report.end(Ok(()), None, false), Ok(()));
+        assert_eq!(report.end(Ok(()), None, Notes::default()), Ok(()));
         assert!(err.is_empty());
     }
 }

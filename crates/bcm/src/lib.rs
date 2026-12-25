@@ -88,7 +88,9 @@ fn dispatch(c: Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> 
         ),
         Command::ShowSuper { source } => {
             let img = Image::open_super(&source)?;
-            write_out(out, img.super_text()?.as_bytes())
+            write_out(out, img.super_text()?.as_bytes())?;
+            Report::new(err).notes(img.notes());
+            Ok(())
         }
         Command::List {
             source,
@@ -139,7 +141,7 @@ fn reading(
     let mut report = Report::new(err);
     let done = command(&img, &mut report);
     let unread = report.any_unread() || done.as_ref().is_err_and(|e| e.class == Class::Read);
-    report.end(done, img.damage(unread), img.torn())
+    report.end(done, img.damage(unread), img.notes())
 }
 
 fn entry(img: &dyn Tree, path: Vec<u8>, inum: SubvolInum, bi: &InodeUnpacked) -> Result<Entry> {
@@ -241,10 +243,11 @@ fn cat(
 /// A command of a test: its exit code, and what it said.
 #[cfg(test)]
 fn ended(command: impl FnOnce(&mut Report<'_>) -> Result<()>) -> (i32, String) {
+    use report::Notes;
     let mut err = Vec::new();
     let mut report = Report::new(&mut err);
     let done = command(&mut report);
-    let done = report.end(done, None, false);
+    let done = report.end(done, None, Notes::default());
     let code = exit_code(done, &mut err);
     (code, String::from_utf8_lossy(&err).into_owned())
 }
