@@ -57,6 +57,10 @@ const LABEL: usize = 72;
 const OFFSET: usize = 104;
 const SEQ: usize = 112;
 
+/// In its layout: the number of copies, and the sector of the first.
+const NUMBER: usize = 258;
+const FIRST: usize = 264;
+
 /// The size of the image, and the sectors of the copies, as the superblock says.
 const SIZE: usize = 64 << 20;
 const COPIES: [usize; 3] = [8, 0x808, 0x1f800];
@@ -66,18 +70,24 @@ struct Made(PathBuf);
 
 impl Made {
     fn new(name: &str, place: usize, changed: u8) -> Result<Self> {
+        Self::with(name, 3, place, changed)
+    }
+
+    /// One with only the first @copies.
+    fn with(name: &str, copies: u8, place: usize, changed: u8) -> Result<Self> {
         use std::os::unix::fs::FileExt;
         let mut sb = [0; LENGTH];
         for (at, word) in SUPERBLOCK {
             sb[at..at + 8].copy_from_slice(&word.to_be_bytes());
         }
+        sb[NUMBER] = copies;
         let path = format!("bcm-superblock-{}-{name}", std::process::id());
         let made = Made(std::env::temp_dir().join(path));
         let file = std::fs::File::create(&made.0)?;
         file.set_len(SIZE as u64)?;
-        for (n, sector) in COPIES.into_iter().enumerate() {
+        for (n, sector) in COPIES.into_iter().take(copies.into()).enumerate() {
             sb[OFFSET..OFFSET + 8].copy_from_slice(&(sector as u64).to_le_bytes());
-            if n + 1 == COPIES.len() {
+            if n + 1 == usize::from(copies) {
                 sb[place] ^= changed;
             }
             file.write_all_at(&sb, (sector * 512) as u64)?;
@@ -122,6 +132,19 @@ fn a_changed_bit_in_one_copy_is_damage() {
         said.contains("(Damaged: the superblock: its copies differ)"),
         "{said}"
     );
+}
+
+/// The first copy is found where it always is, not where the changed one says.
+#[test]
+fn a_changed_place_of_the_first_copy_is_damage() {
+    let two = Made::with("two", 2, FIRST, 0).unwrap();
+    let (code, _, said) = two.shown().unwrap();
+    assert_eq!(code, Some(0), "{said}");
+
+    let moved = Made::with("moved", 2, FIRST, 1 << 3).unwrap();
+    let (code, _, said) = moved.shown().unwrap();
+    assert_eq!(code, Some(6), "{said}");
+    assert!(said.contains("its copies differ)"), "{said}");
 }
 
 /// It looks like a newer superblock whose other copies were not written any more.

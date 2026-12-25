@@ -5,7 +5,7 @@
 //! state is read here, so that no command ends well with an answer that may be
 //! wrong.
 
-use bcachefs_kernel::format::{Btree, CsumType, JsetEntryType, SbFieldExt};
+use bcachefs_kernel::format::{Btree, CsumType, JsetEntryType, Sb, SbFieldExt};
 use bcachefs_kernel::fs::{Fs, FsFlag};
 use bcachefs_kernel::journal::read::entry_type;
 use bcachefs_kernel::journal::seq_blacklist_format::SbFieldJournalSeqBlacklist;
@@ -180,11 +180,14 @@ impl Superblocks {
 
 /// Whether a copy of @newest, the superblock taken of @dev, has the same sequence
 /// number and other contents: each write raises the number and writes all copies. One
-/// that cannot be read is passed over, as the open does.
+/// that cannot be read is passed over, as the open does. The first copy has a fixed
+/// place, whatever the layout in @newest says.
 fn copies_differ(dev: &CString, opts: &OptsGiven, newest: &SbHandle) -> bool {
     let layout = &newest.sb().layout;
     let copies = layout.sb_offset.iter().take(layout.nr_superblocks.into());
-    copies.map(|at| at.get()).any(|at| {
+    let first = u64::from(Sb::SECTOR);
+    let others = copies.map(|at| at.get()).filter(|&at| at != first);
+    std::iter::once(first).chain(others).any(|at| {
         let mut opts = opts.clone();
         opts.set_sb(at);
         read_super_silent(dev, &mut opts).is_ok_and(|mut copy| {
