@@ -3,6 +3,14 @@
 Only what ran, with command, machine and date.
 
 
+## All test images on Intel Macs (2026-12-25)
+
+GitHub's computers, `ci.yml` run 51814138497 at 23d1055, **macOS 15.8.3 and 26.7.3, both Intel**, debug builds, the same on both:
+`scripts/test-macos.sh` passed, and `scripts/images/check.sh` with export on the full bundle: 33 rows, 576 runs of `bcm`, no failure.
+
+**Not proved:** the full bundle on Apple Silicon. GitHub had no such computer free, so its two jobs never started; the 22 rows of the
+small bundle passed there (next section).
+
 ## The fixes for damaged images and the RCU's tests on real Macs (2026-12-25)
 
 GitHub's computers, `ci.yml` run 51810876630 at 2f6fd16, `patches/0001` to `0023`, **macOS 15.8.3 on Intel and macOS 26.7.3 on
