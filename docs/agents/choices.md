@@ -2,6 +2,9 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: After an open that replayed a journal, `bcm` reads the bucket of the newest entry and the next one again, to find a
+  flush that `fs/` did not see. An entry whose checksum is right once its magic is put back counts, and one with a wrong checksum
+  in the place of the next one. Other bits are not tried: what is left is in [G28](../gaps.md).
 - 2026-12-25: If the newest flush of the journal is damaged or may be missing, every command that reads files ends with 6 and says
   that an older state is read, after an ordinary power cut too: the two cannot be told apart ([G50](../gaps.md)), and success
   with files missing is worse. The note with exit code 0 stays for an entry that was never flushed: no program was told that

@@ -8,7 +8,8 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
   back to the one before it, and skips what the btree nodes got after that: one wrong bit can hide all files. For `fs/` that
   is a power cut, and right. `crates/bcm/src/journal.rs` looks at which entries were left out; any that may have been a flush
   is a loss, exit code 6. An entry with `no_flush` and no `last_seq` never was one, and is only a note. A newer entry that is
-  whole proves nothing about the flush before it: writes land in any order.
+  whole proves nothing about the flush before it: writes land in any order. An entry whose header is damaged is not even
+  kept, nor is what comes after it in its bucket, so `journal.rs` reads the end of the journal on the disk again.
 - **Finder writes a `.DS_Store` into any folder whose window is open,** also into the target of a running export. It must not
   count as "this folder is not empty", nor be replaced: `FINDERS` in `crates/bcm/src/export.rs`.
 - **A name or label of an image can hold what a terminal obeys** (colours, its title, text over other text). Our own messages

@@ -63,4 +63,5 @@ One short entry per finished piece of work, append-only, oldest first.
   check ran; the reader is not compiled yet.
 - 2026-12-25, goal 2: a damaged flush of the journal is no longer passed over with success: `bcm` says that it reads an older
   state and ends with 6 ([choices](choices.md), [pitfalls](../pitfalls.md)), and `hostile.py` accepts an older state only with
-  both. Only the tests of the image check ran; the reader is not compiled yet.
+  both. A flush whose header is damaged is looked for on the disk ([G28](../gaps.md)). Only the tests of the image check ran;
+  the reader is not compiled yet.

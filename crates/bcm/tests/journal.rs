@@ -71,6 +71,7 @@ const BUCKET: u64 = 64 << 10;
 
 /// In the header of a journal entry (`Jset`), in bytes.
 const MAGIC: usize = 16;
+const SEQ: usize = 24;
 const HEADER: usize = 56;
 
 /// The internal UUID's place in the superblock, and what makes the magic of its first half
@@ -183,6 +184,12 @@ fn the_newest_state_is_read() {
         // no program was told that it is stored
         ("unflushed", Some(unflushed(whole)), false),
         ("cut-off", Some(unflushed(flipped)), true),
+        // from before the ring of buckets came round
+        (
+            "stale",
+            Some(entry(3, true, &unpacked(KEYS, KEYS_LENGTH))),
+            false,
+        ),
     ] {
         let mut entries = vec![(SECOND_AT, newest(whole))];
         entries.extend(third.map(|e| (THIRD_AT, e)));
@@ -226,6 +233,31 @@ fn r1_without_the_newest_flush_the_older_state_is_an_error() {
         ],
     )
     .unwrap();
+}
+
+#[test]
+fn r1_a_flush_that_the_engine_does_not_see_is_missed() {
+    let lowered = |e: &mut [u8]| e[SEQ] ^= 8;
+    let destroyed = |e: &mut [u8]| e[..HEADER].fill(0xff);
+    let later = || entry(FIRST + 2, true, &unpacked(NEWER_KEYS, NEWER_KEYS_LENGTH));
+    for (name, entries) in [
+        ("hidden", vec![(SECOND_AT, newest(without_magic))]),
+        (
+            "hidden-followed",
+            vec![
+                (SECOND_AT, newest(without_magic)),
+                (THIRD_AT, unflushed(whole)),
+            ],
+        ),
+        ("hidden-next", vec![(BUCKET, newest(without_magic))]),
+        ("lowered", vec![(SECOND_AT, newest(lowered))]),
+        (
+            "behind",
+            vec![(SECOND_AT, newest(destroyed)), (THIRD_AT, later())],
+        ),
+    ] {
+        assert_older(name, &entries).unwrap();
+    }
 }
 
 #[test]
