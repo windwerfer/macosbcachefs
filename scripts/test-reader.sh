@@ -15,6 +15,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
 export CARGO_TARGET_DIR=$OUT/target-reader
 export MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN
+name_commit
 
 cd "$ROOT/crates"
 cargo test --locked --workspace

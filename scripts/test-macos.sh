@@ -76,6 +76,7 @@ command -v cargo > /dev/null || die "no cargo; install Rust with rustup (https:/
 
 export CARGO_TARGET_DIR=$OUT/target-macos
 export MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN
+name_commit
 
 # run_tests DIR ARG...: the tests that ARG... selects in the workspace DIR, each program watched.
 run_tests() {

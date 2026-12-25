@@ -77,10 +77,20 @@ fetch_tool() {
   mv "$dir.tmp" "$dir"
 }
 
+# name_commit: sets BCM_COMMIT, which cargo builds into `bcm version`: this repository's commit, with -dirty after a
+# change. Every script that builds bcm calls it, as another value would build bcm again. Sources without git have none.
+name_commit() {
+  [[ -e "$ROOT/.git" ]] || return 0
+  BCM_COMMIT=$(git -C "$ROOT" describe --always --dirty --abbrev=12 --exclude='*') ||
+    die "git does not name the commit of $ROOT"
+  export BCM_COMMIT
+}
+
 # build_reader: builds bcm for this computer where test-reader.sh and test-macos.sh build it too, and sets BCM to it.
 build_reader() {
   local target profile_dir
   [[ -f "$ENGINE/Cargo.toml" ]] || die "no engine in $ENGINE; run scripts/apply-patches.sh"
+  name_commit
   export MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN
   if [[ "$(uname -s)" = Darwin ]]; then
     target=$(cd "$ROOT" && rustc -vV | sed -n 's/^host: //p')
@@ -94,4 +104,5 @@ build_reader() {
   fi
   BCM=$profile_dir/bcm
   [[ -x "$BCM" ]] || die "cargo built no $BCM"
+  [[ "$("$BCM" version)" = *"${BCM_COMMIT:-unknown}"* ]] || die "$BCM is not of commit ${BCM_COMMIT:-unknown}"
 }
