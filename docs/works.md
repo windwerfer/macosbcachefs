@@ -3,6 +3,15 @@
 Only what ran, with command, machine and date.
 
 
+## All test images, debug and release build, on Linux (2026-12-25)
+
+A cloud computer, Ubuntu 24.04, 4 processors, at b20c1fa:
+
+- **`scripts/images/bundle.sh full --export`**: exit 0 at the first run, 33 rows, 576 runs of `bcm`, no failure; 557 s, 241 s of
+  them for the check. The bundle has 57 MB. `scripts/images/check.sh` on it: exit 0, 210 s.
+- **A release build of `bcm`** on the same bundle: exit 0, the same results, 170 s. It has 8.5 MB, stripped 6.3 MB.
+- `bcm` used at most about 37 MiB (debug) and 24 MiB (release), read every 50 ms.
+
 ## The reader after its review, on real Macs (2026-12-25)
 
 GitHub's computers, `ci.yml` run 51732435204 at 6759e12, **macOS 15.8.3 on Intel and macOS 26.7.3 on Apple Silicon**, debug

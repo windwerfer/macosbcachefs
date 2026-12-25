@@ -19,6 +19,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Which test images: all for main, elsewhere the quick ones (scripts/images/bundle.sh)
+  IMAGES: ${{ github.ref == 'refs/heads/main' && 'full' || 'small' }}
 
 jobs:
   checks:
@@ -53,13 +55,13 @@ jobs:
       - name: Make the test images and check bcm on them
         id: images
         if: ${{ !cancelled() }}
-        run: scripts/images/bundle.sh small --export
+        run: scripts/images/bundle.sh "$IMAGES" --export
       - name: Hand the images on to the Macs
         if: ${{ !cancelled() && steps.images.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-images
-          path: /var/tmp/macbcachefs/images-small/bundle
+          path: /var/tmp/macbcachefs/images-${{ env.IMAGES }}/bundle
           if-no-files-found: error
           retention-days: 1
           compression-level: 0 # packed already
@@ -107,8 +109,8 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-images
-          path: /var/tmp/macbcachefs/images-small/bundle
+          path: /var/tmp/macbcachefs/images-${{ env.IMAGES }}/bundle
       # Takes the bcm that test-macos.sh has built
       - name: Check bcm on the test images
         if: ${{ !cancelled() && steps.images.outcome == 'success' }}
-        run: /bin/bash scripts/images/check.sh /var/tmp/macbcachefs/images-small/bundle --export
+        run: /bin/bash scripts/images/check.sh "/var/tmp/macbcachefs/images-$IMAGES/bundle" --export
