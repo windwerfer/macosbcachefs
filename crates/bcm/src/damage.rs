@@ -671,7 +671,9 @@ impl Damage {
             cause: Cause::Damaged { marked: false },
             found: Found {
                 btrees: btrees.iter().map(|&b| b.to_owned()).collect(),
-                names: btrees.iter().any(|&b| b != Btree::extents.to_string()),
+                names: (0..BTREES)
+                    .map(Btree)
+                    .any(|b| leads_to_names(b) && btrees.contains(&b.to_string().as_str())),
                 ..Found::default()
             },
         }
@@ -760,6 +762,7 @@ mod tests {
             assert!(!leads_to_names(b), "{b}");
         }
         assert_eq!(Damage::of_btrees(&["extents"]).hides_names(), None);
+        assert_eq!(Damage::of_btrees(&["reflink"]).hides_names(), None);
         assert_eq!(Damage::of_a_missing_device().hides_names(), None);
         let lost = Damage::of_btrees(&["extents", "dirents"]);
         assert!(lost.hides_names().unwrap().contains("the damage may"));
