@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 22 Dec 2026 15:26:41 +0100
+Subject: [PATCH] btree: refuse a node pointer that the node cache can't find a
+ node by
+
+The node cache finds a node by its pointer's btree_ptr_hash_val(): a v2
+pointer's seq. A node with 0 isn't in the cache, and the last ones are
+the fake roots', so a pointer with such a seq that's read off disk
+panicked: "a node hashed in with bc->lock already held" for 0, "a fake
+root's transition to live: EEXIST" for a fake root's. Nor does a key
+that isn't a btree node pointer have a hash value.
+
+The seq is checked with every btree_ptr_v2 now, as a child's pointer gets
+to the cache the same way: with btree_node_bad_seq, the error for a node
+that has seq 0 itself. Nodes are given a random one: one that was written
+undamaged is refused only by a chance of 2^-56. The scan for btree nodes,
+which makes pointers and asserts that they're valid, passes such nodes
+over.
+
+That the key is a btree node pointer is checked for roots only. Any
+other is looked at as it's used: btree_node_fill() refuses a key it
+doesn't know, and a deleted one is allowed in a node. Roots go straight
+to btree_root_read(), which has no such check.
+
+Taken from winbcachefs commit ae7ec541e9b1,
+patches/0011-btree-refuse-a-node-pointer-that-the-node-cache-can-.patch.
+---
+ fs/btree/cache/mod.rs  |  6 ++++++
+ fs/btree/node_scan.rs  |  5 +++--
+ fs/data/ptrs/ops.rs    |  4 ++++
+ fs/journal/validate.rs | 14 ++++++++++++-
+ src/wrappers/fs.rs     | 46 ++++++++++++++++++++++++++++++++++++++++--
+ 5 files changed, 70 insertions(+), 5 deletions(-)
+
+diff --git a/fs/btree/cache/mod.rs b/fs/btree/cache/mod.rs
+index 10121b0368a365faaa8669384bbddd1220399f40..68f585c5355708022e7cf723baf62bb18d4f0bfd 100644
+--- a/fs/btree/cache/mod.rs
++++ b/fs/btree/cache/mod.rs
+@@ -404,6 +404,12 @@ pub fn btree_ptr_hash_val<V: ?Sized + BkeyVal>(k: BkeySC<'_, V>) -> u64 {
+         .map_or(0, |b| u64::from_ne_bytes(b.try_into().expect("8 bytes")))
+ }
+ 
++/// Whether a node's @seq can be its identity in the node cache: 0 is a node
++/// that isn't in it, and the last ones are the fake roots' - node_hash_val().
++pub fn node_seq_valid(seq: u64) -> bool {
++    seq != 0 && seq < u64::MAX - u64::from(u8::MAX)
++}
++
+ /// A node's identity in the node cache: its key's - or for a fake root,
+ /// whose key points nowhere, its btree's, past any a real pointer's could be.
+ pub fn node_hash_val(b: &BtreeNode) -> u64 {
+diff --git a/fs/btree/node_scan.rs b/fs/btree/node_scan.rs
+index 0224f18f95e5637ff46eb233d666d5e6cd5e4ed8..c3c1bc23c807496a9137046a25cf86f695ddfc5d 100644
+--- a/fs/btree/node_scan.rs
++++ b/fs/btree/node_scan.rs
+@@ -4,7 +4,7 @@ use core::cmp::{Ordering, Reverse};
+ use core::mem::{offset_of, replace};
+ use crate::btree::bkey::{bkey_validate, BkeyV, BkeyVMut, BkeyValidateContext, BkeyValidateFrom,
+     POS_MIN, SPOS_MAX};
+-use crate::btree::cache::{node_mem_alloc, OwnedNode};
++use crate::btree::cache::{node_mem_alloc, node_seq_valid, OwnedNode};
+ use crate::btree::journal_overlay;
+ use crate::btree::node::{BtreeNode, NodeKey};
+ use crate::btree::path::LockedNode;
+@@ -233,7 +233,8 @@ impl<'f> DevScan<'f> {
+         let id = bn.btree_id();
+         if btree_id_can_reconstruct(id.0) ||
+            u32::from(bn.level()) >= BTREE_MAX_DEPTH ||
+-           id.0 >= BTREE_ID_NR_MAX {
++           id.0 >= BTREE_ID_NR_MAX ||
++           !node_seq_valid(bn.keys.seq.get()) {
+             return Ok(());
+         }
+ 
+diff --git a/fs/data/ptrs/ops.rs b/fs/data/ptrs/ops.rs
+index 3dd0504126db418d0d9d646ba5dcb23833d4631e..50bdfe421dca03363bccdec74f16c1727702dc13 100644
+--- a/fs/data/ptrs/ops.rs
++++ b/fs/data/ptrs/ops.rs
+@@ -315,6 +315,7 @@ macro_rules! ptrs_ops {
+     };
+ }
+ pub(crate) use ptrs_ops;
++use crate::btree::cache::node_seq_valid;
+ use crate::data::extents::ExtentCrcUnpacked;
+ use crate::data::extents_format::{ExtentPtr, BKEY_BTREE_PTR_VAL_U64s_MAX, BtreePtr, BtreePtrV2,
+     Extent, ExtentEntryType};
+@@ -349,6 +350,9 @@ impl BkeyOps for BtreePtrV2 {
+         bkey_fsck_err_on!(v, val_u64s > BKEY_BTREE_PTR_VAL_U64s_MAX, btree_ptr_v2_val_too_big,
+                           "value too big ({} > {})", val_u64s, BKEY_BTREE_PTR_VAL_U64s_MAX)?;
+ 
++        bkey_fsck_err_on!(v, !node_seq_valid(bp.seq.get()), btree_node_bad_seq,
++                          "bad seq {:x}", bp.seq.get())?;
++
+         bkey_fsck_err_on!(v, bp.min_key >= v.k.k.p, btree_ptr_v2_min_key_bad,
+                           "min_key > key")?;
+ 
+diff --git a/fs/journal/validate.rs b/fs/journal/validate.rs
+index e07b85adc36d1386451509b61954f23f224f3b3c..fd7140358141c168dd88a17bd553fe11eb0e3ed3 100644
+--- a/fs/journal/validate.rs
++++ b/fs/journal/validate.rs
+@@ -5,6 +5,7 @@ use crate::alloc::{replicas::SbEntry, replicas_format::ReplicasEntryV1};
+ use crate::btree::bkey::{bkey_val_to_text, bkey_validate, AnyKey, AnyKeySC, BkeyP, BkeySC,
+     BkeyValidateContext, BkeyValidateFrom, ValidateFlags};
+ use crate::btree::compat::bkey_compat;
++use crate::data::ptrs::BtreePtrs;
+ use crate::errcode::{BchError, Errcode};
+ use crate::format::{jset_entry_btree_keys, jset_entry_btree_root, jset_entry_log_bkey,
+     jset_entry_overwrite, jset_entry_write_buffer_keys, BTREE_ID_NR_MAX, BTREE_MAX_DEPTH, Bkey, BkeyFormatBits,
+@@ -22,6 +23,7 @@ use crate::util::vstructs::{cast_plain, cast_plain_mut, cast_plain_slice_mut, fr
+     ArmRef, Head, Unvalidated, VStructError};
+ use crate::util::{DateTime, Printbuf, ToText};
+ use crate::{message, prt};
++use sum_refinements::Form;
+ 
+ const HEAD: usize = size_of::<Head<JsetEntry>>();
+ const JSET_HEAD: usize = size_of::<Head<Jset>>();
+@@ -368,7 +370,17 @@ fn journal_entry_btree_root_validate(ctx: &Ctx<'_>, e: &mut [u8]) -> Result<(),
+     ctx.from.level = h.level + 1;
+     ctx.from.btree = Btree(h.btree_id.into());
+ 
+-    journal_validate_key(&ctx, e, HEAD)?;
++    if journal_validate_key(&ctx, e, HEAD)? == Key::Deleted {
++        return Ok(());
++    }
++
++    let k = key_at(e, HEAD).expect("a key just validated");
++    if journal_entry_err_on!(ctx, !k.is::<BtreePtrs>(), bkey_invalid_type_for_btree,
++                             "invalid btree root journal entry: key type {} isn't a btree node pointer",
++                             k.k.type_) {
++        head_mut(e).set_u64s(0);
++        e[HEAD..].fill(0);
++    }
+     Ok(())
+ }
+ 
+diff --git a/src/wrappers/fs.rs b/src/wrappers/fs.rs
+index 3ddc30f8664efaf200ff0693aca604962b69a808..bd145e7459f6c337e1528dce782196897d63f8f9 100644
+--- a/src/wrappers/fs.rs
++++ b/src/wrappers/fs.rs
+@@ -137,8 +137,8 @@ mod tests {
+ 
+     use bcachefs_kernel::alloc::{accounting_format::{DiskAccountingPos, DiskAccountingPosRef}, replicas::replicas_acct};
+     use bcachefs_kernel::c;
+-    use bcachefs_kernel::data::checksum::csum_vstruct;
+-    use bcachefs_kernel::format::{AnySbField, Bkey, Btree, Jset, JsetEntry, JsetEntryType, MetadataVersion,
++    use bcachefs_kernel::data::{checksum::csum_vstruct, extents_format::{BtreePtrV2, ExtentPtr}};
++    use bcachefs_kernel::format::{AnySbField, Bkey, BkeyType, Btree, BtreeNodeFirstEntry, Jset, JsetEntry, JsetEntryType, MetadataVersion,
+         Nonce, Sb, SbFieldClean, SbFieldType, SbHead, BTREE_ID_NR_MAX};
+     use bcachefs_kernel::posix::mode::S_IFREG;
+     use bcachefs_kernel::util::vstructs::{cast_plain, cast_plain_mut, Head, Unvalidated};
+@@ -325,6 +325,11 @@ mod tests {
+         fs.btree_id_root(btree.0).is_some_and(|b| !b.flags.fake(Relaxed))
+     }
+ 
++    /// @seq made the one in @k, a btree node's pointer.
++    fn set_seq(k: &mut [u8], seq: u64) {
++        cast_plain_mut::<Head<BtreePtrV2>>(&mut k[size_of::<Bkey>()..]).unwrap().seq = seq.into();
++    }
++
+     /// @btree's root is lost, and on record as lost; the others aren't.
+     fn assert_root_lost(fs: &Fs, btree: Btree, what: &str) {
+         assert!(fs.btree_lost_data(btree), "{btree}: {what}");
+@@ -443,4 +448,41 @@ mod tests {
+             }
+         }
+     }
++
++    /// Of a root whose key can't be a btree node's pointer, the btree lost
++    /// data: no node is read, or looked for in the cache, by it.
++    #[test]
++    fn root_not_a_node_pointer() {
++        let images = images("not-a-pointer");
++        for key_type in [BkeyType::deleted.0, 102] {
++            for fs in open_root_damaged("not-a-pointer", &images, Btree::dirents, |_, k| {
++                cast_plain_mut::<Bkey>(k).unwrap().type_ = key_type as u8;
++            }) {
++                assert_root_lost(&fs, Btree::dirents, &format!("key type {key_type}"));
++            }
++        }
++        for fs in open_root_damaged("not-a-pointer", &images, Btree::dirents, |_, k| set_seq(k, 0)) {
++            assert_root_lost(&fs, Btree::dirents, "seq 0");
++        }
++    }
++
++    /// Nor if it's the seq a fake root has in the cache, and its node's too.
++    #[test]
++    fn root_with_a_fake_roots_seq() {
++        let (_, mut image) = images("fake-seq");
++        let seq = u64::MAX - u64::from(Btree::reflink.0);
++        let mut at = 0;
++        damage_clean(&mut image, |h, k| if is_root(h, Btree::dirents) {
++            set_seq(k, seq);
++            let ptr = &k[size_of::<Bkey>() + size_of::<Head<BtreePtrV2>>()..];
++            at = cast_plain::<ExtentPtr>(ptr).unwrap().offset() as usize * SECTOR;
++        });
++        let n = BtreeNodeFirstEntry::<Unvalidated>::from_bytes_mut(&mut image[at..]).unwrap();
++        n.keys.seq = seq.into();
++        n.csum = csum_vstruct(None, n.keys.csum_type(), Nonce::default(), &*n);
++
++        let fs = open("fake-seq", &image).unwrap();
++        assert!(!has_root(&fs, Btree::reflink));
++        assert_root_lost(&fs, Btree::dirents, "a fake root's seq");
++    }
+ }

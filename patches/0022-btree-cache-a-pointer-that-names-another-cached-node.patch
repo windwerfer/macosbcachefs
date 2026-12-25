@@ -1,0 +1,419 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 22 Dec 2026 21:20:58 +0100
+Subject: [PATCH] btree/cache: a pointer that names another cached node is an
+ error
+
+A node read from disk is checked against the pointer that led to it: seq,
+btree, level, min_key and max_key. One found in the cache is found by the
+seq alone, and btree_check_header() compares it with its own key. So a
+walk went down through a damaged child pointer with the seq of a cached
+node, and a lookup didn't end:
+
+- a node of another range, as from a copy of a sibling's pointer: a walk
+  finds nothing at its position, goes on behind the node's end, where it
+  was, and is given the same node again.
+
+- a node at another level, as an ancestor: btree_node_get_slowpath() took
+  it for one reused while it waited for the lock, and retried. With
+  intent locks it could wait for a lock that it had itself.
+
+Compare them there, and fail with a topology error that says what the
+pointer and the node are. Btree and level go before the node's lock, as
+it may be one we hold, and under bc->lock, as the node may be reused. The
+range goes after a read in flight, whose errors come first. The path that
+finds a node by mem_ptr is as it was: only a pointer that was checked is
+given one. A btree_ptr_v1 has no min_key: the position looked up has to
+be in the node, or a walk back loops at a gap before it.
+
+fsck ends on such a pointer too; check_topology doesn't repair it.
+
+The test damages pointers in a dirents btree, and walks it both ways.
+
+Taken from winbcachefs commit ae7ec541e9b1,
+patches/0013-btree-cache-a-pointer-that-names-another-cached-node.patch.
+---
+ fs/btree/cache/get.rs |  69 +++++++++++++-
+ src/wrappers/fs.rs    | 205 ++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 263 insertions(+), 11 deletions(-)
+
+diff --git a/fs/btree/cache/get.rs b/fs/btree/cache/get.rs
+index 710011033c94fb131f0c19f3ba46c3da644aff87..3986a9140ee9264eda825aa9f8444dcf1e7fb23c 100644
+--- a/fs/btree/cache/get.rs
++++ b/fs/btree/cache/get.rs
+@@ -13,7 +13,7 @@ use crate::btree::write::{node_write, BtreeWriteFlags};
+ use crate::data::extents_format::BtreePtrV2;
+ use crate::debug::trace::events;
+ use crate::errcode::{BchError, Errcode};
+-use crate::format::{BkeyType, Btree, Level};
++use crate::format::{BkeyType, Bpos, Btree, Level};
+ use crate::fs::Fs;
+ use crate::init::passes::RecoveryPass;
+ use crate::locking::six::{SixHold, SixLockType::{self, SIX_LOCK_read}};
+@@ -64,6 +64,47 @@ fn btree_check_header(fs: &Fs, b: LockedNode<'_, BtreeNode>) {
+     }
+ }
+ 
++/// Whether @b, had by the hash value of a pointer in @btree to @level, is at
++/// another place: if it was read by a pointer that's wrong, that's a read
++/// error, not this.
++fn node_misplaced(b: &BtreeNode, btree: Btree, level: Level) -> bool {
++    let f = b.flags.load(Acquire);
++
++    b.c.level() != level || (b.c.btree() != btree && !f.read_in_flight() && !f.read_error())
++}
++
++/// Whether @b, read, is @btree's and has the range that @k says - a v1 pointer
++/// has no min_key: then that @pos, looked up through it, is in the node.
++fn node_is_ptrs(b: LockedNode<'_, BtreeNode>, k: &BkeyI, btree: Btree, pos: Bpos) -> bool {
++    let data = b.contents().data();
++
++    b.c.btree() == btree &&
++        data.max_key == k.k.p &&
++        match BkeySC::from(k).arm::<BtreePtrV2>() {
++            Some(p) => data.min_key == p.v().min_key,
++            None    => data.min_key <= pos,
++        }
++}
++
++/// @b, had by the hash value of @k, isn't the node @k says: @k is damaged, the
++/// checks of a node's read passed for the key that it was read by.
++#[cold]
++#[inline(never)]
++fn wrong_node_err(fs: &Fs, b: &BtreeNode, k: &BkeyI, btree: Btree, level: Level) -> BchError {
++    let mut msg = fs.log().msg();
++    prt!(msg, "btree node pointer names another node\npointer: ");
++    btree_id_level_to_text(&mut msg, btree, level.into());
++    prt!(msg, " ");
++    bkey_val_to_text(&mut msg, Some(fs), BkeySC::from(k));
++    prt!(msg, "\nnode:    ");
++    btree_id_level_to_text(&mut msg, b.c.btree(), b.c.level.get().into());
++    prt!(msg, " ");
++    bkey_val_to_text(&mut msg, Some(fs), BkeySC::from(&*b.key_peek()));
++    prt!(msg, "\n");
++
++    fs.topology_error(&mut msg)
++}
++
+ #[inline(always)]
+ fn prefetch_aux(b: LockedNode<'_, BtreeNode>) {
+     let contents = b.contents();
+@@ -123,6 +164,7 @@ impl BtreeTrans<'_> {
+         let fs = self.fs();
+         let hash_val = btree_ptr_hash_val(BkeySC::from(k));
+         let parent = level.parent().expect("a node got through its parent");
++        let btree = paths[idx].btree_id();
+ 
+         if !self.node_relock(paths, idx, parent) {
+             return Err(self.btree_node_reused(paths, idx));
+@@ -140,7 +182,6 @@ impl BtreeTrans<'_> {
+                      * else we could read in a btree node from disk that's been
+                      * freed:
+                      */
+-                    let btree = paths[idx].btree_id();
+                     match self.btree_node_fill(paths, Some(idx), k, btree, level, lock_type, true)? {
+                         /* We raced and found the btree node in the cache */
+                         None => continue 'retry,
+@@ -148,6 +189,21 @@ impl BtreeTrans<'_> {
+                     }
+                 }
+                 Some(b) => {
++                    /*
++                     * Before it's locked: it may be a node that we have
++                     * locked, at its own level. Reused, if it's not @k's by
++                     * bc->lock, which it's unhashed under:
++                     */
++                    if unlikely(node_misplaced(b, btree, level)) {
++                        let lists = fs.btree.cache.lock.lock();
++                        let wrong = b.hash_val() == hash_val && node_misplaced(b, btree, level);
++                        drop(lists);
++                        if wrong {
++                            return Err(wrong_node_err(fs, b, k, btree, level));
++                        }
++                        continue 'retry;
++                    }
++
+                     if paths[idx].locked_type(parent) == BtreeNodeLockedType::BTREE_NODE_READ_LOCKED {
+                         self.node_unlock(paths, idx, parent);
+                     }
+@@ -217,9 +273,16 @@ impl BtreeTrans<'_> {
+         }
+ 
+         let locked = LockedNode::of_hold(b, &held);
++
++        /* Before @k gets a mem_ptr, which it's not looked at again with: */
++        if unlikely(!node_is_ptrs(locked, k, btree, paths[idx].pos)) {
++            drop(held);
++            return Err(wrong_node_err(fs, b, k, btree, level));
++        }
++
+         prefetch_aux(locked);
+ 
+-        ebug_assert!(b.c.btree() == paths[idx].btree_id());
++        ebug_assert!(b.c.btree() == btree);
+         ebug_assert!(locked.contents().data().level() == level.get());
+         btree_check_header(fs, locked);
+ 
+diff --git a/src/wrappers/fs.rs b/src/wrappers/fs.rs
+index 18611d986b472ba798b5b95f9b513d28a1b0c23b..2a2c30b4d8f7e1b0094073e6883a4378667547b3 100644
+--- a/src/wrappers/fs.rs
++++ b/src/wrappers/fs.rs
+@@ -132,13 +132,16 @@ impl FsExt for Fs {
+ /// while it's in use: its journal is replayed.
+ #[cfg(test)]
+ mod tests {
+-    use std::ops::Range;
++    use std::cmp::Reverse;
++    use std::ops::{ControlFlow, Range};
+     use std::sync::atomic::Ordering::Relaxed;
++    use std::time::Duration;
+ 
+     use bcachefs_kernel::alloc::{accounting_format::{DiskAccountingPos, DiskAccountingPosRef}, replicas::replicas_acct};
++    use bcachefs_kernel::btree::{bkey::{BkeySC, POS_MIN, SPOS_MAX}, iter::{BtreeIter, BtreeIterFlags}};
+     use bcachefs_kernel::c;
+     use bcachefs_kernel::data::{checksum::csum_vstruct, extents_format::{BtreePtrV2, ExtentPtr}};
+-    use bcachefs_kernel::format::{AnySbField, Bkey, BkeyType, Btree, BtreeNodeFirstEntry, Jset, JsetEntry, JsetEntryType, MetadataVersion,
++    use bcachefs_kernel::format::{AnySbField, Bkey, BkeyType, Bpos, Btree, BtreeNodeFirstEntry, CsumOpt, Jset, JsetEntry, JsetEntryType, MetadataVersion,
+         Nonce, Sb, SbFieldClean, SbFieldType, SbHead, BTREE_ID_NR_MAX};
+     use bcachefs_kernel::posix::mode::S_IFREG;
+     use bcachefs_kernel::util::vstructs::{cast_plain, cast_plain_mut, Head, Unvalidated};
+@@ -182,26 +185,36 @@ mod tests {
+         images(name).0
+     }
+ 
++    fn create_file(fs: &Fs, name: &str) {
++        fs.create(SubvolInum::ROOT, &mut InodeUnpacked::default(), OsStr::new(name), Owner::ROOT,
++                  S_IFREG | umode_t(0o644), dev_t::NONE).unwrap();
++    }
++
+     /// A filesystem in use, and after a clean shutdown.
+     fn images(name: &str) -> (Vec<u8>, Vec<u8>) {
++        images_with(name, OptsGiven::default(), |_| ())
++    }
++
++    /// images(), formatted with @opts, and what @fill made in it too.
++    fn images_with(name: &str, opts: OptsGiven, fill: impl FnOnce(&Fs)) -> (Vec<u8>, Vec<u8>) {
+         let file = TempFile::new(name);
+         std::fs::File::create(&file.0).unwrap().set_len(32 << 20).unwrap();
+ 
+         let mut dev = DevOpts::new(CString::new(file.0.as_os_str().as_bytes()).unwrap());
+         dev.open_no_blkid(c::BLK_OPEN_READ | c::BLK_OPEN_WRITE | c::BLK_OPEN_BUFFERED).unwrap();
+-        let opts = FormatOpts {
++        let format_opts = FormatOpts {
+             version: MetadataVersion::CURRENT, superblock_size: SUPERBLOCK_SIZE_DEFAULT, ..Default::default()
+         };
+-        format(&[], OptsGiven::default(), opts, &mut [dev]).unwrap();
++        format(&[], opts, format_opts, &mut [dev]).unwrap();
+ 
+         let fs = Fs::open(std::slice::from_ref(&file.0), OptsGiven::default()).unwrap();
+         // once the btrees have all that's in the journal, a superblock is written clean
+         let image = (0..100).find_map(|i| {
+-            fs.create(SubvolInum::ROOT, &mut InodeUnpacked::default(), OsStr::new(&i.to_string()),
+-                      Owner::ROOT, S_IFREG | umode_t(0o644), dev_t::NONE).unwrap();
++            create_file(&fs, &i.to_string());
+             fs.journal_flush().unwrap();
+             Some(std::fs::read(&file.0).unwrap()).filter(|image| !clean(image) && has_roots(image))
+         }).expect("a superblock that isn't clean, and the roots written");
++        fill(&fs);
+         fs.exit().unwrap();
+         (image, std::fs::read(&file.0).unwrap())
+     }
+@@ -330,6 +343,12 @@ mod tests {
+         cast_plain_mut::<Head<BtreePtrV2>>(&mut k[size_of::<Bkey>()..]).unwrap().seq = seq.into();
+     }
+ 
++    /// Where the node is that @k, its pointer, names.
++    fn node_at(k: &[u8]) -> usize {
++        let ptr = &k[size_of::<Bkey>() + size_of::<Head<BtreePtrV2>>()..];
++        cast_plain::<ExtentPtr>(ptr).unwrap().offset() as usize * SECTOR
++    }
++
+     /// @btree's root is lost, and on record as lost; the others aren't.
+     fn assert_root_lost(fs: &Fs, btree: Btree, what: &str) {
+         assert!(fs.btree_lost_data(btree), "{btree}: {what}");
+@@ -474,8 +493,7 @@ mod tests {
+         let mut at = 0;
+         damage_clean(&mut image, |h, k| if is_root(h, Btree::dirents) {
+             set_seq(k, seq);
+-            let ptr = &k[size_of::<Bkey>() + size_of::<Head<BtreePtrV2>>()..];
+-            at = cast_plain::<ExtentPtr>(ptr).unwrap().offset() as usize * SECTOR;
++            at = node_at(k);
+         });
+         let n = BtreeNodeFirstEntry::<Unvalidated>::from_bytes_mut(&mut image[at..]).unwrap();
+         n.keys.seq = seq.into();
+@@ -505,4 +523,175 @@ mod tests {
+             }
+         }
+     }
++
++    const NODE: usize = 64 << 10;
++    /// A leaf's pointer's value, up to and with its one replica.
++    const PTR: usize = size_of::<Head<BtreePtrV2>>() + size_of::<ExtentPtr>();
++
++    /// Where @btree's nodes at @level are in @image, any that were freed too.
++    fn nodes(image: &[u8], btree: Btree, level: u8) -> Vec<(usize, Head<BtreeNodeFirstEntry>)> {
++        let magic = cast_plain::<SbHead>(&image[SB_AT..]).unwrap().bset_magic();
++        (0..image.len()).step_by(NODE)
++            .map(|at| (at, *cast_plain::<Head<BtreeNodeFirstEntry>>(&image[at..]).unwrap()))
++            .filter(|(_, n)| n.magic.get() == magic && n.btree_id() == btree && n.level() == level)
++            .collect()
++    }
++
++    /// Where @btree's root is in @image, as its clean section has it.
++    fn root_node(image: &[u8], btree: Btree) -> usize {
++        let mut at = 0;
++        damage_clean(&mut image.to_vec(), |h, k| if is_root(h, btree) { at = node_at(k) });
++        at
++    }
++
++    /// A dirents btree with leaves, in an image without metadata checksums.
++    #[derive(Clone)]
++    struct Dirents {
++        image:  Vec<u8>,
++        root:   usize,
++        /// The leaves' seqs, in order.
++        leaves: Vec<u64>,
++    }
++
++    impl Dirents {
++        fn new() -> Self {
++            let opts = OptsGiven {
++                btree_node_size: Some(NODE as u32), metadata_checksum: Some(CsumOpt::none), ..Default::default()
++            };
++            let (_, image) = images_with("dirents", opts, |fs| {
++                (0..1200).for_each(|i| create_file(fs, &format!("{i:0>250}")));
++            });
++
++            let root = root_node(&image, Btree::dirents);
++            let mut leaves = nodes(&image, Btree::dirents, 0);
++            // one that was split ends where its last half does
++            leaves.sort_by_key(|(_, n)| (n.max_key, Reverse(n.seq())));
++            leaves.dedup_by_key(|(_, n)| n.max_key);
++            let mut d = Self { image, root, leaves: Vec::new() };
++            d.leaves = leaves.iter().map(|(_, n)| n.keys.seq.get()).filter(|&seq| !d.ptrs(seq).is_empty()).collect();
++            assert!(d.leaves.len() >= 4, "{} leaves", d.leaves.len());
++            d
++        }
++
++        /// Where the root has the pointer to node @seq, its value: of each time
++        /// that it was written, the newest last.
++        fn ptrs(&self, seq: u64) -> Vec<usize> {
++            (self.root..self.root + NODE).step_by(8)
++                .filter(|&at| self.image[at..at + 8] == seq.to_le_bytes())
++                .map(|at| at - std::mem::offset_of!(Head<BtreePtrV2>, seq))
++                .collect()
++        }
++
++        /// The pointer to leaf @i made a copy of the one to @from.
++        fn copied(&self, from: usize, i: usize) -> Self {
++            let from = *self.ptrs(self.leaves[from]).last().unwrap();
++            let mut d = self.clone();
++            for at in self.ptrs(self.leaves[i]) {
++                d.image.copy_within(from..from + PTR, at);
++            }
++            d
++        }
++
++        /// Each of the pointers to @leaves made to name a node by another seq.
++        fn with_seqs(&self, leaves: &[(usize, u64)]) -> Self {
++            let mut d = self.clone();
++            for &(i, seq) in leaves {
++                for at in self.ptrs(self.leaves[i]) {
++                    cast_plain_mut::<Head<BtreePtrV2>>(&mut d.image[at..]).unwrap().seq = seq.into();
++                }
++            }
++            d
++        }
++
++        /// The pointer to leaf @i as a v1 one, which has no min_key - and none
++        /// to the leaf before: what @i's node doesn't have is looked up in it.
++        fn v1_after_gap(&self, i: usize) -> Self {
++            let mut d = self.clone();
++            let root = *cast_plain::<Head<BtreeNodeFirstEntry>>(&d.image[self.root..]).unwrap();
++            let packed = usize::from(root.format.key_u64s) * 8;
++            let key = |image: &[u8], val: usize| {
++                let at = val - packed;
++                let is_packed = image[at..at + 3] == [((packed + PTR) / 8) as u8, 0, BkeyType::btree_ptr_v2.0 as u8];
++                if is_packed { at } else { val - size_of::<Bkey>() }
++            };
++
++            for val in self.ptrs(self.leaves[i - 1]) {
++                let at = key(&d.image, val);
++                d.image[at + 2] = BkeyType::deleted.0 as u8;
++            }
++            let (_, leaf) = *nodes(&d.image, Btree::dirents, 0).iter()
++                .find(|(_, n)| n.keys.seq.get() == self.leaves[i]).unwrap();
++            // a deleted key fills the room of a v2's fields
++            let mut filler = Bkey { p: leaf.max_key, ..Bkey::new() };
++            filler.set_key_type(BkeyType::deleted);
++            assert_eq!(size_of::<Bkey>(), size_of::<Head<BtreePtrV2>>());
++            for val in self.ptrs(self.leaves[i]) {
++                let at = key(&d.image, val);
++                d.image.copy_within(at..val, at + size_of::<Bkey>());
++                *cast_plain_mut(&mut d.image[at..]).unwrap() = filler;
++                let at = at + size_of::<Bkey>();
++                d.image[at] -= (size_of::<Bkey>() / 8) as u8;
++                d.image[at + 2] = BkeyType::btree_ptr.0 as u8;
++            }
++            d
++        }
++
++        /// The keys that a walk of the btree finds until it ends or fails: the
++        /// walk has a minute.
++        fn walk(&self, backwards: bool, flags: BtreeIterFlags) -> (Vec<Bpos>, Result<(), BchError>) {
++            let image = self.image.clone();
++            let (send, recv) = std::sync::mpsc::channel();
++            std::thread::spawn(move || {
++                let fs = open(&format!("walk-{:?}", std::thread::current().id()), &image).unwrap();
++                let trans = bcachefs_kernel::btree_trans!(&fs);
++                let mut keys = Vec::new();
++                let start = if backwards { SPOS_MAX } else { POS_MIN };
++                let mut iter = BtreeIter::new(&trans, Btree::dirents, start, flags | BtreeIterFlags::ALL_SNAPSHOTS);
++                let mut found = |k: BkeySC<'_>| {
++                    keys.push(k.k.p);
++                    Ok(ControlFlow::<()>::Continue(()))
++                };
++                let ret = if backwards {
++                    iter.for_each_reverse(&trans, POS_MIN, |_, _, k| found(k))
++                } else {
++                    iter.for_each(&trans, |_, _, k| found(k))
++                };
++                let _ = send.send((keys, ret.map(|_| ())));
++            });
++            recv.recv_timeout(Duration::from_secs(60)).expect("a walk that ends")
++        }
++
++        /// A walk either way fails, with no key found twice.
++        fn assert_walks_fail(&self, what: &str) {
++            for backwards in [false, true] {
++                for flags in [BtreeIterFlags::empty(), BtreeIterFlags::PREFETCH, BtreeIterFlags::INTENT] {
++                    let (keys, ret) = self.walk(backwards, flags);
++                    assert!(ret.is_err(), "{what}, backwards {backwards}, {flags:?}: {} keys", keys.len());
++                    assert!(keys.is_sorted_by(|l, r| if backwards { l > r } else { l < r }), "{what}");
++                }
++            }
++        }
++    }
++
++    /// A pointer in the btree that names another node than its own, which is in
++    /// the cache: whoever goes down through it gets an error, and doesn't try
++    /// for ever.
++    #[test]
++    fn child_pointer_to_another_node() {
++        let d = Dirents::new();
++        for backwards in [false, true] {
++            let (keys, ret) = d.walk(backwards, BtreeIterFlags::empty());
++            assert!(ret.is_ok() && keys.len() >= 1200, "undamaged: {} keys, {ret:?}", keys.len());
++        }
++
++        let seq_at = |at: usize| cast_plain::<Head<BtreeNodeFirstEntry>>(&d.image[at..]).unwrap().keys.seq.get();
++
++        d.copied(0, 2).assert_walks_fail("a copy of an earlier one");
++        d.copied(1, 2).assert_walks_fail("a copy of the one before");
++        d.with_seqs(&[(1, d.leaves[2])]).assert_walks_fail("the seq of the next one");
++        d.with_seqs(&[(1, d.leaves[2]), (2, d.leaves[1])]).assert_walks_fail("two swapped");
++        d.with_seqs(&[(2, seq_at(d.root))]).assert_walks_fail("the parent's seq");
++        d.with_seqs(&[(2, seq_at(root_node(&d.image, Btree::subvolumes)))]).assert_walks_fail("the seq of another btree's root");
++        d.v1_after_gap(2).assert_walks_fail("a v1 one, of a node that starts later");
++    }
+ }

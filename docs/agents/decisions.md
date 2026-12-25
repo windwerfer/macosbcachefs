@@ -2,6 +2,13 @@
 
 The owner's decisions, dated, newest first. An entry is never edited; a new one supersedes it.
 
+## 2026-12-25: names, test images, fixes, the mount trial
+- The program is called `bcm`.
+- The five new rows of damaged images go into the public `bcachefs-test-images`.
+- The fixes for damaged images that the sibling ports already published go into this repository too, as bug fixes. Findings
+  without a public fix stay out of it.
+- The mount trial may use `sudo` on GitHub's throwaway Mac.
+
 ## 2026-12-24: builds, GitHub, what the repository holds
 - Builds and long tests run at the lowest priority, one at a time, through `scripts/heavy.sh`; output goes to `/var/tmp`,
   not to `/tmp`. This replaces "or `/tmp`" of 2026-12-21.

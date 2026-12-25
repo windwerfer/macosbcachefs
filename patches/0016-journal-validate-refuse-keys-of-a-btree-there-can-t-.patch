@@ -1,0 +1,336 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 22 Dec 2026 13:45:36 +0100
+Subject: [PATCH] journal/validate: refuse keys of a btree there can't be
+
+A journal entry's btree id is a byte. BTREE_ID_NR_MAX is checked for a
+btree root, as it's replayed, and by the scan for btree nodes, but not
+for an entry of keys. A key there that's dropped as invalid flags its
+btree as having lost data, in a mask of 64 bits, which panics on an id
+past them. One that's valid was kept, for a btree that isn't there.
+
+An entry of keys with such an id is now dropped, as journal replay drops
+such a root: with the same error, invalid_btree_id. An id past the last
+a btree can have is a damaged one, not a newer version's.
+
+What it dropped is still lost data, of a btree that isn't known, and has
+to be on record. btree_lost_data() flags it as btree BTREE_ID_NR_MAX,
+the one bit of the masks that no btree has, and schedules what it does
+for any btree it has no passes for: topology, allocations and the scan
+for btree nodes.
+
+The root that replay drops for its id is flagged the same way: the btree
+it was the root of is then empty, which wasn't on record. And it's
+dropped whatever's decided about the error: told not to fix it, replay
+went on with the id, past the end of the roots.
+
+The test opens images it makes: a new filesystem's, copied while it's
+in use, with its journal entries edited.
+
+Taken from winbcachefs commit ae7ec541e9b1,
+patches/0007-journal-validate-refuse-keys-of-a-btree-there-can-t-.patch.
+---
+ fs/init/recovery.rs    |  27 ++++--
+ fs/journal/validate.rs |  11 ++-
+ src/wrappers/fs.rs     | 200 +++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 231 insertions(+), 7 deletions(-)
+
+diff --git a/fs/init/recovery.rs b/fs/init/recovery.rs
+index 9c1a5a76ee45b9982bd351f7222de7908b2603e1..7ee706f0d790e93fcc656c043ffce7f933c7dc93 100644
+--- a/fs/init/recovery.rs
++++ b/fs/init/recovery.rs
+@@ -47,7 +47,7 @@ use crate::snapshots::subvolume::{self, SubvolInum};
+ use crate::sb::errors_format::SbErrorIds;
+ use crate::util::vstructs::Validated;
+ use crate::util::{alloc::Vec, os_str::{OsStr, OsStrExt}, Printbuf};
+-use crate::{btree_trans, fs_fatal_error, fsck_err_on, message, mustfix_fsck_err,
++use crate::{btree_trans, fs_fatal_error, fsck_err, fsck_err_on, message, mustfix_fsck_err,
+     mustfix_fsck_err_on, prt};
+ 
+ type Pass = RecoveryPass;
+@@ -136,13 +136,18 @@ fn lost_data_passes(btree: Btree) -> &'static [Pass] {
+ /// with its repairs scheduled and the errors they'll find, which the loss
+ /// explains, silenced. @msg is the report: unsuppressed if any of this was new,
+ /// so damage already reported doesn't print on every read of a bad node.
++///
++/// An id past the last a btree can have is itself damaged: keys were lost, but
++/// not known from which btree. That's flagged as btree BTREE_ID_NR_MAX, the bit
++/// no btree has.
+ pub fn btree_lost_data(fs: &Fs, msg: &mut Printbuf, btree: Btree) -> Result<(), BchError> {
+     let mut w = fs.sb_write();
+ 
+-    w.set_btrees_lost_data_ever(btree);
+-    if !fs.btree_lost_data(btree) {
++    let flag = Btree(btree.0.min(BTREE_ID_NR_MAX));
++    w.set_btrees_lost_data_ever(flag);
++    if !fs.btree_lost_data(flag) {
+         prt!(msg, "flagging btree {btree} lost data\n");
+-        w.set_btrees_lost_data(btree);
++        w.set_btrees_lost_data(flag);
+     }
+ 
+     /* The last error, as C's ?: chain kept it: every pass is scheduled */
+@@ -544,14 +549,24 @@ crate::recovery_pass!(journal_replay => journal_replay);
+ 
+ /* journal replay early: */
+ 
++fn btree_root_lost(fs: &Fs, btree: Btree) {
++    let mut msg = fs.log().msg();
++    /* printed only if btree_lost_data() did something: */
++    msg.set_suppressed(true);
++
++    prt!(&mut msg, "btree root dropped\n");
++    let _ = btree_lost_data(fs, &mut msg, btree);
++}
++
+ fn journal_replay_entry_early(fs: &Fs, entry: &JsetEntry) -> Result<(), BchError> {
+     match entry.typed() {
+         Ok(JsetEntryRef::btree_root(e)) => {
+             let Some(k) = e.start.iter().next() else { return Ok(()) };
+             let id = u32::from(entry.btree_id);
+ 
+-            if fsck_err_on!(fs, id >= BTREE_ID_NR_MAX, invalid_btree_id,
+-                            "invalid btree id {} (max {})", id, BTREE_ID_NR_MAX)? {
++            if id >= BTREE_ID_NR_MAX {
++                btree_root_lost(fs, Btree(id));
++                fsck_err!(fs, invalid_btree_id, "invalid btree id {} (max {})", id, BTREE_ID_NR_MAX)?;
+                 return Ok(());
+             }
+ 
+diff --git a/fs/journal/validate.rs b/fs/journal/validate.rs
+index 351ed4dcff8c379939c20304c7ca839afaa0aa27..b38e4bae31775dce7c2eb16c83251cf4ebee905e 100644
+--- a/fs/journal/validate.rs
++++ b/fs/journal/validate.rs
+@@ -7,7 +7,7 @@ use crate::btree::bkey::{bkey_val_to_text, bkey_validate, AnyKey, AnyKeySC, Bkey
+ use crate::btree::compat::bkey_compat;
+ use crate::errcode::{BchError, Errcode};
+ use crate::format::{jset_entry_btree_keys, jset_entry_btree_root, jset_entry_log_bkey,
+-    jset_entry_overwrite, jset_entry_write_buffer_keys, BTREE_MAX_DEPTH, Bkey, BkeyFormatBits,
++    jset_entry_overwrite, jset_entry_write_buffer_keys, BTREE_ID_NR_MAX, BTREE_MAX_DEPTH, Bkey, BkeyFormatBits,
+     Btree, DataType, FsUsageType, Jset, JsetEntry, JsetEntryBlacklist,
+     JsetEntryBlacklistV2, JsetEntryClock, JsetEntryDataUsage, JsetEntryDataUsageWhole,
+     JsetEntryDatetime, JsetEntryDevUsage, JsetEntryLog, JsetEntryPrioPtrs, JsetEntryRewind,
+@@ -243,6 +243,15 @@ fn journal_entry_btree_keys_validate(ctx: &Ctx<'_>, e: &mut [u8]) -> Result<(),
+     ctx.from.level = h.level;
+     ctx.from.btree = Btree(h.btree_id.into());
+ 
++    let id = u32::from(h.btree_id);
++    if journal_entry_err_on!(ctx, id >= BTREE_ID_NR_MAX && h.u64s() != 0, invalid_btree_id,
++                             "invalid btree id {} (max {})", id, BTREE_ID_NR_MAX) {
++        head_mut(e).set_u64s(0);
++        e[HEAD..].fill(0);
++        journal_key_lost(ctx.fs, &ctx.from);
++        return Ok(());
++    }
++
+     let mut at = HEAD;
+     while at < HEAD + head(e).u64s() * 8 {
+         if journal_validate_key(&ctx, e, at)? == Key::Deleted {
+diff --git a/src/wrappers/fs.rs b/src/wrappers/fs.rs
+index 7d8eb8776558d5c789c5d5d3f94e90e54cf8e953..0575afc47b97044b9e89482b423024a23799c595 100644
+--- a/src/wrappers/fs.rs
++++ b/src/wrappers/fs.rs
+@@ -126,3 +126,203 @@ impl FsExt for Fs {
+         Ok(inode)
+     }
+ }
++
++/// Damaged filesystems, opened as the tools open one to read it: an error, or
++/// what's left - never a panic. Each is an image file made here, and copied
++/// while it's in use: its journal is replayed.
++#[cfg(test)]
++mod tests {
++    use std::ops::Range;
++
++    use bcachefs_kernel::c;
++    use bcachefs_kernel::data::checksum::csum_vstruct;
++    use bcachefs_kernel::format::{Bkey, Btree, Jset, JsetEntry, JsetEntryType, MetadataVersion, Nonce, SbHead,
++        BTREE_ID_NR_MAX};
++    use bcachefs_kernel::posix::mode::S_IFREG;
++    use bcachefs_kernel::util::vstructs::{cast_plain, cast_plain_mut, Head, Unvalidated};
++
++    use super::*;
++    use crate::commands::format_util::{format, DevOpts, FormatOpts, SUPERBLOCK_SIZE_DEFAULT};
++    use crate::commands::opts::preset;
++
++    const SB_AT: usize = 4096;
++    const SECTOR: usize = 512;
++    const JSET_HEAD: usize = size_of::<Head<Jset>>();
++    const ENTRY_HEAD: usize = size_of::<Head<JsetEntry>>();
++
++    /// A file of its own, gone when it's dropped.
++    struct TempFile(PathBuf);
++
++    impl TempFile {
++        fn new(name: &str) -> Self {
++            Self(std::env::temp_dir().join(format!("bcachefs-{}-{name}", std::process::id())))
++        }
++    }
++
++    impl Drop for TempFile {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_file(&self.0);
++        }
++    }
++
++    /// Whether any of @image's superblocks is clean.
++    fn clean(image: &[u8]) -> bool {
++        let sb = |at: usize| cast_plain::<SbHead>(&image[at..]).unwrap();
++        let layout = &sb(SB_AT).layout;
++        layout.sb_offset[..layout.nr_superblocks.into()].iter().any(|s| sb(s.get() as usize * SECTOR).clean())
++    }
++
++    fn unclean_image(name: &str) -> Vec<u8> {
++        let file = TempFile::new(name);
++        std::fs::File::create(&file.0).unwrap().set_len(32 << 20).unwrap();
++
++        let mut dev = DevOpts::new(CString::new(file.0.as_os_str().as_bytes()).unwrap());
++        dev.open_no_blkid(c::BLK_OPEN_READ | c::BLK_OPEN_WRITE | c::BLK_OPEN_BUFFERED).unwrap();
++        let opts = FormatOpts {
++            version: MetadataVersion::CURRENT, superblock_size: SUPERBLOCK_SIZE_DEFAULT, ..Default::default()
++        };
++        format(&[], OptsGiven::default(), opts, &mut [dev]).unwrap();
++
++        let fs = Fs::open(std::slice::from_ref(&file.0), OptsGiven::default()).unwrap();
++        // once the btrees have all that's in the journal, a superblock is written clean
++        let image = (0..100).find_map(|i| {
++            fs.create(SubvolInum::ROOT, &mut InodeUnpacked::default(), OsStr::new(&i.to_string()),
++                      Owner::ROOT, S_IFREG | umode_t(0o644), dev_t::NONE).unwrap();
++            fs.journal_flush().unwrap();
++            Some(std::fs::read(&file.0).unwrap()).filter(|image| !clean(image) && has_roots(image))
++        }).expect("a superblock that isn't clean, and the roots written");
++        fs.exit().unwrap();
++        image
++    }
++
++    /// Where @image's journal entries are, oldest first.
++    fn jsets(image: &[u8]) -> Vec<Range<usize>> {
++        let magic = cast_plain::<SbHead>(&image[SB_AT..]).unwrap().jset_magic();
++        let mut found: Vec<_> = (0..image.len()).step_by(SECTOR)
++            .filter_map(|at| Some((at, Jset::<Unvalidated>::from_bytes(&image[at..]).ok()?)))
++            .filter(|(_, j)| j.magic.get() == magic)
++            .map(|(at, j)| (j.seq.get(), at..at + size_of_val(j)))
++            .collect();
++        found.sort_by_key(|(seq, _)| *seq);
++        found.into_iter().map(|(_, at)| at).collect()
++    }
++
++    /// @f on each of jset @j's entries: its header, and its payload.
++    fn each_entry(j: &mut [u8], mut f: impl FnMut(&mut Head<JsetEntry>, &mut [u8])) {
++        let mut rest = &mut j[JSET_HEAD..];
++        while !rest.is_empty() {
++            let (h, data) = rest.split_at_mut(ENTRY_HEAD);
++            let h = cast_plain_mut::<Head<JsetEntry>>(h).unwrap();
++            let (data, next) = data.split_at_mut(h.u64s() * 8);
++            f(h, data);
++            rest = next;
++        }
++    }
++
++    fn is_keys(h: &Head<JsetEntry>, btree: Btree) -> bool {
++        JsetEntryType(h.type_.into()) == JsetEntryType::btree_keys && Btree(h.btree_id.into()) == btree &&
++            h.u64s() != 0
++    }
++
++    fn is_root(h: &Head<JsetEntry>, btree: Btree) -> bool {
++        JsetEntryType(h.type_.into()) == JsetEntryType::btree_root && Btree(h.btree_id.into()) == btree
++    }
++
++    /// Whether the entry @image's journal is replayed up to has the roots that
++    /// the tests damage: a new btree has one once its node is written.
++    fn has_roots(image: &[u8]) -> bool {
++        let flush = |at: &Range<usize>| !Jset::<Unvalidated>::from_bytes(&image[at.clone()]).unwrap().no_flush();
++        let Some(at) = jsets(image).into_iter().rev().find(flush) else { return false };
++        let mut j = image[at].to_vec();
++        [Btree::inodes, Btree::dirents, Btree::alloc].iter().all(|&btree| {
++            let mut found = false;
++            each_entry(&mut j, |h, _| found |= is_root(h, btree) && h.u64s() != 0);
++            found
++        })
++    }
++
++    fn checksum(j: &mut [u8]) {
++        let j = Jset::<Unvalidated>::from_bytes_mut(j).unwrap();
++        j.csum = csum_vstruct(None, j.csum_type(), Nonce::default(), &*j);
++    }
++
++    fn open(name: &str, image: &[u8]) -> Result<OpenFs, BchError> {
++        let file = TempFile::new(name);
++        std::fs::write(&file.0, image).unwrap();
++        Fs::open(std::slice::from_ref(&file.0), preset::READ_OFFLINE)
++    }
++
++    /// @damage done to the newest journal entry it finds anything to do in -
++    /// it says whether it did - of those with a flush, as recovery ignores one
++    /// without; and any newer than that gone.
++    fn damage_newest(image: &mut [u8], mut damage: impl FnMut(&mut Head<JsetEntry>, &mut [u8]) -> bool) {
++        for at in jsets(image).into_iter().rev() {
++            let j = &mut image[at];
++            let mut damaged = false;
++            if !Jset::<Unvalidated>::from_bytes(j).unwrap().no_flush() {
++                each_entry(j, |h, data| damaged |= damage(h, data));
++            }
++            if damaged {
++                return checksum(j);
++            }
++            j.fill(0);
++        }
++        panic!("nothing to damage in the journal");
++    }
++
++    /// @damage done to keys of the alloc btree, which reading doesn't need,
++    /// and the filesystem opened.
++    fn open_alloc_keys_damaged(name: &str, damage: impl Fn(&mut Head<JsetEntry>, &mut [u8])) -> OpenFs {
++        let mut image = unclean_image(name);
++        damage_newest(&mut image, |h, data| {
++            let keys = is_keys(h, Btree::alloc);
++            if keys {
++                damage(h, data);
++            }
++            keys
++        });
++        open(name, &image).unwrap()
++    }
++
++    #[test]
++    fn unclean_image_opens() {
++        let fs = open_alloc_keys_damaged("undamaged", |_, _| {});
++        assert!((0..=u8::MAX.into()).all(|b| !fs.btree_lost_data(Btree(b))));
++    }
++
++    /// Keys of a btree there can't be are dropped, and that some btree lost
++    /// them is on record: whether or not they'd have been valid.
++    #[test]
++    fn journal_keys_of_no_btree() {
++        for id in [u8::MAX, 64, BTREE_ID_NR_MAX as u8] {
++            for valid in [false, true] {
++                let fs = open_alloc_keys_damaged("no-btree", |h, data| {
++                    h.btree_id = id;
++                    if !valid {
++                        cast_plain_mut::<Bkey>(data).unwrap().format_bits = Default::default();
++                    }
++                });
++                assert!(fs.btree_lost_data(Btree(BTREE_ID_NR_MAX)), "id {id} valid {valid}");
++                assert!(!fs.btree_lost_data(Btree::alloc), "id {id} valid {valid}");
++            }
++        }
++    }
++
++    /// And so is the root of one, though its key is valid.
++    #[test]
++    fn journal_root_of_no_btree() {
++        let image = unclean_image("root-of-no-btree");
++        for id in [u8::MAX, 64, BTREE_ID_NR_MAX as u8] {
++            let mut image = image.clone();
++            damage_newest(&mut image, |h, _| {
++                let root = is_root(h, Btree::dirents);
++                if root {
++                    h.btree_id = id;
++                }
++                root
++            });
++            let fs = open("root-of-no-btree", &image).unwrap();
++            assert!(fs.btree_lost_data(Btree(BTREE_ID_NR_MAX)), "id {id}");
++        }
++    }
++}

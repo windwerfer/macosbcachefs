@@ -3,6 +3,16 @@
 Only what ran, with command, machine and date.
 
 
+## The RCU under stress on Apple Silicon (2026-12-25)
+
+GitHub's computer, macOS 26.7.3, arm64, release build, `stress.yml` run 51782408692, the engine as at 947bc8c,
+`scripts/test-macos.sh --stress`:
+
+- **Without the memory fence** the test failed after 1.27 s: "a reader found a retired object". So it can see the mistake.
+- **As it is** it passed, 800 s.
+
+**Not proved:** the RCU's ordinary tests on a Mac.
+
 ## All test images, debug and release build, on Linux (2026-12-25)
 
 A cloud computer, Ubuntu 24.04, 4 processors, at b20c1fa:
@@ -136,6 +146,17 @@ In the Linux dev container, git 2.56.1, `scripts/import-reader.sh` in a scratch 
 - After `--name bcx` no `bcm` is left in `crates/`, rustfmt has no complaint, and the same merge works.
 
 **Not proved:** that a merged or renamed tree builds.
+
+## The fixes for damaged images (2026-12-25)
+
+In the Linux dev container, pin 66f0d49, `patches/0004` in its new form and `0015` to `0023`, taken from the siblings
+(origin in each patch):
+
+- **They apply:** 23 patches; a second `scripts/apply-patches.sh` says "already applied", and an export changes nothing.
+- **`scripts/build-linux.sh`** (2026-12-25, Rust 1.100.0): exit 0; errno 4, futex 8, engine library 169, `bcachefs` 69 (58
+  without these patches), documentation tests 7 passed. **`scripts/build-macos.sh`**: exit 0, compiled for both Macs.
+
+**Not proved:** these patches on a Mac, and the images of `scripts/images/` with them.
 
 ## The errno table (2026-12-24): built and run since, see above with the engine
 

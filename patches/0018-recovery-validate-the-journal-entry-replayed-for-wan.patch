@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 22 Dec 2026 13:45:36 +0100
+Subject: [PATCH] recovery: validate the journal entry replayed for want of a
+ flush
+
+journal_read() validates the entries it keeps, once it knows which: with
+no flush entry in the journal, none. Recovery then takes the newest entry
+there is, no longer ignored, and replayed its keys as they were read: its
+checksum not looked at, its entries not validated, though a replay's
+jset() is a Validated one from there on. With an accounting key in it
+that validation would have dropped, accounting_read's assertion that keys
+were validated panicked.
+
+Validate that entry as the ones journal_read() keeps are.
+
+Taken from winbcachefs commit ae7ec541e9b1,
+patches/0009-recovery-validate-the-journal-entry-replayed-for-wan.patch.
+---
+ fs/init/recovery.rs |  4 +++-
+ fs/journal/read.rs  | 37 +++++++++++++++++++++----------------
+ src/wrappers/fs.rs  | 27 +++++++++++++++++++++++++++
+ 3 files changed, 51 insertions(+), 17 deletions(-)
+
+diff --git a/fs/init/recovery.rs b/fs/init/recovery.rs
+index 7ee706f0d790e93fcc656c043ffce7f933c7dc93..fd1935c6a3d4728f6cd7dbe617a0d2affc16a4c1 100644
+--- a/fs/init/recovery.rs
++++ b/fs/init/recovery.rs
+@@ -28,7 +28,7 @@ use crate::init::passes::{self, run_explicit_sb, RecoveryPass, RecoveryPassStabl
+ use crate::journal::init::JournalStartInfo;
+ use crate::journal::journal::{JOURNAL_BUF_NR, JOURNAL_UNFLUSHED_MAX};
+ use crate::journal::read::{journal_pos_from_member_info_resume, journal_read,
+-    journal_reread_for_rewind};
++    journal_reread_for_rewind, validate_replay};
+ use crate::journal::sb as journal_sb;
+ use crate::journal::seq_blacklist::blacklist_entries_gc;
+ use crate::locking::{Alone, Guard, HoldsRef};
+@@ -783,6 +783,8 @@ fn recovery(fs: &Fs) -> Result<(), BchError> {
+                  * entry, set it here:
+                  */
+                 i.j.last_seq = i.j.seq;
++                /* ignored when the journal was read, so not validated then: */
++                validate_replay(fs, i)?;
+                 last_journal_entry = jk.all_replays_rev().next().map(|(_, j)| j);
+             }
+         }
+diff --git a/fs/journal/read.rs b/fs/journal/read.rs
+index 1b0cf00c1409e067e553e099b44ecd67c4b488fc..97ff08620ccf734d87c9c3f86918a234c33fc535 100644
+--- a/fs/journal/read.rs
++++ b/fs/journal/read.rs
+@@ -1468,28 +1468,33 @@ pub fn journal_read(fs: &Fs) -> Result<JournalStartInfo, BchError> {
+     Ok(info)
+ }
+ 
++/// Before replay @i is used, by whatever decided it's kept.
++pub(crate) fn validate_replay(fs: &Fs, i: &mut Replay) -> Result<(), BchError> {
++    /*
++     * Don't print checksum errors until we know we're going to use
++     * a given journal entry:
++     */
++    if i.ptrs().iter().any(|p| !p.csum_good) {
++        journal_print_checksum_error(fs, i);
++    }
++
++    let p = i.ptrs()[0];
++    let ca = fs.dev_get(p.dev.into());
++    match validate::jset_validate(fs, ca.as_deref(), i.j.as_bytes_mut(), p.sector, ValidateFlags::empty())? {
++        JsetCheck::Ok => Ok(()),
++        /* its last_seq was past its seq, and repaired: its entries still need validating */
++        JsetCheck::Bad => validate::jset_validate_entries(fs, i.j.as_bytes_mut(), ValidateFlags::empty()),
++        JsetCheck::None => unreachable!("a kept entry's magic was checked when it was read"),
++    }
++}
++
+ fn validate_kept(fs: &Fs, rewind_ranges: &mut Vec<JournalRewindRange>, entries: &mut JournalEntries, drop_before: u64)
+     -> Result<(), BchError>
+ {
+     for i in entries.slots_mut() {
+         let Some(i) = i.as_mut().filter(|i| !i.ignored()) else { continue };
+ 
+-        /*
+-         * Don't print checksum errors until we know we're going to use
+-         * a given journal entry:
+-         */
+-        if i.ptrs().iter().any(|p| !p.csum_good) {
+-            journal_print_checksum_error(fs, i);
+-        }
+-
+-        let p = i.ptrs()[0];
+-        let ca = fs.dev_get(p.dev.into());
+-        match validate::jset_validate(fs, ca.as_deref(), i.j.as_bytes_mut(), p.sector, ValidateFlags::empty())? {
+-            JsetCheck::Ok => {}
+-            /* its last_seq was past its seq, and repaired: its entries still need validating */
+-            JsetCheck::Bad => validate::jset_validate_entries(fs, i.j.as_bytes_mut(), ValidateFlags::empty())?,
+-            JsetCheck::None => unreachable!("a kept entry's magic was checked when it was read"),
+-        }
++        validate_replay(fs, i)?;
+ 
+         /*
+          * Rewind state only from the entries we replay: one kept for the
+diff --git a/src/wrappers/fs.rs b/src/wrappers/fs.rs
+index 355b94ec12fa830b984bb6eea5edb72e85fda05a..0611a407b0b703ffe2e319b10a9e7b87320113f4 100644
+--- a/src/wrappers/fs.rs
++++ b/src/wrappers/fs.rs
+@@ -134,6 +134,7 @@ impl FsExt for Fs {
+ mod tests {
+     use std::ops::Range;
+ 
++    use bcachefs_kernel::alloc::{accounting_format::{DiskAccountingPos, DiskAccountingPosRef}, replicas::replicas_acct};
+     use bcachefs_kernel::c;
+     use bcachefs_kernel::data::checksum::csum_vstruct;
+     use bcachefs_kernel::format::{Bkey, Btree, Jset, JsetEntry, JsetEntryType, MetadataVersion, Nonce, SbHead,
+@@ -335,4 +336,30 @@ mod tests {
+             data[..8].fill(0);
+         });
+     }
++
++    /// With no flush entry in the journal, the newest of the others is what's
++    /// replayed: its keys are checked as any other's.
++    #[test]
++    fn journal_no_flush_entry_validated() {
++        let mut image = unclean_image("no-flush");
++        damage_newest(&mut image, |h, data| {
++            if !is_keys(h, Btree::accounting) {
++                return false;
++            }
++            let k = cast_plain_mut::<Bkey>(data).unwrap();
++            let pos = DiskAccountingPos::from_bpos(k.p);
++            let Ok(DiskAccountingPosRef::replicas(r)) = pos.get() else { return false };
++            // nr_required more than any entry has devices
++            k.p = replicas_acct(r.data_type.get(), u8::MAX, &r.devs).to_bpos();
++            true
++        });
++        for at in jsets(&image) {
++            let j = &mut image[at];
++            Jset::<Unvalidated>::from_bytes_mut(j).unwrap().set_no_flush(true);
++            checksum(j);
++        }
++
++        let fs = open("no-flush", &image).unwrap();
++        assert!(fs.btree_lost_data(Btree::accounting));
++    }
+ }
