@@ -34,7 +34,8 @@ A cloud computer, Ubuntu 24.04, 4 processors, Rust 1.100.0, debug build, at 5cfd
 - **Unit tests** at 61361a3: `bcm` 150, `read_only` 2, `bcm-core` 21 passed; at 9914a81 86.38 % of the lines of `crates/`
   covered by them. `cargo audit` and `cargo deny` pass.
 
-**Not proved:** any image on a Mac; damage made for the checks of `trust.rs`.
+**Not proved** by this: damage made for the checks of `trust.rs`; any image on a Mac, which has run since
+([above](#real-images-on-macs-2026-12-25)).
 
 ## The reader's tests and the RCU stress test on Linux (2026-12-24)
 
@@ -64,10 +65,14 @@ GitHub's computers, `ci.yml` run 51669181983 at 0bc2e65, and 51669550224 (a test
   documentation tests 7.
 - This covers `patches/0001` to `0014`: the futex, clocks, RCU, start-up constructor, reads of image files, error numbers.
 
-**Not proved:** a raw disk, a passphrase at a terminal, reading a bcachefs image, macOS 15 on Apple Silicon (that job was
-cancelled), the RCU stress test.
-## The check on real images (2026-12-25): NOT YET RUN with `bcm`
-In the Linux dev container, Python 3.13.5:
+**Not proved:** a raw disk, a passphrase at a terminal, macOS 15 on Apple Silicon (that job was
+cancelled), the RCU stress test. Images have been read on Macs since ([above](#real-images-on-macs-2026-12-25)).
+
+## The tests of the check on real images (2026-12-25)
+
+What the check found with `bcm` is [above](#real-images-on-macs-2026-12-25). In the Linux dev container,
+Python 3.13.5:
+
 - **`scripts/images/test-check.sh`:** exit 0, 11 tests. A stand-in for `bcm` that tells the truth passes on 13 rows, with
   and without `--export`; each of 41 wrong answers and 17 wrong exports is found and named, and so are a hang, an
   output without end, and bundles that are damaged, incomplete or of another generator.
@@ -76,7 +81,8 @@ In the Linux dev container, Python 3.13.5:
   images were made by `winbcachefs`'s `bcachefs` and read by its reader `bcw`, built at our pin 66f0d49, so this shows that
   the check agrees with a right reader, and nothing about `bcm`. That reader's export fails it on the six readable rows
   tried, as it should: it sets no modes and writes no links.
-**Not proved:** `bundle.sh`, `check.sh` and `libblkid.sh`'s build have not run; Python 3.9 and macOS have not been tried.
+
+**Not proved** by this: Python 3.9. `bundle.sh` and `check.sh` have run since, on Linux and on Macs.
 
 ## Taking the sibling's changes to the reader (2026-12-24)
 
