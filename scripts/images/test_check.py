@@ -478,6 +478,48 @@ class Test(unittest.TestCase):
         unlisted = "".join(line for line in listing.splitlines(True) if " symlinks/long-target -> " not in line)
         self.assert_fails("symlinks/long-target: bcm does not list it", ask(refuses, unlisted))
 
+    def test_a_mounted_damaged_entry(self):
+        """Only a file that shows nothing of the damaged one and cannot be read passes; a file of this disk plays it."""
+        row, d, real = "damaged-dirent", os.path.join(self.dir, "mounted-damaged"), check.file_sha
+        os.makedirs(d)
+        tree, _ = rows.generate(rows.base_of(row), d)
+        ghost = os.path.join(tree, "mixed/ghost")
+        before = os.stat(os.path.dirname(ghost)).st_mtime_ns
+        with open(os.path.join(self.state, row + ".json"), encoding="utf-8") as f:
+            listing = json.load(f)["listing"]
+        listing = "".join(line for line in listing.splitlines(True) if not line.endswith(" lost+found\n"))
+
+        def stand_in(text="?", mode=0, mtime=0):
+            if os.path.exists(ghost):
+                os.remove(ghost)
+            self.write(ghost, text)
+            os.utime(ghost, (0, mtime))
+            os.chmod(ghost, mode)
+            os.utime(os.path.dirname(ghost), ns=(0, before))
+
+        def ask(code=check.errno.EIO):
+            def sha(path):
+                if path.endswith(b"/ghost") and code:
+                    raise OSError(code, "refused")
+                return "-" if path.endswith(b"/ghost") else real(path)
+
+            stdin = types.SimpleNamespace(buffer=io.BytesIO(listing.encode()))
+            with mock.patch.object(check.sys, "stdin", stdin), mock.patch.object(check, "file_sha", sha):
+                return run("mounted", self.bundle, row, tree)
+
+        self.assert_fails("mixed/ghost: no error, not EIO", ask())  # it vanished
+        stand_in()
+        code, out = ask()
+        self.assertEqual(code, 0, out)
+        self.assert_fails("mixed/ghost: EACCES, not EIO", ask(check.errno.EACCES))
+        self.assert_fails("mixed/ghost: not a stand-in: it cannot be looked at, or can be read", ask(None))
+        for wrong in ({"text": ""}, {"mode": 0o600}, {"mtime": 5}):
+            stand_in(**wrong)
+            self.assert_fails("mixed/ghost: not a stand-in: {", ask())
+        os.remove(ghost)
+        os.mkdir(ghost)
+        self.assert_fails("mixed/ghost: not a stand-in", ask())
+
     def test_output_has_a_limit(self):
         self.lie({"command": "subvolumes", "out": [r"\Z", "x" * 4096]})
         with mock.patch.object(check, "MAX_FILE", 1024):

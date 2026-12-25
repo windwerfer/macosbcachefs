@@ -113,6 +113,28 @@ noticed() {
   say "note: $2: exit code $status, its output $named $1"
 }
 
+# names ENTRY COMMAND: fails unless COMMAND succeeds and its output names ENTRY
+names() {
+  local status=0
+  within 60 /bin/bash -c "$2" > "$WORK/out" 2>&1 || status=$?
+  if [[ $status -eq 0 ]] && grep -qF "$1" "$WORK/out"; then
+    pass "$2 names $1"
+  else
+    fail "$2: exit code $status, and it has to succeed and name $1: $(tail -n 3 "$WORK/out")"
+  fi
+}
+
+# refuses ENTRY COMMAND: fails unless COMMAND ends with an error by itself and its output names ENTRY
+refuses() {
+  local status=0
+  within 60 /bin/bash -c "$2" > "$WORK/out" 2>&1 || status=$?
+  if [[ $status -ne 0 && $status -ne 124 ]] && grep -qF "$1" "$WORK/out"; then
+    pass "$2 ends with exit code $status and names $1: $(tail -n 1 "$WORK/out")"
+  else
+    fail "$2: exit code $status, and it has to fail and name $1: $(tail -n 3 "$WORK/out")"
+  fi
+}
+
 # calls BEFORE: how many calls of each kind macOS's client made since nfsstat wrote the file BEFORE
 calls() {
   nfsstat -c -3 -f JSON 2> /dev/null | "$PYTHON" -I -c 'import json, sys
@@ -314,10 +336,13 @@ for name in v1.40-plain names casefold symlinks snapshots damaged-dirent; do
       damaged-dirent)
         show ls -la "$AT/mixed"
         # Its entry `ghost` leads to nothing (docs/gaps.md, G46)
-        for way in "ls '$AT/mixed'" "ls -la '$AT/mixed'" "ls -f '$AT/mixed'" "find '$AT/mixed'" \
-          "cp -R '$AT/mixed' '$WORK/cp-mixed'" "ditto '$AT/mixed' '$WORK/ditto-mixed'" "tar -cf /dev/null -C '$AT' mixed"; do
-          noticed ghost "$way"
+        for way in "ls '$AT/mixed'" "ls -la '$AT/mixed'" "ls -f '$AT/mixed'" "find '$AT/mixed'"; do names ghost "$way"; done
+        # Of tar's messages only those of -v have the name (docs/pitfalls.md)
+        for way in "cat '$AT/mixed/ghost'" "cp -R '$AT/mixed' '$WORK/cp-mixed'" "ditto '$AT/mixed' '$WORK/ditto-mixed'" \
+          "tar -cvf /dev/null -C '$AT' mixed"; do
+          refuses ghost "$way"
         done
+        noticed ghost "tar -cf /dev/null -C '$AT' mixed"
         ;;
     esac
     [[ -z "$SERVER" ]] || stop "$name" "$code"

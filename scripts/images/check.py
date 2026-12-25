@@ -73,6 +73,8 @@ DAMAGED = {"dangling-subvol": b"keep", "subvol-loop": b"vol/x/back", "drop-subvo
            "damaged-dirent": b"mixed/ghost"}
 # A healthy entry that a mount lists and cannot give, and the error: macOS would cut the target (docs/pitfalls.md)
 NOT_MOUNTED = {"symlinks": (b"symlinks/long-target", "ENAMETOOLONG")}
+# What a mount shows of a damaged entry, whose opening fails (nfs.rs)
+STAND_IN = {"kind": "f", "perm": 0, "size": 1, "mtime": "0.000000000"}
 
 CATS = 40  # files of a row read by cat, evenly spread: each opens the image again
 LOCKED_CATS = 5  # of an encrypted row, where each open derives the key again
@@ -360,24 +362,28 @@ def exported(directory):
 
 
 def seen(directory):
-    """The tree at @directory as a manifest, without what gives an error, and those: path -> the error's name."""
-    top, entries, errors = os.fsencode(directory), {}, {}
+    """The tree at @directory as a manifest, without what gives an error, and those: path -> the error's name. Third,
+    of those that can be looked at but not read: path -> what is seen."""
+    top, entries, errors, unread = os.fsencode(directory), {}, {}, {}
 
     def failed(path, e):
         errors[os.path.relpath(path, top)] = errno.errorcode.get(e.errno, str(e.errno))
 
     for at, folders, files in os.walk(top, onerror=lambda e: failed(e.filename, e)):
         for path in (os.path.join(at, name) for name in folders + files):
+            entry = None
             try:
                 st = os.lstat(path)
                 kind = manifest.kind_of(st.st_mode)
-                entries[os.path.relpath(path, top)] = {
-                    "kind": kind, "perm": st.st_mode & 0o7777, "size": st.st_size if kind in "fl" else 0,
-                    "mtime": "%d.%09d" % divmod(st.st_mtime_ns, 10**9), "sha256": file_sha(path) if kind == "f" else "-",
-                    "target": os.readlink(path) if kind == "l" else None}
+                entry = {"kind": kind, "perm": st.st_mode & 0o7777, "size": st.st_size if kind in "fl" else 0,
+                         "mtime": "%d.%09d" % divmod(st.st_mtime_ns, 10**9)}
+                entries[os.path.relpath(path, top)] = dict(
+                    entry, sha256=file_sha(path) if kind == "f" else "-", target=os.readlink(path) if kind == "l" else None)
             except OSError as e:
                 failed(path, e)
-    return entries, errors
+                if entry:
+                    unread[os.path.relpath(path, top)] = entry
+    return entries, errors, unread
 
 
 def names(text, path):
@@ -745,7 +751,7 @@ def make_bundle(options):
 def mounted(options):
     """The tree at options.directory against the listing on stdin, with the content that the manifest says."""
     truth = Bundle(options.bundle, True).truth(options.row)
-    want, (got, errors) = copied(listed(sys.stdin.buffer.read())), seen(options.directory)
+    want, (got, errors, unread) = copied(listed(sys.stdin.buffer.read())), seen(options.directory)
     got, fields = copied(got), manifest.FIELDS
     if options.copy:  # cp and ditto treat modes, times and special files in their own ways
         fields = ("kind", "size", "sha256", "target")
@@ -759,6 +765,9 @@ def mounted(options):
                 got[path]["sha256"] = "-"
     wrong = []
     due = {DAMAGED[options.row]: "EIO"} if options.row in DAMAGED else {}
+    for path in due:
+        if unread.get(path) != STAND_IN:
+            wrong.append("%s: not a stand-in: %s" % (esc(path), unread.get(path, "it cannot be looked at, or can be read")))
     if options.row in NOT_MOUNTED and not options.copy:
         path, error = NOT_MOUNTED[options.row]
         due[path] = error
