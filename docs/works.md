@@ -3,6 +3,20 @@
 Only what ran, with command, machine and date.
 
 
+## The reader on real images (2026-12-25)
+
+A cloud computer, Ubuntu 24.04, 4 processors, Rust 1.100.0, debug build, at 5cfd4e8, images made there by the pinned
+`bcachefs-test-images` ([which](test-images.md)):
+
+- **`scripts/images/bundle.sh small --export`**: exit 0, 22 rows, 402 runs of `bcm` (380 without export), 167 s. Wrong
+  answers 0, crashes 0, hangs 0, changed images 0. Among the rows: compression, encryption, two devices, snapshots, a disk
+  not shut down cleanly, symlinks, 7 images to refuse and 4 damaged ones.
+- **`scripts/images/check.sh`** on that bundle, with export: exit 0, 22 rows, 402 runs, 126 s.
+- **Unit tests** at 61361a3: `bcm` 150, `read_only` 2, `bcm-core` 21 passed; at 9914a81 86.38 % of the lines of `crates/`
+  covered by them. `cargo audit` and `cargo deny` pass.
+
+**Not proved:** any image on a Mac; damage made for the checks of `trust.rs`.
+
 ## The reader's tests and the RCU stress test on Linux (2026-12-24)
 
 A cloud computer, Ubuntu 24.04, 4 processors, Rust 1.100.0:
