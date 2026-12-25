@@ -11,18 +11,18 @@ makes the rest EIO till there's a table for them.
 
 Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
 ---
- os/macos_user/sys.rs       | 165 +++++++++++++++++++++++++++++++++++++
- os/macos_user/sys_tests.rs |  71 ++++++++++++++++
- 2 files changed, 236 insertions(+)
+ os/macos_user/sys.rs       | 168 +++++++++++++++++++++++++++++++++++++
+ os/macos_user/sys_tests.rs |  92 ++++++++++++++++++++
+ 2 files changed, 260 insertions(+)
  create mode 100644 os/macos_user/sys.rs
  create mode 100644 os/macos_user/sys_tests.rs
 
 diff --git a/os/macos_user/sys.rs b/os/macos_user/sys.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4d01cded3e75ff01cbeb6055c86d09063867b02a
+index 0000000000000000000000000000000000000000..e1452d514c2265447cac53238bd2319248d12a38
 --- /dev/null
 +++ b/os/macos_user/sys.rs
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,168 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +//! The names linux_user/mod.rs's sys module gives the files reused from
@@ -125,12 +125,15 @@ index 0000000000000000000000000000000000000000..4d01cded3e75ff01cbeb6055c86d0906
 +/// Free is what's free or a cache of files: macOS leaves next to nothing
 +/// unused, which the shrinkers would take for a shortage that never ends. For
 +/// the same reason no swap is shown: it swaps before it has to.
++///
++/// Both counts are in the kernel's pages, vm.pagesize. hw.pagesize is the
++/// process's: 4K under Rosetta, where the kernel's are 16K.
 +pub fn sysinfo() -> SysInfo {
 +    let totalram = sysctl(c"hw.memsize").unwrap_or_else(|e| panic!("macos_user: sysctl hw.memsize: {e}"));
 +
 +    let available = || -> Result<u64, Error> {
 +        let pages = sysctl(c"vm.page_free_count")? + sysctl(c"vm.page_pageable_external_count")?;
-+        Ok(pages.saturating_mul(sysctl(c"hw.pagesize")?).min(totalram))
++        Ok(pages.saturating_mul(sysctl(c"vm.pagesize")?).min(totalram))
 +    };
 +    SysInfo {
 +        totalram,
@@ -190,10 +193,10 @@ index 0000000000000000000000000000000000000000..4d01cded3e75ff01cbeb6055c86d0906
 +mod tests;
 diff --git a/os/macos_user/sys_tests.rs b/os/macos_user/sys_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3f15af2b09df7f4786db137f0c715a0e0729a9a9
+index 0000000000000000000000000000000000000000..258c6dbf45dae27448b98337c16d8237aa323bee
 --- /dev/null
 +++ b/os/macos_user/sys_tests.rs
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,92 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +//! sys.rs, on a Mac: nothing here is any other system's.
@@ -243,7 +246,7 @@ index 0000000000000000000000000000000000000000..3f15af2b09df7f4786db137f0c715a0e
 +    // a Mac this runs on has 1 GiB at least, and every number is known
 +    assert!(info.totalram >= 1 << 30);
 +    assert!(info.freeram > 0 && info.freeram <= info.totalram);
-+    for name in [c"vm.page_free_count", c"vm.page_pageable_external_count", c"hw.pagesize"] {
++    for name in [c"vm.page_free_count", c"vm.page_pageable_external_count", c"vm.pagesize"] {
 +        assert!(sysctl(name).is_ok(), "{name:?}");
 +    }
 +    assert!(sysctl(c"no.such.name").is_err());
@@ -256,6 +259,27 @@ index 0000000000000000000000000000000000000000..3f15af2b09df7f4786db137f0c715a0e
 +        p.add(len - 1).write(1);
 +        assert_eq!(p.add(len - 1).read(), 1);
 +    }
++}
++
++/// vm_stat(1) has its numbers from host_statistics64(), and the kernel's page
++/// size from the commpage: neither is a sysctl.
++#[test]
++fn free_memory_is_what_vm_stat_says() {
++    let out = std::process::Command::new("/usr/bin/vm_stat").output().unwrap();
++    let text = String::from_utf8(out.stdout).unwrap();
++    let after = |what: &str| -> u64 {
++        let rest = text.split_once(what).unwrap_or_else(|| panic!("no {what:?} in {text}")).1.trim_start();
++        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
++        rest[..digits].parse().unwrap_or_else(|e| panic!("{what:?}: {e} in {text}"))
++    };
++
++    let page = after("page size of ");
++    assert_eq!(sysctl(c"vm.pagesize").unwrap(), page);
++
++    // it changes all the time, but not by half; the wrong page is a quarter
++    let theirs = (after("Pages free:") + after("File-backed pages:")) * page;
++    let ours = sysinfo().freeram;
++    assert!(ours > theirs / 2 && ours / 2 < theirs, "{ours} bytes, vm_stat says {theirs}");
 +}
 +
 +#[test]

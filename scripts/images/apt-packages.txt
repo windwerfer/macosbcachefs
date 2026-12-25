@@ -1,0 +1,7 @@
+autoconf
+automake
+autopoint
+bison
+flex
+gettext
+libtool

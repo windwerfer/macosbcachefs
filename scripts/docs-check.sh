@@ -37,7 +37,7 @@ limit() {
   [[ "$n" -le "$2" ]] || problem "$1 has $n lines, at most $2"
 }
 limit HANDOFF.md "$HANDOFF_MAX"
-for f in docs/architecture.md docs/agents/manager.md docs/agents/worker.md docs/contracts/*.md; do
+for f in docs/architecture.md docs/test-images.md docs/agents/manager.md docs/agents/worker.md docs/contracts/*.md; do
   limit "$f" "$DOC_MAX"
 done
 

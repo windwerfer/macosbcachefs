@@ -33,6 +33,8 @@ ADDRESSES=(
   http://security.ubuntu.com/ubuntu/dists/noble-security/Release
   # A release's file is on another host, which the answer leads to
   https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.x86_64.tar.xz
+  # A tag's archive is on a third one; the version is in scripts/images/libblkid.sh
+  https://codeload.github.com/util-linux/util-linux/tar.gz/refs/tags/v2.40.4
   https://static.rust-lang.org/rustup/release-stable.toml
   https://index.crates.io/config.json
   https://static.crates.io/crates/cfg-if/cfg-if-1.0.0.crate
@@ -44,10 +46,12 @@ for u in "${ADDRESSES[@]}"; do
   [[ "$answer" =~ ^(200|429)\  ]] || { h=${answer#*//}; blocked+=("${h%%/*} (${answer%% *})"); }
 done
 # Asked by git: a container's proxy can refuse a repository's web page and still serve git.
-upstream=$(sed -n 's/^url=//p' "$HERE/UPSTREAM")
-GIT_TERMINAL_PROMPT=0 timeout 60 git ls-remote -q "$upstream" HEAD > /dev/null 2>&1 || blocked+=("git: $upstream")
+mapfile -t pins < <(sed -n 's/^url=//p' "$HERE/UPSTREAM" "$HERE/TEST_IMAGES")
+for u in "${pins[@]}"; do
+  GIT_TERMINAL_PROMPT=0 timeout 60 git ls-remote -q "$u" HEAD > /dev/null 2>&1 || blocked+=("git: $u")
+done
 [[ ${#blocked[@]} -eq 0 ]] || fail "addresses blocked or not answering: ${blocked[*]}"
-say "all $((${#ADDRESSES[@]} + 1)) addresses answer"
+say "all $((${#ADDRESSES[@]} + ${#pins[@]})) addresses answer"
 
 # 2. The repository at COMMIT. docs-check.sh wants the hook on; apply-patches.sh wants an identity.
 export GIT_TERMINAL_PROMPT=0
@@ -63,8 +67,9 @@ git config core.hooksPath .githooks
 [[ -n "$(git config user.name || true)" ]] || git config user.name placeholder
 [[ -n "$(git config user.email || true)" ]] || git config user.email placeholder@example.invalid
 
-# 3. Packages: what the engine links and bindgen need, and what this and the other scripts unpack and parse with.
-mapfile -t packages < scripts/apt-packages.txt
+# 3. Packages: what the engine links and bindgen need, what libblkid is built with, and what this and the other
+# scripts unpack and parse with.
+mapfile -t packages < <(cat scripts/apt-packages.txt scripts/images/apt-packages.txt)
 missing=()
 for p in "${packages[@]}" python3 xz-utils; do
   [[ "$(dpkg-query -W -f='${db:Status-Status}' "$p" 2> /dev/null || true)" = installed ]] || missing+=("$p")
@@ -91,15 +96,24 @@ t = tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]
 print(t["channel"], ",".join(t["components"]), ",".join(t["targets"]))')
 rustup -q toolchain install "$rust" --no-self-update --profile minimal -c "$components" -t "$targets"
 
-# 5. The patched engine and the sources of its dependencies.
+# 5. The patched engine and the sources of its dependencies and the reader's.
 scripts/apply-patches.sh
-cd bcachefs-tools
-cargo fetch --locked --quiet
+for workspace in bcachefs-tools crates; do
+  # From inside: the .cargo/ there counts
+  cd "$REPO/$workspace"
+  cargo fetch --locked --quiet
+done
 
-# 6. The summary, from the folder the builds run in.
+# 6. The test images: their generator, and a libblkid that `bcachefs format` accepts.
+cd "$REPO"
+scripts/images/fetch.sh
+blkid=$(scripts/images/libblkid.sh)
+
+# 7. The summary, from the folder the builds run in.
 [[ "$(rustc -V)" = "rustc $rust "* ]] || fail "the builds would use $(rustc -V), not $rust: is RUSTUP_TOOLCHAIN set?"
 "$REPO/scripts/heavy.sh" true
 say "$(rustup -V 2> /dev/null), $(rustc -V), $(cargo -V)"
 say "$(cc --version | head -n 1), $(git --version), liburcu $(pkg-config --modversion liburcu), blkid $(pkg-config --modversion blkid)"
+say "for the test images: libblkid ${blkid:-of the system}"
 say "$(nproc) processors, $(free -h | awk '/^Mem:/ { print $2 }') memory, $(df -h --output=avail /var/tmp | tail -n 1 | tr -d ' ') free in /var/tmp"
 say "ready: $(git -C "$REPO" rev-parse HEAD) in $REPO; for cargo and the build scripts: export PATH=$(dirname "$(command -v cargo)"):\$PATH"

@@ -16,7 +16,13 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
   are private. The calls are linked directly, so an older macOS should refuse to start the program.
 - **A raw disk takes only whole blocks of its own**, and the engine reads single 512-byte sectors. `source.rs`
   reads a disk through a buffer of whole blocks; do not bypass it.
-- **Opening a named pipe waits for its other end.** Look at what a path is before opening it.
+- **Opening a named pipe waits for its other end,** and a serial `/dev/tty.*` for a carrier. Look at what a path is
+  before opening it, and open with `O_NONBLOCK`: another file can take its place in between. The flag is harmless on
+  a disk, whose driver ignores it, but `fcntl(F_SETFL)` fails there with `ENOTTY` (from Apple's sources, not tried).
+- **`hw.pagesize` is the process's page size, not the kernel's:** 4 KiB under Rosetta, where the kernel counts pages of
+  16 KiB. The page counts of `sysctl` go with `vm.pagesize`.
+- **`backtrace::resolve()` looks up the byte before the address it is given,** and a symbol's `addr()` is the address
+  looked up, not where the function starts. `stacktrace.rs` adds the byte and asks `dladdr` for the start.
 - **`shim_bindings.rs` is written by hand.** After moving the pin, compare it with what bindgen makes on Linux.
 - **Without a passphrase the open of an encrypted image waits for one.** Read the superblock first and refuse, or
   pass the passphrase.
@@ -26,6 +32,23 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
 - **Git run in a damaged `bcachefs-tools/` acts on this repository**, because git looks for a repository in
   the parent folders. Scripts source `scripts/lib.sh`, which stops that; by hand, check
   `git -C bcachefs-tools rev-parse --show-toplevel`.
+
+## Writing files on macOS
+
+- **On a disk that ignores case a link can stand where a directory is wanted:** with `A -> /elsewhere` and `a/` in one image,
+  a writer that goes by whole paths writes to `/elsewhere`. Open each directory from the one above it without
+  following links, and make links last. `host.rs` does both; make nothing on the host past it.
+- **A name's limit is not 255 bytes everywhere:** APFS took 200 times `é`, 400 bytes. A test that needs a name no system
+  takes uses more than 255 characters.
+- **How much space a hole takes is up to the file system:** a test of allocated blocks passed on Linux and failed on macOS 26
+  on Apple Silicon. Test that the zeroes were not written, not what `st_blocks` says.
+- **A program may have only 256 files open by default,** so tests that hold many directories open can fail each other.
+## Test images
+- **`bcachefs format` refuses a libblkid older than 2.40.1**, when it runs, not when it is built; Ubuntu 24.04 has
+  2.39.3. Nothing else needs the newer one. `scripts/images/libblkid.sh` builds it where it is missing, and only
+  the generator runs with it.
+- **The row `unclean` depends on the computer's speed:** the generator kills a format after 0.4 seconds, and
+  fails if that had already finished. Record it; a faster computer needs a change in `bcachefs-test-images`.
 
 ## Testing on Macs
 

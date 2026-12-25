@@ -4,3 +4,6 @@ target/
 *.img
 *.img.gz
 .DS_Store
+/clippy-report.json
+/lcov.info
+__pycache__/

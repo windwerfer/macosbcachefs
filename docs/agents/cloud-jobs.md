@@ -15,9 +15,13 @@ Push a new `test/` branch before the same commits go to a `cloud/` branch: a new
 already counts as one that changes no file, and nothing starts (seen 2026-12-24).
 
 - the quick checks (`scripts/check-all.sh`);
-- the engine on Linux with upstream's tests (`scripts/build-linux.sh`);
-- the engine's tests on macOS 15 and 26, Apple Silicon and Intel each, linked with Apple's linker
-  (`scripts/test-macos.sh`). These are the only machines with Apple Silicon we have.
+- the engine on Linux with upstream's tests (`scripts/build-linux.sh`); the same job makes the
+  [test images](../test-images.md) once (`scripts/images/bundle.sh small --export`) and hands them on, kept for a day;
+- the reader's unit tests on Linux, and the reader compiled for both Macs (`scripts/test-reader.sh`);
+- the engine's and the reader's tests on macOS 15 and 26, Apple Silicon and Intel each, linked with Apple's linker
+  (`scripts/test-macos.sh`), then the `bcm` built there on the test images (`scripts/images/check.sh BUNDLE --export`). These
+  are the only machines with Apple Silicon we have. They wait for the Linux job. Without images a Mac job fails, but its own
+  tests have run by then.
 
 A macOS test program that takes longer than its limit is stopped. The log then names the test and, where `sample`
 works, shows the stacks of its threads. A failed test is a failed job: record it, do not rerun it until it passes.
@@ -33,12 +37,14 @@ New or wiped, as root in the container (Ubuntu 24.04, x86_64), with this reposit
 
 COMMIT is the full sha, already on GitHub. The script refuses to run anywhere else. It tries every address it needs
 and names the blocked ones: tell the owner, who can allow them; never work around a block. Then it checks out
-COMMIT, installs the packages and the pinned Rust, builds the engine clone and prints the versions. It can be run again.
+COMMIT, installs the packages and the pinned Rust, builds the engine clone, gets the generator
+of the [test images](../test-images.md), builds the libblkid it needs, and prints the versions. It can be run again.
 
 If the patches or the pin differ between two commits, `apply-patches.sh` stops it: look for work worth keeping in
 `bcachefs-tools/` there, remove that folder, run it again.
 
-Its last line gives the `PATH` for later jobs. `scripts/build-macos.sh` and `scripts/build-linux.sh` run there as they are.
+Its last line gives the `PATH` for later jobs. `scripts/build-macos.sh`, `scripts/build-linux.sh`,
+`scripts/test-reader.sh`, `scripts/check-all.sh` and those in `scripts/images/` run there as they are.
 
 ## Giving it a job
 

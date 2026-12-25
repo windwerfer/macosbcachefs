@@ -1,7 +1,7 @@
 # Architecture
 
-What exists today: `os/macos_user`, which compiles for both Mac architectures and has not run on a Mac
-([works](works.md)). The front ends are still a plan.
+What exists today: `os/macos_user`, whose tests ran on Intel and Apple Silicon Macs; what they did not cover is in
+[works](works.md); and the command-line reader `bcm`, winbcachefs's but for the writer of `export`. The mount is a plan.
 
 ```text
 front ends (command line, later the mount)  ->  fs/ (engine)  ->  crate::os  ->  os/macos_user  ->  macOS
@@ -12,6 +12,13 @@ front ends (command line, later the mount)  ->  fs/ (engine)  ->  crate::os  -> 
 - **`os/macos_user/`** holds everything macOS-specific below the engine. The engine never learns about
   macOS.
 - **Front ends** live in `crates/`. Names, attributes and everything a Mac user sees are their job.
+- **`crates/`** is one workspace: `bcm`, the reader, and `bcm-core`, its logic that needs no filesystem. They began as
+  a copy of winbcachefs's `bcw`. `crates/ORIGIN` pairs the files, and `scripts/import-reader.sh COMMIT` merges the
+  sibling's later changes: so keep its file names and the order of functions, and put code for macOS in new files.
+  `scripts/import-reader.sh --name NAME` renames the program.
+- **`crates/bcm/src/host.rs`** makes every change `export` makes on the host: by a single name in an open directory, never
+  through a link and never over something that is there. It has nothing that only a Mac has, so Linux tests it.
+  `export.rs` decides what is written; links come last, then the directories' modes and times.
 - The Linux build of the same engine is the reference: same image, same result.
 
 ## The OS layer, module by module
@@ -34,13 +41,17 @@ with the origin recorded; after that the copies are ours and move on their own
 | Block device | `blkdev.rs` opens and answers bios; `source.rs` reads the image file or raw disk and decides which bios are taken | modelled on patch 0010 |
 | Stack traces | `stacktrace.rs`: the thread's own only ([G7](gaps.md)) | new, small |
 | Module start-up | `module.rs`: a constructor in `__DATA,__mod_init_func,mod_init_funcs` | modelled on patch 0012 |
-| Passphrase prompt | `prompt.rs`: a terminal with echo off, a pipe or a file | modelled on patch 0013 |
+| Passphrase prompt | `prompt.rs`: a terminal with echo off, which Ctrl-C leaves as it was, a pipe or a file | modelled on patch 0013 |
 
-`portable.rs` brings `source.rs`, `compress.rs` and the RCU into Linux's test build, and the futex crate's
-tests run there over Linux's futex; the errno crate's tests check the error table. So `scripts/build-linux.sh`
-tests those parts. The rest has tests that can run only on a Mac.
+`portable.rs` brings `source.rs`, `compress.rs`, `prompt.rs` and the RCU into Linux's test build, and the futex
+crate's tests run there over Linux's futex; the errno crate's tests check the error table. So
+`scripts/build-linux.sh` tests those parts. `blkdev.rs`, `sys.rs`, `stacktrace.rs` and `module.rs` have tests that
+can run only on a Mac. `keyring.rs` has none: it holds no logic, every request for a key fails.
 
-Outside `os/macos_user` the port changes thirteen upstream files by a few lines each, only to select it:
+Outside `os/macos_user` the port changes 21 upstream files. Eight are changed by patches 0001 to 0004, for every
+system: `fs/journal/read.rs` and `fs/sb/io.rs` are fixes, and `kernel.rs`, `mod.rs`, `percpu.rs`, `sched.rs`,
+`shrinker.rs` and `spinlock.rs` in `os/linux_user/` let its files be reused. Thirteen are changed by a few lines each,
+only to select the port:
 `Cargo.lock`, `errno/Cargo.toml`, `errno/lib.rs`, `fs/Cargo.toml`, `fs/errcode.rs`, `fs/mod.rs`, `fs/posix/dev.rs`,
 `fs/util/mod.rs`, `fs/util/prompt.rs`, `futex/lib.rs`, `futex/user.rs`, `os/linux_user/shim/build.rs`,
 `os/linux_user/workqueue.rs`.

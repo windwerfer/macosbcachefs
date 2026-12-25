@@ -1,8 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Runs shellcheck, with its optional require-double-brackets, on every shell file of this repository, and
-# actionlint on the GitHub workflows. The binaries (development tools, never shipped) are downloaded once, at
-# pinned checksums. There is no Rust code yet; when there is, this fails until it runs rustfmt and clippy.
+# Runs shellcheck, with its optional require-double-brackets, on every shell file of this repository, actionlint
+# on the GitHub workflows, and rustfmt and clippy on crates/. The first two binaries (development tools, never
+# shipped) are downloaded once, at pinned checksums. clippy compiles the engine in bcachefs-tools/, so it waits
+# for the lock of heavy jobs.
 # usage: scripts/lint.sh
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -31,6 +32,12 @@ echo "lint: ok: shellcheck $SHELLCHECK_VERSION on ${#files[@]} files"
 "$OUT/toolchain/actionlint-$ACTIONLINT_VERSION/actionlint" -shellcheck "$SHELLCHECK"
 echo "lint: ok: actionlint $ACTIONLINT_VERSION on .github/workflows"
 
-rust=$(git ls-files --cached --others --exclude-standard -- '*.rs' '*Cargo.toml')
-[[ -z "$rust" ]] || die "there is Rust code now: add rustfmt and clippy to this script"
-echo "lint: there is no Rust code yet: rustfmt and clippy were not run"
+mapfile -t rust < <(git ls-files --cached --others --exclude-standard -- 'crates/*.rs')
+rustfmt --check "${rust[@]}"
+echo "lint: ok: rustfmt on ${#rust[@]} files"
+
+[[ -f "$ENGINE/Cargo.toml" ]] || die "clippy needs the engine in $ENGINE; run scripts/apply-patches.sh"
+cd "$ROOT/crates"
+CARGO_TARGET_DIR=$OUT/target-reader "$ROOT/scripts/heavy.sh" \
+  cargo clippy --locked --workspace --all-targets -- -D warnings
+echo "lint: ok: clippy on crates/"

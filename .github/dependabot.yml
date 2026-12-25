@@ -1,0 +1,11 @@
+# Keeps the pinned GitHub Actions current. The crates' versions follow the engine's lockfile, so they move with the
+# upstream pin; quality.yml looks for known vulnerabilities in them every week.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories: [/, '/.github/actions/*']
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ['*']

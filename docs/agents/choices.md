@@ -2,6 +2,43 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: The test images are made in CI's Linux engine job, which has the engine built already, and the Macs check them
+  with the `bcm` that `test-macos.sh` built. All rows run on every Mac until a run shows that the time matters.
+- 2026-12-25: What a Mac's volume does is written down by hand and tried, not found out and accepted: a wrong guess fails.
+- 2026-12-25: `bcm version` gets its commit from the build scripts (`name_commit` in `scripts/lib.sh`). There is no
+  `build.rs` that asks git: a build by hand says "commit unknown", which is true enough.
+- 2026-12-25: At the passphrase prompt Ctrl-C and Ctrl-\ end the line instead of sending their signal; `prompt.rs` turns
+  the echo back on and then sends it itself. A signal handler would have been the whole process's.
+- 2026-12-25: `O_NONBLOCK` stays set on an open disk: its driver ignores the flag, and clearing it returns an error.
+- 2026-12-25: A folder whose own inode lies in a damaged node gets its mode and time all the same, and is named as not
+  verified: leaving them out would also lose those of many sound folders.
+- 2026-12-25: An entry and its inode that disagree on the kind are damage like a wrong entry, by the rule of the engine's
+  `__check_dirent_target()`; an entry for a subvolume also has to lead to a folder.
+- 2026-12-24: `bcm export` keeps at most 32 directories open and opens the others again from the top; macOS allows 256 files.
+- 2026-12-24: Whether two names of an image are one in the target is not computed: when a create says "exists", device and
+  inode tell whether this export made what is there. So the rules of each file system are its own business.
+- 2026-12-24: A link's target is one more thing a target can refuse; it counts as a refused name, exit code 7.
+- 2026-12-24: An image argument that is the path of something is taken whole, also with a `:` in it; only else is it a list.
+- 2026-12-24: An entry of a directory is right only if its inode names it back (`trust.rs`), by the rules of the engine's
+  own fsck in `fs/posix/`: `check_inode_dirent_inode()`, `check_dirent_inode_dirent()`, `__check_dirent_target()`. A file
+  with several names remembers one: another is right if the remembered one leads to the same inode. `list` and `cat`
+  refuse what a wrong entry leads to; `export` takes a folder's contents by its right entry, and by a wrong one only as
+  not verified.
+- 2026-12-24: A file with an unfinished truncate, insert or collapse in the `logged_ops` btree counts as damaged; an
+  operation that only has to be forgotten does not. That btree matters for all files if the filesystem was not shut
+  down cleanly. At most 65536 such files are kept; past that no other is verified.
+- 2026-12-24: A symlink's target is an error if it is empty, shorter than its inode says, or holds a NUL. A single NUL
+  that ends it is accepted and left out: a lost extent reads as zeroes throughout, so none hides behind that one.
+- 2026-12-24: A folder with something against its entry is exported without its mode and time, as the user's alone: its
+  inode may be another folder's. A special file with a wrong entry is an error, not only one of a kind left out.
+- 2026-12-24: A read of a disk that failed since the open is damage (exit 6), also if another copy was good. What the
+  superblock on the disk counted before is history.
+- 2026-12-25: For the test images Ubuntu's libblkid is replaced by a pinned one built from source, as `androidbcachefs`
+  does. `format --force` would skip the version check too, but it is an option for wiping, and the generator does not pass it.
+- 2026-12-25: The image check hashes every image after every single run of `bcm`, so a write is pinned to its command.
+- 2026-12-24: The reader is called `bcm` for now, after `winbcachefs`'s `bcw`; `scripts/import-reader.sh --name` changes it.
+- 2026-12-24: `crates/` is one workspace with one lockfile, at the engine's versions. clippy is in `lint.sh`, so the quick
+  checks need the engine clone.
 - 2026-12-25: `heavy.sh` kills a process that uses more than 6 GiB of memory of its own, so that the computer stays usable.
   Not `ulimit -d`: it counts what is reserved, and the engine reserves 256 MiB for each thread, so `bcachefs format` died.
 - 2026-12-24: The Mac tests run one at a time under a time limit, so that a hang or a crash has a name; Linux runs them

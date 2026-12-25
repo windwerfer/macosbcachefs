@@ -3,6 +3,54 @@
 Only what ran, with command, machine and date.
 
 
+## Real images on Macs (2026-12-25)
+
+GitHub's computers, `ci.yml` run 51692872543 at 2e8e135, **macOS 15.8.3 on Intel and macOS 26.7.3 on Apple Silicon**, debug
+builds, the same on both:
+
+- **`scripts/images/check.sh`** with export, on the images made on Linux in the same run: exit 0, 22 rows, 409 runs of `bcm`;
+  wrong answers 0, crashes 0, hangs 0, changed images 0. 139 s on Intel, 77 s on Apple Silicon.
+- **`scripts/test-macos.sh`**: exit 0; errno 5, futex 8, engine library 171, `bcm` 150, `read_only` 2, `bcm-core` 21.
+- **Their APFS volumes:** a name that is not UTF-8 is refused with EILSEQ, a link target of 4095 bytes with ENAMETOOLONG;
+  `README` and `Readme` are one name, and so are the composed and the decomposed spelling of a letter.
+
+## The reader's tests, with the macOS writer, on real Macs (2026-12-25)
+
+GitHub's computers, `ci.yml` run 51689201194 at 5cfd4e8, debug builds linked with Apple's linker, `scripts/test-macos.sh`:
+
+- **macOS 15.8.3, Intel, and macOS 26.7.3, Apple Silicon:** exit 0 on both; errno 5, futex 8, engine library 158, `bcm`
+  150, `read_only` 2, `bcm-core` 21 passed, none failed or ignored. The tests of the writer wrote to the Macs' own disks.
+- The same run on Linux: `scripts/build-linux.sh`, `scripts/test-reader.sh` and `scripts/check-all.sh` passed.
+
+## The reader on real images (2026-12-25)
+
+A cloud computer, Ubuntu 24.04, 4 processors, Rust 1.100.0, debug build, at 5cfd4e8, images made there by the pinned
+`bcachefs-test-images` ([which](test-images.md)):
+
+- **`scripts/images/bundle.sh small --export`**: exit 0, 22 rows, 402 runs of `bcm` (380 without export), 167 s. Wrong
+  answers 0, crashes 0, hangs 0, changed images 0. Among the rows: compression, encryption, two devices, snapshots, a disk
+  not shut down cleanly, symlinks, 7 images to refuse and 4 damaged ones.
+- **`scripts/images/check.sh`** on that bundle, with export: exit 0, 22 rows, 402 runs, 126 s.
+- **Unit tests** at 61361a3: `bcm` 150, `read_only` 2, `bcm-core` 21 passed; at 9914a81 86.38 % of the lines of `crates/`
+  covered by them. `cargo audit` and `cargo deny` pass.
+
+**Not proved:** any image on a Mac; damage made for the checks of `trust.rs`.
+
+## The reader's tests and the RCU stress test on Linux (2026-12-24)
+
+A cloud computer, Ubuntu 24.04, 4 processors, Rust 1.100.0:
+
+- **RCU stress test** (`urcu_tests::stress`) at 0bc2e65: passed, 800 s each as a debug and as a `--release` build.
+- **`scripts/test-reader.sh`** at 6af084a (since rebased, same `crates/` but for two libraries): exit 0; `bcm` 107 tests
+  passed, `read_only` 2, `bcm-core` 25; compiled for both Macs. `scripts/check-all.sh` with rustfmt and clippy: exit 0.
+- **`scripts/sonar-reports.sh`**: exit 0, 85.41 % of the lines of `crates/` covered, no clippy finding there. Lowest:
+  `engine.rs` 19.59 %, `origin.rs` 31.25 %, `unlock.rs` 36.54 %; they need disk images.
+- **`cargo deny`**: licences, bans and sources passed. It and `cargo audit` refused `ctutils` 0.4.2 and `rustix` 1.1.4;
+  both were updated since, not checked again yet.
+
+**On Macs** (GitHub, run 51669550224, older reader): 105 of 107 and, on Apple Silicon, 24 of 25 passed. One failure was a
+test's path and is fixed; a name that APFS accepts and holes in files belong to the new writer.
+
 ## The macOS layer runs on real Macs (2026-12-24)
 
 GitHub's computers, `ci.yml` run 51669181983 at 0bc2e65, and 51669550224 (a test branch with the same `patches/`), Rust
@@ -18,6 +66,29 @@ GitHub's computers, `ci.yml` run 51669181983 at 0bc2e65, and 51669550224 (a test
 
 **Not proved:** a raw disk, a passphrase at a terminal, reading a bcachefs image, macOS 15 on Apple Silicon (that job was
 cancelled), the RCU stress test.
+## The check on real images (2026-12-25): NOT YET RUN with `bcm`
+In the Linux dev container, Python 3.13.5:
+- **`scripts/images/test-check.sh`:** exit 0, 11 tests. A stand-in for `bcm` that tells the truth passes on 13 rows, with
+  and without `--export`; each of 41 wrong answers and 17 wrong exports is found and named, and so are a hang, an
+  output without end, and bundles that are damaged, incomplete or of another generator.
+  Later the same day 15 tests, exit 0: also a check left out, and each wrong guess about a Mac's volume.
+- **`check.py check-bundle` on the 22 rows of the small bundle:** exit 0, 384 runs, every image unchanged after each. The
+  images were made by `winbcachefs`'s `bcachefs` and read by its reader `bcw`, built at our pin 66f0d49, so this shows that
+  the check agrees with a right reader, and nothing about `bcm`. That reader's export fails it on the six readable rows
+  tried, as it should: it sets no modes and writes no links.
+**Not proved:** `bundle.sh`, `check.sh` and `libblkid.sh`'s build have not run; Python 3.9 and macOS have not been tried.
+
+## Taking the sibling's changes to the reader (2026-12-24)
+
+In the Linux dev container, git 2.56.1, `scripts/import-reader.sh` in a scratch clone, from `winbcachefs` d3ee0f7:
+
+- To a later commit on a branch, with `--any-branch`: both changed files merged without a conflict, exit 0;
+  without the option refused, exit 1.
+- With a line of ours changed in the same place: one conflict, marked and named, the other file merged, exit 1.
+- To a commit with a new file: refused with nothing changed; done once `crates/ORIGIN` names the file.
+- After `--name bcx` no `bcm` is left in `crates/`, rustfmt has no complaint, and the same merge works.
+
+**Not proved:** that a merged or renamed tree builds.
 
 ## The fixes for damaged images (2026-12-24): NOT YET BUILT
 

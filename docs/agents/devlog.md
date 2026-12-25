@@ -21,3 +21,18 @@ One short entry per finished piece of work, append-only, oldest first.
   build checks against `libc` (`patches/0014`, [G2](../gaps.md)); what was built is in [works](../works.md).
 - 2026-12-24, foundation: GitHub workflow, `scripts/test-macos.sh`, `scripts/cloud-setup.sh` ([cloud jobs](cloud-jobs.md)).
   The set-up was tried in an Ubuntu 24.04 folder; nothing has run on GitHub or a Mac yet.
+- 2026-12-24, goal 2: `winbcachefs`'s reader imported as `bcm`, with a script that merges later changes, lints,
+  `scripts/test-reader.sh` and CI jobs.
+- 2026-12-24, goal 2: `bcm export` has a writer of its own that also works on macOS: below open directories, links, modes,
+  times, and names the target refuses left out alone ([G10](../gaps.md), [G14](../gaps.md)). Not built or run yet.
+- 2026-12-24, goal 2: the reader checks each entry against its inode, files with a change that was cut off, the targets
+  of symlinks and failed reads of a disk ([choices](choices.md), [G15](../gaps.md)). Not compiled or run yet.
+- 2026-12-25, goal 2: `scripts/images/`: bundles of real test images made on Linux, `bcm` checked on them there and on any
+  other computer ([test images](../test-images.md)), and tests of the check itself. No bundle was made with our engine yet.
+- 2026-12-25, goal 2: `ci.yml` makes the test images once on Linux and checks `bcm` on them on the Macs; `bcm version` names its
+  commit; the image check notices a check that was left out. Written, not yet run on GitHub.
+- 2026-12-25, goal 1: the points of a review of `os/macos_user` fixed: tests for the prompt, the stack traces and the
+  start-up, an open that never waits, free memory in the kernel's pages, Ctrl-C at the prompt; two wrong look-ups of
+  symbols found on the way ([G19, G20](../gaps.md)). Not compiled or run yet.
+- 2026-12-25, goal 1: the futex test `turns_lose_no_wake` hung once on Linux: it read its word twice a round, and could wait on
+  the last turn after it was taken. It reads once now; `build-linux.sh` and `test-reader.sh` limit each test program's time.

@@ -24,35 +24,70 @@ jobs:
   checks:
     name: Quick checks (check-all.sh)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # docs-check.sh reads every commit message
+      # clippy compiles the engine
+      - uses: ./.github/actions/engine
+        with:
+          target-dir: target-reader
+          workspace: crates
       - run: scripts/check-all.sh
 
   linux:
-    name: Engine on Linux, build and upstream's tests
+    name: Engine on Linux, upstream's tests, and the test images
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install packages
-        run: |
-          sudo apt-get update
-          xargs -a scripts/apt-packages.txt sudo apt-get install -y --no-install-recommends
       - uses: ./.github/actions/engine
         with:
           target-dir: target-linux
+          second-target-dir: target-reader
+          packages: scripts/apt-packages.txt scripts/images/apt-packages.txt
       - run: scripts/build-linux.sh
+      # Here, as it needs the engine that was just built. The images are made only once in a run. A failed test of
+      # upstream's does not keep them from the Macs.
+      - name: Make the test images and check bcm on them
+        id: images
+        if: ${{ !cancelled() }}
+        run: scripts/images/bundle.sh small --export
+      - name: Hand the images on to the Macs
+        if: ${{ !cancelled() && steps.images.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-images
+          path: /var/tmp/macbcachefs/images-small/bundle
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0 # packed already
+          overwrite: true # of an earlier attempt of this run
+
+  reader:
+    name: Reader on Linux, tests, and compiled for both Macs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/engine
+        with:
+          target-dir: target-reader
+          workspace: crates
+      - run: scripts/test-reader.sh
 
   # Real links with Apple's linker and real runs. Apple Silicon: macos-15, macos-26.
   macos:
-    name: Engine on ${{ matrix.os }}, link and tests
-    needs: checks # no Mac is started for a push that fails the quick checks
+    name: Engine and reader on ${{ matrix.os }}, tests and test images
+    # No Mac is started for a push that fails the quick checks. If only the Linux job failed, they run all the same: their
+    # own tests do not need it, and without the images the job fails.
+    needs: [checks, linux]
+    if: ${{ !cancelled() && needs.checks.result == 'success' }}
     runs-on: ${{ matrix.os }}
-    # Above the three test programs' own limit (test-macos.sh), so that a hang is reported by name first.
-    timeout-minutes: 75
+    # Above the six test programs' own limit (test-macos.sh) and that of three hung rows (check.py), so that a hang is
+    # reported by name first.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -65,3 +100,15 @@ jobs:
           target-dir: target-macos
       # macOS's own bash, as on a Mac without anything installed
       - run: /bin/bash scripts/test-macos.sh
+      # Also when a test above failed. Fails if there are no images.
+      - name: Get the test images
+        id: images
+        if: ${{ !cancelled() }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-images
+          path: /var/tmp/macbcachefs/images-small/bundle
+      # Takes the bcm that test-macos.sh has built
+      - name: Check bcm on the test images
+        if: ${{ !cancelled() && steps.images.outcome == 'success' }}
+        run: /bin/bash scripts/images/check.sh /var/tmp/macbcachefs/images-small/bundle --export

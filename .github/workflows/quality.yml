@@ -1,0 +1,129 @@
+# Code quality of what is on main: SonarCloud with clippy's report and test coverage, the libraries' known
+# vulnerabilities and licences, and CodeQL. One run for each push to main, not for test branches: these computers
+# are free for us, so we use them sparingly (docs/agents/cloud-jobs.md).
+name: Quality
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**/*.md', LICENSE]
+  pull_request:
+    paths-ignore: ['docs/**', '**/*.md', LICENSE]
+  schedule:
+    # Monday 05:43 UTC: new advisories against libraries that did not change
+    - cron: '43 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  libraries:
+    name: Libraries, vulnerabilities and licences
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # git am needs a committer; nothing made here leaves the runner.
+      - name: Apply the patches on the pinned upstream
+        run: |
+          git config user.name CI
+          git config user.email ci@example.invalid
+          scripts/apply-patches.sh
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-audit,cargo-deny
+      - name: Known vulnerabilities, our crates
+        run: cargo audit -f crates/Cargo.lock
+      - name: Known vulnerabilities, the engine as we patch it
+        if: always()
+        # Upstream's own pins, which our programs do not use: known ones are named here and in docs/gaps.md G13, so
+        # that a new one still fails.
+        run: >-
+          cargo audit -f bcachefs-tools/Cargo.lock --ignore RUSTSEC-2026-0385 --ignore RUSTSEC-2026-0649
+          --ignore RUSTSEC-2026-0650 --ignore RUSTSEC-2026-0659
+      - name: Licences and sources, our crates
+        if: always()
+        working-directory: crates
+        run: cargo deny --all-features --locked check advisories bans licenses sources
+
+  # SonarCloud's Automatic Analysis must be off, or it refuses the upload. Without the secret SONAR_TOKEN (not
+  # set yet, or a pull request from a fork) the job says so and does nothing.
+  sonarcloud:
+    name: SonarCloud
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Is there a token?
+        id: token
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          if [[ -n "$SONAR_TOKEN" ]]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::SONAR_TOKEN is not set: no SonarCloud scan"
+          fi
+      - uses: ./.github/actions/engine
+        if: steps.token.outputs.available == 'true'
+        with:
+          target-dir: target-sonar
+          workspace: crates
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        if: steps.token.outputs.available == 'true'
+        with:
+          tool: cargo-llvm-cov
+      - name: clippy's report and the tests' coverage
+        if: steps.token.outputs.available == 'true'
+        run: |
+          rustup component add llvm-tools
+          scripts/sonar-reports.sh
+      - uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        if: steps.token.outputs.available == 'true'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: https://sonarcloud.io
+
+  # GitHub's CodeQL "Default setup" must stay off: it refuses results from a workflow.
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Apply the patches on the pinned upstream
+        run: |
+          git config user.name CI
+          git config user.email ci@example.invalid
+          scripts/apply-patches.sh
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          # Our own code only: the crates, the macOS layer in the engine's tree, the workflows
+          config: |
+            paths:
+              - crates
+              - bcachefs-tools/os/macos_user
+              - .github
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}

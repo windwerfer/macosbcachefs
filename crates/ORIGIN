@@ -1,0 +1,36 @@
+# crates/ began as a copy of the image reader of the sibling project winbcachefs (GPL-2.0-only, the same owner).
+# scripts/import-reader.sh reads this file, merges the sibling's later changes and sets commit=.
+repository=https://github.com/windwerfer/winbcachefs
+# The commit last taken.
+commit=d3ee0f7e892b453c6ebf507e835228a385a744ca
+# Our program, and the crates NAME and NAME-core; only import-reader.sh --name changes it.
+name=bcm
+# Each file there, and the same here; `-`: not taken. We have one workspace, so one lockfile and one .cargo/.
+crates/bcw-core/Cargo.toml crates/bcm-core/Cargo.toml
+crates/bcw-core/src/cli.rs crates/bcm-core/src/cli.rs
+crates/bcw-core/src/error.rs crates/bcm-core/src/error.rs
+crates/bcw-core/src/lib.rs crates/bcm-core/src/lib.rs
+crates/bcw-core/src/listing.rs crates/bcm-core/src/listing.rs
+crates/bcw-core/src/names.rs crates/bcm-core/src/names.rs
+crates/bcw-core/src/sparse.rs crates/bcm-core/src/sparse.rs
+crates/bcw-core/src/winname.rs -
+crates/bcw/.cargo/config.toml crates/.cargo/config.toml
+crates/bcw/Cargo.lock -
+crates/bcw/Cargo.toml crates/bcm/Cargo.toml
+crates/bcw/deny.toml -
+crates/bcw/src/damage.rs crates/bcm/src/damage.rs
+crates/bcw/src/doubt.rs crates/bcm/src/doubt.rs
+crates/bcw/src/ending.rs crates/bcm/src/ending.rs
+crates/bcw/src/engine.rs crates/bcm/src/engine.rs
+crates/bcw/src/export.rs crates/bcm/src/export.rs
+crates/bcw/src/lib.rs crates/bcm/src/lib.rs
+crates/bcw/src/lost.rs crates/bcm/src/lost.rs
+crates/bcw/src/main.rs crates/bcm/src/main.rs
+crates/bcw/src/origin.rs crates/bcm/src/origin.rs
+crates/bcw/src/out.rs crates/bcm/src/out.rs
+crates/bcw/src/report.rs crates/bcm/src/report.rs
+crates/bcw/src/rescue.rs crates/bcm/src/rescue.rs
+crates/bcw/src/test_tree.rs crates/bcm/src/test_tree.rs
+crates/bcw/src/unlock.rs crates/bcm/src/unlock.rs
+crates/bcw/src/walk.rs crates/bcm/src/walk.rs
+crates/bcw/tests/read_only.rs crates/bcm/tests/read_only.rs
