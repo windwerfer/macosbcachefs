@@ -6,6 +6,7 @@
 //! wrong.
 
 use crate::journal::{Journal, Older};
+use crate::left::LastUse;
 use bcachefs_kernel::format::{Btree, CsumType, JsetEntryType, Sb, SbFieldExt};
 use bcachefs_kernel::fs::{Fs, FsFlag};
 use bcachefs_kernel::init::dev::SbHandle;
@@ -238,9 +239,9 @@ impl Watch {
         self.rootless & bit(btree) != 0
     }
 
-    /// Whether a write that nobody was told is stored was cut off, and nothing else.
-    pub fn cut_off(&self) -> bool {
-        self.journal.cut_off
+    /// How the last computer that wrote to the filesystem left it.
+    pub fn last_use(&self) -> LastUse {
+        self.journal.last_use()
     }
 
     /// Whether a superblock has no checksum: what it says may be wrong.

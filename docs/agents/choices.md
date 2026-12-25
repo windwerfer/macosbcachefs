@@ -5,10 +5,11 @@ Engineering choices agents made on their own, dated, newest first, one or two li
 - 2026-12-25: After an open that replayed a journal, `bcm` reads the bucket of the newest entry and the next one again, to find a
   flush that `fs/` did not see. An entry whose checksum is right once its magic is put back counts, and one with a wrong checksum
   in the place of the next one. Other bits are not tried: what is left is in [G28](../gaps.md).
-- 2026-12-25: If the newest flush of the journal is damaged or may be missing, every command that reads files ends with 6 and says
-  that an older state is read, after an ordinary power cut too: the two cannot be told apart ([G50](../gaps.md)), and success
-  with files missing is worse. The note with exit code 0 stays for an entry that was never flushed: no program was told that
-  it is stored. The files of the older state keep their own names: that state is whole, only not the newest.
+- 2026-12-25: A journal that was not shut down cleanly gives a note and exit code 0 if `fs/` went back by one flush at most, and
+  exit code 6 if it was more or cannot be told: the owner wants a disk that was only not removed safely to be no error. One missing
+  number is at most one flush; a whole flush that was not read is damage, as it was written only after all before it. The
+  note gives the time of the newest entry that is used, and says that what was on the disk then is not affected, not that all
+  saved by then is: a computer writes that later. No time in the future or before 2015. The files keep their own names.
 - 2026-12-25: "Not a directory" and "not a regular file" are exit code 6, not 2, if nobody can verify the very inode that says so,
   as `list` asks. Damage elsewhere in the image leaves them 2: `cat` of a folder is a mistake, whatever data is lost.
 - 2026-12-25: The superblocks are read again once for an open, and what is needed of them is kept: a layout can claim 61 copies of

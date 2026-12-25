@@ -44,13 +44,12 @@ the same dir; or both at once with --rescue --all. They never get their own
 names: a damaged file is NAME.incomplete, each part at its place, zeroes for what
 could not be read; one that cannot be verified is photo.unverified.jpg. The exit
 code stays 6. bcm repairs nothing. Copy a dying disk with ddrescue first, then
-give bcm the copy. After a crash or power cut the newest entry of the journal can be
-incomplete, and a damaged one looks the same. bcm then reads the state before it, says
-that this is an older state, and ends with 6: newer files or changes can be missing,
-and --rescue cannot bring them back. Only if no program had been told yet that the
-entry was saved is it a note, and the exit code stays 0. Rescue your files before you
-repair a damaged disk or use it on a Linux computer: this can remove the signs of the
-damage. Repair only a copy.
+give bcm the copy. A disk pulled out while in use, or a power cut, can leave the last
+write to the journal incomplete, and a damaged one looks the same. bcm then reads the
+state before it; a note says so, with its time, and the exit code stays 0. If the state
+is older than that, or nobody can tell, that is damage: exit code 6. --rescue cannot
+bring back what is newer. Rescue your files before you repair a damaged disk or use it
+on a Linux computer: this can remove the signs of the damage. Repair only a copy.
 The file that export was writing when it was killed is NAME.incomplete too.
 
 Export gives files and directories their permissions and the time of their last

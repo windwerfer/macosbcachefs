@@ -5,6 +5,7 @@
 use crate::damage::{Damage, State};
 use crate::doubt::Verdict;
 use crate::ending::{Ending, Good};
+use crate::left::LastUse;
 use bcm_core::error::{Class, Error, Result};
 use bcm_core::names::shorten;
 use std::fmt::Display;
@@ -15,10 +16,6 @@ use std::io::Write;
 /// writes a line or more for each.
 const MAX_NAMED: u64 = 100;
 
-/// No error: no program is told that its data is stored before a flush, and this was none.
-const CUT_OFF: &str = "note: a crash or power cut stopped the last write, and it is left out. No \
-                       program had been told yet that this was saved.";
-
 /// The bits of a superblock without a checksum may be wrong, and only copies of it that
 /// differ show that.
 const UNCHECKED_SUPERBLOCK: &str = "note: the superblock has no checksum, so nothing vouches \
@@ -28,8 +25,7 @@ const UNCHECKED_SUPERBLOCK: &str = "note: the superblock has no checksum, so not
 /// What is no error, but to be said.
 #[derive(Debug, Default)]
 pub struct Notes {
-    /// A write was cut off that nobody was told is stored, and nothing else.
-    pub cut_off: bool,
+    pub last_use: LastUse,
     pub unchecked_superblock: bool,
     /// Not all disks were given: the words for that.
     pub missing: Option<String>,
@@ -323,6 +319,7 @@ impl<'a> Report<'a> {
             list,
             stopped: stopped.map(shorten),
             older: false,
+            last_use: None,
             nothing: false,
             rescue,
         });
@@ -363,9 +360,6 @@ impl<'a> Report<'a> {
 
     /// What there is to say of an image that is not known to be damaged.
     fn notes(&mut self, notes: Notes) {
-        if notes.cut_off {
-            self.say(CUT_OFF);
-        }
         if notes.unchecked_superblock {
             self.say(UNCHECKED_SUPERBLOCK);
         }
@@ -390,6 +384,11 @@ impl<'a> Report<'a> {
         if done.as_ref().is_err_and(|e| e.class == Class::NotFound) {
             self.ending = None;
         }
+        let whole = damage.is_none() && !self.any_unread();
+        if let Some(note) = notes.last_use.note(whole) {
+            self.say(note);
+        }
+        let last_use = notes.last_use;
         if damage.is_none() {
             self.notes(notes);
         }
@@ -406,6 +405,7 @@ impl<'a> Report<'a> {
         let mut words = Vec::new();
         if let Some(mut ending) = self.ending.take() {
             ending.older = older;
+            ending.last_use = last_use.in_short();
             // the end of an export says itself that a disk is missing
             if !matches!(state, State::DiskMissing(..)) {
                 words.extend(damage);
@@ -442,6 +442,7 @@ impl<'a> Report<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::left::Left;
 
     fn end(done: Result<()>, damage: bool, unread: bool) -> (Result<()>, String) {
         let mut err = Vec::new();
@@ -705,25 +706,41 @@ mod tests {
     }
 
     #[test]
-    fn a_write_cut_off_that_was_no_flush_is_a_note() {
-        for (damage, cut_off, noted) in [
-            (false, true, true),
-            (false, false, false),
-            (true, true, false),
+    fn a_disk_not_removed_safely_is_a_note_and_said_at_the_end_of_an_export() {
+        const NOTE: &str = "bcm: note: This disk was not removed safely.";
+        for (damaged, left, noted) in [
+            (false, Left::CutOff, true),
+            (false, Left::ShutDown, false),
+            (true, Left::CutOff, true),
         ] {
             let mut err = Vec::new();
-            let damage = damage.then(|| Damage::of_btrees(&["inodes"]));
-            let good = damage.is_none();
+            let damage = damaged.then(|| Damage::of_btrees(&["inodes"]));
             let notes = Notes {
-                cut_off,
+                last_use: LastUse::new(left, 0),
                 ..Notes::default()
             };
             let r = Report::new(&mut err).end(Ok(()), damage, notes);
-            assert_eq!(r.is_ok(), good);
+            assert_eq!(r.is_ok(), !damaged);
             let said = String::from_utf8(err).unwrap();
-            assert_eq!(said.starts_with("bcm: note: a crash or power cut"), noted);
+            assert_eq!(said.starts_with(NOTE), noted, "{said}");
             assert_eq!(said.lines().count(), usize::from(noted), "{said}");
+            assert_eq!(said.contains("not affected"), noted && !damaged, "{said}");
         }
+
+        let mut err = Vec::new();
+        let mut report = Report::new(&mut err);
+        report.keep();
+        report.ended(Good::default(), false, None, |_| Ok("list".into()));
+        let notes = Notes {
+            last_use: LastUse::new(Left::CutOff, 0),
+            ..Notes::default()
+        };
+        assert_eq!(report.end(Ok(()), None, notes), Ok(()));
+        let said = String::from_utf8(err).unwrap();
+        assert!(said.starts_with(NOTE), "{said}");
+        let last = "\nbcm: Export finished. 0 files copied.\n  This disk was not removed \
+                    safely: newer or changed files may be missing\n";
+        assert!(said.ends_with(last), "{said}");
     }
 
     #[test]

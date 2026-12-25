@@ -213,7 +213,7 @@ impl Image {
     pub fn notes(&self) -> Notes {
         let (given, devices) = devices_given(&self.fs);
         Notes {
-            cut_off: self.watch.cut_off(),
+            last_use: self.watch.last_use(),
             unchecked_superblock: self.watch.unchecked_superblock(),
             missing: not_all_given(given, devices),
         }

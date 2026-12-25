@@ -48,6 +48,8 @@ pub struct Ending {
     pub stopped: Option<String>,
     /// The image was read in an older state than its newest.
     pub older: bool,
+    /// What to say of a disk that was not removed safely.
+    pub last_use: Option<String>,
     /// What was to be exported could not be read at all.
     pub nothing: bool,
     pub rescue: bool,
@@ -68,6 +70,16 @@ impl Ending {
     fn any_lost(&self) -> bool {
         let read = self.damaged + self.unverified + self.unverified_folders + self.folders;
         read + self.unwritten + self.too_large + self.names != 0
+    }
+
+    /// How old the state is, if the first line does not say it.
+    fn how_old(&self, early: bool, state: State) -> String {
+        match &self.last_use {
+            _ if self.older && !early && state == State::Damaged => String::new(),
+            _ if self.older => format!("\n  {OLDER}: {CAN_BE_MISSING}"),
+            Some(last_use) => format!("\n  {last_use}"),
+            None => String::new(),
+        }
     }
 
     /// The first line of it.
@@ -107,9 +119,7 @@ impl Ending {
             text +=
                 &format!("\n  a disk of this file system is missing ({given} of {disks} given)");
         }
-        if self.older && (early || state != State::Damaged) {
-            text += &format!("\n  {OLDER}: {CAN_BE_MISSING}");
-        }
+        text += &self.how_old(early, state);
         let whole = !early && state == State::Healthy && !self.any_lost();
         if !whole && (self.good.copied != 0 || (self.older && !early)) {
             text += &format!("\n  {copied}");
@@ -463,6 +473,20 @@ mod tests {
             nothing.text(State::Damaged, "/: EIO"),
             format!("Export finished, but nothing was copied: /: EIO\n  {older}")
         );
+    }
+
+    #[test]
+    fn a_disk_not_removed_safely_is_said_after_the_first_line() {
+        let end = Ending {
+            last_use: Some("This disk was not removed safely".into()),
+            damaged: 1,
+            good: copied(2),
+            ..Ending::default()
+        };
+        let said = end.text(State::Healthy, "");
+        let start =
+            "Export finished with errors.\n  This disk was not removed safely\n  2 files copied\n";
+        assert!(said.starts_with(start), "{said}");
     }
 
     #[test]

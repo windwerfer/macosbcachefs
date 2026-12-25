@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
-//! bcm on a filesystem that was not shut down, whose journal is damaged: an older state than
-//! the newest is never taken for the whole.
+//! bcm on a filesystem that was not shut down, whose journal is damaged: one flush back is a
+//! note, more is an error, and neither is ever silent.
 
 mod common;
 
@@ -175,107 +175,160 @@ fn listed(image: &Image) -> Result<(Vec<String>, Option<i32>, String)> {
 }
 
 const OLDER: &str = "this is an older state of the image";
-const CUT_OFF: &str = "bcm: note: a crash or power cut stopped the last write";
+const NOTE: &str = "bcm: note: This disk was not removed safely. ";
+/// 2026-12-25 14:05:09 UTC.
+const TIME: u64 = 1_798_207_509;
 
-#[test]
-fn the_newest_state_is_read() {
-    for (name, third, noted) in [
-        ("sound", None, false),
-        // no program was told that it is stored
-        ("unflushed", Some(unflushed(whole)), false),
-        ("cut-off", Some(unflushed(flipped)), true),
-        // from before the ring of buckets came round
-        (
-            "stale",
-            Some(entry(3, true, &unpacked(KEYS, KEYS_LENGTH))),
-            false,
-        ),
-    ] {
-        let mut entries = vec![(SECOND_AT, newest(whole))];
-        entries.extend(third.map(|e| (THIRD_AT, e)));
-        let (names, code, said) = listed(&image(name, &entries).unwrap()).unwrap();
-        assert_eq!(names, ["d0", "lost+found"], "{name}: {said}");
-        assert_eq!(code, Some(0), "{name}: {said}");
-        assert_eq!(said.contains(CUT_OFF), noted, "{name}: {said}");
-        assert!(!said.contains(OLDER), "{name}: {said}");
-    }
-}
-
-/// @entries after the first flush are not all there: d0 is missing, and that is an error.
-fn assert_older(name: &str, entries: &[(u64, Vec<u8>)]) -> Result<()> {
-    let (names, code, said) = listed(&image(name, entries)?)?;
-    assert_eq!(names, ["lost+found"], "{name}: {said}");
-    assert_eq!(code, Some(6), "{name}: {said}");
-    assert!(said.contains(OLDER), "{name}: {said}");
-    assert!(!said.contains(CUT_OFF), "{name}: {said}");
+/// The state that is read of the image with @entries after the first flush.
+fn assert_state(name: &str, entries: &[(u64, Vec<u8>)], newest: bool, code: i32) -> Result<()> {
+    let (names, got, said) = listed(&image(name, entries)?)?;
+    let want: &[_] = if newest {
+        &["d0", "lost+found"]
+    } else {
+        &["lost+found"]
+    };
+    assert_eq!(names, want, "{name}: {said}");
+    assert_eq!(got, Some(code), "{name}: {said}");
+    assert_eq!(said.contains(OLDER), code != 0, "{name}: {said}");
+    assert_eq!(said.contains(NOTE), code == 0, "{name}: {said}");
+    let cut_off = said.contains("were cut off and are lost");
+    assert_eq!(cut_off, code == 0 && !newest, "{name}: {said}");
     Ok(())
 }
 
 #[test]
-fn r1_without_the_newest_flush_the_older_state_is_an_error() {
+fn the_newest_flush_is_read() {
+    for (name, third) in [
+        ("sound", None),
+        // no program was told that it is stored
+        ("unflushed", Some(unflushed(whole))),
+        ("cut-off", Some(unflushed(flipped))),
+        // from before the ring of buckets came round
+        ("stale", Some(entry(3, true, &unpacked(KEYS, KEYS_LENGTH)))),
+    ] {
+        let mut entries = vec![(SECOND_AT, newest(whole))];
+        entries.extend(third.map(|e| (THIRD_AT, e)));
+        assert_state(name, &entries, true, 0).unwrap();
+    }
+}
+
+#[test]
+fn one_flush_back_is_a_note() {
     let half = |e: &mut [u8]| {
         let half = e.len() / 2;
         e[half..].fill(0);
     };
-    assert_older("flipped", &[(SECOND_AT, newest(flipped))]).unwrap();
-    assert_older("half", &[(SECOND_AT, newest(half))]).unwrap();
-    assert_older(
-        "followed",
-        &[(SECOND_AT, newest(flipped)), (THIRD_AT, unflushed(whole))],
-    )
-    .unwrap();
-    // its number is missing
-    assert_older(
-        "missing",
-        &[
-            (SECOND_AT, newest(without_magic)),
-            (BUCKET, unflushed(whole)),
-        ],
-    )
-    .unwrap();
-}
-
-#[test]
-fn r1_a_flush_that_the_engine_does_not_see_is_missed() {
-    let lowered = |e: &mut [u8]| e[SEQ] ^= 8;
-    let destroyed = |e: &mut [u8]| e[..HEADER].fill(0xff);
-    let later = || entry(FIRST + 2, true, &unpacked(NEWER_KEYS, NEWER_KEYS_LENGTH));
     for (name, entries) in [
-        ("hidden", vec![(SECOND_AT, newest(without_magic))]),
+        ("flipped", vec![(SECOND_AT, newest(flipped))]),
+        ("half", vec![(SECOND_AT, newest(half))]),
         (
-            "hidden-followed",
+            "followed",
+            vec![(SECOND_AT, newest(flipped)), (THIRD_AT, unflushed(whole))],
+        ),
+        // without its magic: found on the disk, or its number is missing
+        ("magic", vec![(SECOND_AT, newest(without_magic))]),
+        (
+            "magic-followed",
             vec![
                 (SECOND_AT, newest(without_magic)),
                 (THIRD_AT, unflushed(whole)),
             ],
         ),
-        ("hidden-next", vec![(BUCKET, newest(without_magic))]),
-        ("lowered", vec![(SECOND_AT, newest(lowered))]),
+        ("magic-next", vec![(BUCKET, newest(without_magic))]),
         (
-            "behind",
-            vec![(SECOND_AT, newest(destroyed)), (THIRD_AT, later())],
+            "header",
+            vec![(SECOND_AT, newest(destroyed)), (BUCKET, unflushed(whole))],
         ),
     ] {
-        assert_older(name, &entries).unwrap();
+        assert_state(name, &entries, false, 0).unwrap();
     }
 }
 
+fn destroyed(e: &mut [u8]) {
+    e[..HEADER].fill(0xff);
+}
+
 #[test]
-fn r1_no_command_ends_well_with_an_older_state() {
-    let made = image("commands", &[(SECOND_AT, newest(flipped))]).unwrap();
+fn r1_further_back_or_nobody_knows_how_far_is_an_error() {
+    let lowered = |e: &mut [u8]| e[SEQ] ^= 8;
+    let later = |seq, damage: fn(&mut [u8])| {
+        let mut e = entry(seq, true, &unpacked(NEWER_KEYS, NEWER_KEYS_LENGTH));
+        damage(&mut e);
+        e
+    };
+    for (name, entries) in [
+        (
+            "two",
+            vec![
+                (SECOND_AT, newest(without_magic)),
+                (THIRD_AT, later(FIRST + 2, flipped)),
+            ],
+        ),
+        // a whole one behind damage
+        (
+            "behind",
+            vec![
+                (SECOND_AT, newest(destroyed)),
+                (THIRD_AT, later(FIRST + 2, whole)),
+            ],
+        ),
+        // two numbers are missing
+        ("missing", vec![(BUCKET, entry(FIRST + 3, false, &[]))]),
+        ("lowered", vec![(SECOND_AT, newest(lowered))]),
+    ] {
+        assert_state(name, &entries, false, 6).unwrap();
+    }
+}
+
+/// What each command says of @made, in which d0 is missing: the exit code @code, and
+/// @last at the end of an export.
+fn assert_commands(made: &Image, code: i32, words: &str, last: &str) -> Result<()> {
     for options in [&["export"][..], &["export", "--rescue"]] {
         let to = made.0.with_extension("export");
-        let (code, _, said) = made.asked(options, Some(&to)).unwrap();
+        let (got, _, said) = made.asked(options, Some(&to))?;
         let there = to.join("d0").exists();
         let _ = std::fs::remove_dir_all(&to);
-        assert_eq!(code, Some(6), "{said}");
+        assert_eq!(got, Some(code), "{said}");
         assert!(!there);
-        let last = format!("bcm: Export finished, but {OLDER}: newer files or changes");
-        assert!(said.contains(&last), "{said}");
+        assert!(said.contains(words), "{said}");
+        assert!(said.contains(last), "{said}");
     }
-    let (code, out, said) = made.asked(&["cat"], Some("/d0/f".as_ref())).unwrap();
-    assert_eq!((code, out.as_str()), (Some(6), ""), "{said}");
-    assert!(said.contains(OLDER), "{said}");
-    let (code, _, said) = made.asked(&["subvolumes"], None).unwrap();
-    assert_eq!(code, Some(6), "{said}");
+    let (got, out, said) = made.asked(&["cat"], Some("/d0/f".as_ref()))?;
+    let want = if code == 0 { 5 } else { code };
+    assert_eq!((got, out.as_str()), (Some(want), ""), "{said}");
+    assert!(said.contains(words), "{said}");
+    let (got, _, said) = made.asked(&["subvolumes"], None)?;
+    assert_eq!(got, Some(code), "{said}");
+    assert!(said.contains(words), "{said}");
+    Ok(())
+}
+
+#[test]
+fn each_command_says_that_the_state_is_older() {
+    let made = image("note", &[(SECOND_AT, newest(flipped))]).unwrap();
+    let last = "\n  This disk was not removed safely: newer or changed files may be missing";
+    assert_commands(&made, 0, NOTE, last).unwrap();
+
+    let entries = [
+        (SECOND_AT, newest(without_magic)),
+        (THIRD_AT, unflushed(whole)),
+        (BUCKET, entry(FIRST + 4, false, &[])),
+    ];
+    let made = image("error", &entries).unwrap();
+    let last = format!("bcm: Export finished, but {OLDER}: newer files or changes");
+    assert_commands(&made, 6, OLDER, &last).unwrap();
+}
+
+#[test]
+fn the_time_of_the_state_is_said() {
+    let mut keys = unpacked(NEWER_KEYS, NEWER_KEYS_LENGTH);
+    // an entry of one word, of the type datetime (JsetEntryType)
+    keys.extend([1, 0, 0, 0, 12, 0, 0, 0]);
+    keys.extend(TIME.to_le_bytes());
+    let made = image("time", &[(SECOND_AT, entry(FIRST + 1, true, &keys))]).unwrap();
+    let (names, code, said) = listed(&made).unwrap();
+    assert_eq!(names, ["d0", "lost+found"], "{said}");
+    assert_eq!(code, Some(0), "{said}");
+    let state = "The state of 14:05 UTC on 2026-12-25 is shown.";
+    assert!(said.contains(&format!("{NOTE}{state}")), "{said}");
 }
