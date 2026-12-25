@@ -35,4 +35,4 @@ Known shortfalls. Numbers are never reused; a closed gap keeps its line.
 | G33 | A `bcm mount` that is killed leaves the mount until macOS gives it up; how long an access takes then is not measured yet. Its socket's folder stays in the temporary folder | open |
 | G34 | `bcm mount` has not run on a Mac: not the mount over a local socket, nor Finder with `.DS_Store`, `._` files, Spotlight, names that are not UTF-8, or names that differ only in case or in the spelling of a letter | open |
 | G35 | `bcm mount` shows every time before 1970 as 1970 and after 2106 as 2106, all that NFS version 3 can hold; no extended attributes (G14); free space and size of the filesystem as 0; a folder that ignores case as one that does not | open |
-| G36 | That another local user is refused by `bcm mount` is checked on Linux only for what the server answers; on a Mac `scripts/mount-trial.sh` tries it only if `OTHER_USER` is set | open |
+| G36 | That another local user is refused by `bcm mount` is checked on Linux only for what the server answers; on a Mac `scripts/mount-trial.sh` tries it only if `OTHER_USER` is set, as `mount-trial.yml` does | open: not run yet |

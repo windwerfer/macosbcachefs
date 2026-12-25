@@ -56,3 +56,6 @@ jobs:
           path: /var/tmp/macbcachefs/images-mount
       # macOS's own bash, as on a Mac without anything installed
       - run: /bin/bash scripts/mount-trial.sh /var/tmp/macbcachefs/images-mount
+        env:
+          # To see that another user is refused: sudo only on this throwaway computer (docs/agents/decisions.md, 2026-12-25)
+          OTHER_USER: sudo -n -u nobody
