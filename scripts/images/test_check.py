@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import check  # noqa: E402
+import hostile  # noqa: E402
 from bti import build, manifest, pack, rows  # noqa: E402  check.py has set the path
 
 ROWS = ["v1.40-plain", "names", "v1.37-empty", "casefold", "multi-2dev", "encrypted", "unclean", "snapshots", "symlinks",
@@ -245,13 +246,70 @@ RESCUE_LIES = [
      "rescue: good files left out: 0 in the last words"),
     ("a write to the image", "trust", {"write": 1}, "image changed: trust: export: trust.img"),
 ]
+# The same for hostile.py, on one variant: what is tried, row, the lies, the failure they must give
+FIRST = r"[^\n]* modes/readonly\n"
+GONE = {"command": "export", "tree": [READONLY, ["unlink unseen", "modes/readonly"]]}
+SAVED_ONE = {"command": "rescue", "tree": [["write", "x.incomplete", "x"]]}
+HOSTILE_LIES = [
+    ("a crash", "v1.40-plain", [{"command": "list", "crash": 1}], "crash: v1.40-plain, image 0, seed "),
+    ("an unknown exit code", "v1.40-plain", [{"command": "cat", "code": 101}], "exit code 101"),
+    ("an exit code for something else", "v1.40-plain", [{"command": "cat", "code": 5}], "cat: exit 5: an exit code that does"),
+    ("no message", "v1.40-plain", [{"command": "list", "code": 6, "err": ""}], "list: exit 6: no message"),
+    ("output of what was refused", "v1.40-plain", [{"command": "list", "code": 4, "err": "x"}], "that was not opened"),
+    ("super", "v1.40-plain", [{"command": "show-super", "out": ["Field 7: value", "x"]}], "not the superblock: line 8"),
+    ("subvolumes", "v1.40-plain", [{"command": "subvolumes", "out": [r"\Z", "2 - 0 0 /x\n"]}], "subvolumes: exit 0: not right: "),
+    ("list: an entry is missing", "v1.40-plain", [{"command": "list", "out": [r"^" + FIRST, ""]}], "1 entries are not right"),
+    ("list: a mode", "v1.40-plain", [{"command": "list", "out": [r"0444(?= " + FIRST + ")", "0445"]}], "entries are not right"),
+    ("list: nonsense", "v1.40-plain", [{"command": "list", "code": 6, "err": "x", "out": [r"\A", "x\n"]}], "not a listing"),
+    ("cat: wrong data, exit 0", "v1.40-plain", [{"command": "cat", "out": [r"\Z", "x"]}], "cat: exit 0: "),
+    ("a file is missing without a word", "v1.40-plain", [GONE], "export: exit 0: modes/readonly: missing without a word"),
+    ("a missing file is named, exit 0", "v1.40-plain", [dict(GONE, more="bcm: not read: /modes/readonly: x\n")],
+     "export: exit 0: modes/readonly: missing: "),
+    ("a pipe is missing without a word", "v1.40-plain", [{"command": "export", "unsaid": "/special-fifo: "}],
+     "special-fifo: missing without a word"),
+    ("another file is named", "v1.40-plain", [dict(GONE, code=7, more="bcm: not read: /modes/readonly2: x\n")],
+     "export: exit 7: modes/readonly: missing without a word"),
+    ("wrong data, exit 6 but not named", "v1.40-plain",
+     [{"command": "export", "code": 6, "err": "x", "tree": [READONLY, ["append", "modes/readonly", "x"]]}],
+     "export: exit 6: modes/readonly: perm, size, mtime, sha256: not a word of it"),
+    ("a note is no excuse for a wrong size", "v1.40-plain",
+     [{"command": "export", "more": "bcm: note: /modes/readonly: x\n", "tree": [READONLY, ["append", "modes/readonly", "x"]]}],
+     "modes/readonly: perm, size, mtime, sha256: not a word of it"),
+    ("a file too many", "v1.40-plain", [{"command": "export", "code": 6, "err": "x", "tree": [["write", "more", ""]]}],
+     "export: exit 6: more: is not in the image: not a word of it"),
+    ("saved from a good image", "v1.40-plain", [SAVED_ONE], "rescue: exit 0: 1 files saved from an image that is not said"),
+    ("saved without a word", "v1.40-plain", [dict(SAVED_ONE, code=6, err="x\n")], "x.incomplete: saved without a word"),
+    ("saved under a real name", "v1.40-plain",
+     [{"command": "rescue", "code": 6, "tree": [["mkdir", "modes"], ["write", "modes/readonly", "x"]]}],
+     "rescue: exit 6: modes/readonly: "),
+    ("a write to the image", "v1.40-plain", [{"command": "subvolumes", "write": 1}],
+     ": subvolumes: v1.40-plain.img"),
+]
+# What is no failure: the lies, and what is said of them
+OLDER_LIES = [{"command": "list", "out": [r"^f[^\n]*\n", ""]}, {"command": "cat", "out": [r"\A.*\Z", ""]}]
+HOSTILE_TRUTHS = [
+    ("all is refused", "v1.40-plain", [{"command": c, "code": 4, "err": "x", "out": [r"\A.*\Z", ""]} for c in (
+        "show-super", "list", "subvolumes", "cat", "export", "rescue")], "of memory: refused 1"),
+    ("a file is missing and named", "v1.40-plain", [dict(GONE, code=6, more="bcm: not read: /modes/readonly: a: b\n")],
+     "of memory: damage said 1"),
+    ("its folder is named", "v1.40-plain", [dict(GONE, code=6, more="bcm: not read: /modes: x\n")], "of memory: damage said 1"),
+    ("a file is missing, and only the exit code says so", "v1.40-plain", [dict(GONE, code=6, err="x")],
+     "not decided: %s: 2 times in 1 variants, first in: v1.40-plain, image 0" % hostile.UNNAMED),
+    ("a listing with exit 6", "v1.40-plain", [{"command": "list", "code": 6, "err": "x", "out": ["-> nowhere", "-> x"]}],
+     "not decided: " + hostile.LISTED),
+    ("a size past the limit", "v1.40-plain", [{"command": "cat", "code": 8, "err": "x", "out": [r"\A.*\Z", ""]}],
+     "not decided: %s: 2 times" % hostile.LIMITED),
+    ("a note", "v1.40-plain", [{"command": "cat", "args": "f0.txt", "out": [r"\A.", "?"],
+                                "more": "bcm: note: /d0/d1/d2/d3/f0.txt: x\n"}],
+     "not decided: %s: 1 times" % hostile.NOTED),
+]
 
 
-def run(*args):
-    """(exit code, output) of check.py with @args."""
+def run(*args, program=check):
+    """(exit code, output) of check.py, or of another @program, with @args."""
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        code = check.main(list(args))
+        code = program.main(list(args))
     return code, out.getvalue()
 
 
@@ -493,6 +551,119 @@ class Test(unittest.TestCase):
         self.lie({"command": "subvolumes", "hang": 1})
         self.assert_fails("hang: v1.40-plain: subvolumes: subvolumes",
                           run("check-bundle", self.bundle, self.program, "--row", "v1.40-plain", "--limit", "2"))
+
+    def test_memory(self):
+        """Too much for a moment, and as long as it runs."""
+        with mock.patch.object(check.Reader.__init__, "__defaults__", (200 << 20,)):
+            for lie in ({}, {"hang": 1}):
+                self.lie(dict(lie, command="subvolumes", memory=300))
+                self.assert_fails("memory: v1.40-plain: subvolumes: subvolumes", self.check_quickly("--row", "v1.40-plain"))
+
+    def attack(self, *args):
+        """hostile.py; the images of the tests have no superblock to tell where the journal is."""
+        with mock.patch.object(hostile, "journal", return_value=[(0, check.BLOCK)]):
+            return run(self.bundle, self.program, "--limit", LIMIT, *args, program=hostile)
+
+    def attack_once(self, row, *args):
+        return self.attack("--row", row, "--variant", "flip-00-block0", *args)
+
+    def test_hostile_truth_passes(self):
+        code, out = self.attack("--row", "v1.40-plain", "--jobs", "2")
+        self.assertEqual(code, 0, out)
+        self.assertIn("hostile: ok: 32 variants of 1 rows, 224 runs of bcm", out)
+        self.assertIn("of memory: right 32", out)
+        code, out = self.attack("--wide", "--variant", "flip-00-block0", "--seeds", "2", "--jobs", "3")
+        self.assertEqual(code, 0, out)
+        self.assertIn("ok: 26 variants of 12 rows", out)  # two images in multi-2dev
+
+    def test_each_hostile_lie_is_found(self):
+        for what, row, lies, failure in HOSTILE_LIES:
+            with self.subTest(what):
+                self.lie(*lies)
+                code, out = self.attack_once(row)
+                self.assert_fails(failure, (code, out))
+                self.assertIn("recipes: ", out)
+
+    def test_what_is_no_failure(self):
+        for what, row, lies, text in HOSTILE_TRUTHS:
+            with self.subTest(what):
+                self.lie(*lies)
+                code, out = self.attack_once(row)
+                self.assertEqual(code, 0, out)
+                self.assertIn(text, out)
+
+    def test_an_older_state(self):
+        """Right only where the journal is damaged, and not with a file that never was."""
+        self.lie(*OLDER_LIES)
+        code, out = self.attack_once("unclean")
+        self.assertEqual(code, 0, out)
+        self.assertIn("not decided: %s: " % hostile.OLDER, out)
+        self.assertIn("undecided 1", out)
+        self.assertIn("\nunclean\t0\t", out)
+        self.lie(*[dict(lie, more="these are left out; this is the state just before them.\n") for lie in OLDER_LIES])
+        self.assertIn("not decided: %s: " % hostile.OLDER_SAID, self.attack_once("unclean")[1])
+        self.lie(*OLDER_LIES)
+        with mock.patch.object(hostile, "touches", return_value=False):
+            self.assert_fails("1 entries are not right", self.attack_once("unclean"))
+        self.lie({"command": "list", "out": [r"\Z", "f 0644 1 1.000000000 more\n"]})
+        self.assert_fails("1 entries are not right", self.attack_once("unclean"))
+
+    def test_hostile_limits(self):
+        self.lie({"command": "list", "hang": 1})
+        code, out = self.attack("--row", "v1.40-plain", "--limit", "1")
+        self.assert_fails("hang: v1.40-plain, image 0, seed ", (code, out))
+        self.assert_fails("not all was asked: 3 variants hung", (code, out))
+        for lie in ({}, {"hang": 1}):
+            self.lie(dict(lie, command="list", memory=300))
+            self.assert_fails("memory: v1.40-plain, image 0, seed ", self.attack_once("v1.40-plain", "--memory", "200"))
+
+    def test_a_recipe_is_enough(self):
+        self.lie({"command": "list", "crash": 1})
+        out = self.attack_once("v1.40-plain", "--seed", "a seed")[1]
+        recipe = out.partition("recipes: ")[2].splitlines()[1].split("\t")
+        self.assertEqual(recipe[:5], ["v1.40-plain", "0", "a seed", "flip-00-block0", "flip"])
+        again = self.attack("--row", recipe[0], "--seed", recipe[2], "--variant", recipe[3])[1]
+        self.assertEqual(again.partition("recipes: ")[2].splitlines()[1].split("\t"), recipe)
+        self.assert_fails("no such variant", self.attack("--row", "v1.40-plain", "--variant", "x"))
+        self.assert_fails("no right answer to compare with", self.attack("--row", "cut-off"))
+
+    def test_damaged_copies(self):
+        """As bcachefs-test-images makes them; and any other byte is noticed."""
+        image, theirs, ours = [os.path.join(self.dir, n) for n in ("big", "theirs", "ours")]
+        with open(image, "wb") as f:
+            for at in (0, 5000, check.BLOCK - 1, 2 * check.BLOCK + 7):
+                f.seek(at)
+                f.write(b"some bytes")
+            f.truncate(3 * check.BLOCK + 512)
+        for name, how in hostile.hostile.listing(image, "x"):
+            with self.subTest(name):
+                hostile.hostile.mutate(image, theirs, how)
+                hostile.write(ours, hostile.blocks(image, how))
+                self.assertEqual(check.file_sha(theirs), check.file_sha(ours))
+                self.assertTrue(hostile.holds(theirs, hostile.blocks(image, how)))
+                with open(ours, "ab") as f:
+                    f.write(b"x")
+                self.assertFalse(hostile.holds(ours, hostile.blocks(image, how)))
+        self.assertFalse(hostile.holds(image, hostile.blocks(image, ("flip", [8 * check.BLOCK]))))
+
+    def test_where_the_journal_is(self):
+        """The runs of journal_v2 and the buckets of the older field, by a superblock made here."""
+        sb, pack_into = hostile.superblock, hostile.struct.pack_into
+        for field, want in ((9, [(10 * 4096, 12 * 4096)]), (0, [(10 * 4096, 11 * 4096), (2 * 4096, 3 * 4096)])):
+            data = bytearray(3 * 4096)
+            pack_into("<I", data, sb.SB_OFFSET + sb.SB_U64S, 3 + 8)
+            at = sb.SB_OFFSET + sb.SB_FIELDS
+            pack_into("<IIQQ", data, at, 3, field, 10, 2)
+            pack_into("<IIH", data, at + 24, 8, 11, 32)
+            pack_into("<H", data, at + 24 + 16 + 26, 8)
+            path = os.path.join(self.dir, "superblock")
+            with open(path, "wb") as f:
+                f.write(data)
+            self.assertEqual(hostile.journal(path), want)
+        self.assertTrue(hostile.touches(("truncate", 5), [(0, 6)]))
+        self.assertFalse(hostile.touches(("truncate", 6), [(0, 6)]))
+        self.assertTrue(hostile.touches(("flip", [99, 47]), [(5, 6)]))
+        self.assertFalse(hostile.touches(("flip", [48]), [(5, 6)]))
 
     def test_no_bundle_with_a_wrong_answer(self):
         out = os.path.join(self.dir, "bad")

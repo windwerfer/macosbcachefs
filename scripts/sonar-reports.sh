@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Makes the reports SonarCloud imports, in the repository's root: for crates/ clippy-report.json, with paths from
-# there, and lcov.info, the coverage of the unit tests on Linux; for scripts/images/check.py coverage.xml, that of its
+# there, and lcov.info, the coverage of the unit tests on Linux; for check.py and hostile.py in scripts/images coverage.xml, that of their
 # own tests. Needs cargo-llvm-cov, the component llvm-tools and Python's coverage (Ubuntu: python3-coverage).
 # A finding does not fail it: lint.sh is the gate.
 # usage: scripts/sonar-reports.sh
@@ -47,7 +47,7 @@ cargo llvm-cov --locked --workspace --lcov --output-path "$ROOT/lcov.info"
 cd "$ROOT"
 scripts/images/fetch.sh
 export COVERAGE_FILE=$TMPDIR/check.coverage
-python3 -I -m coverage run --include="$ROOT/scripts/images/check.py" scripts/images/test_check.py
+python3 -I -m coverage run --include="$ROOT/scripts/images/check.py,$ROOT/scripts/images/hostile.py" scripts/images/test_check.py
 python3 -I -m coverage xml -o coverage.xml
 rm -f "$COVERAGE_FILE"
 echo "sonar-reports: ok: clippy-report.json, coverage.xml and lcov.info ($(grep -c '^SF:' "$ROOT/lcov.info") source files)"

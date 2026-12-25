@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Runs bcm on damaged copies of the images of a bundle: cut short, or with some bits changed (docs/test-images.md).
+
+  hostile.py BUNDLE BCM [--wide] [--row ROW]... [--seeds N] [--jobs N]
+  hostile.py BUNDLE BCM --row ROW --seed SEED --variant NAME    one of them again, as a recipe names it
+
+bcachefs-test-images makes 32 variants of an image from a seed. Each must end without a crash, a hang, too much memory or a
+change of the image, and no answer may pass off wrong data as right. What nobody can decide is counted, not hidden.
+Exit codes: 0 all right, 1 a failure (each is named, with its recipe), 2 usage. As check.py, of which this is a part.
+"""
+
+import argparse
+import collections
+import concurrent.futures
+import os
+import re
+import shutil
+import struct
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import check  # noqa: E402
+from bti import hostile, manifest, superblock  # noqa: E402  check.py has set the path
+from check import esc, unesc  # noqa: E402
+
+DEFAULT = ("trust",)  # for every push
+CATS = 2  # files that an export did not give, and as many that it gave, read by cat
+SAYS_DAMAGE = (check.OPEN, check.READ)  # the exit codes that say that the image is damaged, or not to be read
+TOO_BIG, NAME = 8, 7  # a size past the limit; a name that the target does not take
+ZEROES = bytes(check.BLOCK)
+NOTE, FOLDER = "note", "folder not verified"
+SAID = re.compile(rb"^(?:bcm: )?(not read|not verified|not written|left out|too large|not supported|note): /(.*)$", re.M)
+JOURNAL_V1, JOURNAL_V2, MEMBERS_V2 = 0, 9, 11  # fields of the superblock (fs/format.rs)
+
+# What nobody can decide, counted by these names
+OLDER_SAID = "an older state, and bcm says so"
+OLDER = "an older state without a word: the damage is in the journal"
+NOTED = "exit 0, other data in a file with a note (G22)"
+UNNAMED = "export: missing, and only the exit code says so"
+LISTED = "list: another entry, and only the exit code says so"
+UNVERIFIED = "rescue: other data under a name with .unverified"
+LIMITED = "the size it claims is past the limit of the output"
+
+Task = collections.namedtuple("Task", "number seed name how")  # number: which image file of the row is damaged
+Result = collections.namedtuple("Result", "task verdict failures undecided runs peak")
+
+
+def blocks(path, how=None):
+    """The bytes of the file @path, changed as @how says (hostile.variants)."""
+    kind, what = how or ("flip", ())
+    left = what if kind == "truncate" else os.path.getsize(path)
+    bits = what if kind == "flip" else ()
+    at = 0
+    with open(path, "rb") as f:
+        while left > 0:
+            block = bytearray(f.read(min(check.BLOCK, left)))
+            if not block:
+                return
+            for bit in bits:
+                if at <= bit // 8 < at + len(block):
+                    block[bit // 8 - at] ^= 1 << bit % 8
+            yield block
+            at += len(block)
+            left -= len(block)
+
+
+def write(path, content):
+    """The blocks @content as the file @path, with holes for zeroes."""
+    with open(path, "wb") as f:
+        for block in content:
+            if ZEROES.startswith(block):
+                f.seek(len(block), os.SEEK_CUR)
+            else:
+                f.write(block)
+        f.truncate()
+
+
+def holds(path, content):
+    """Whether the file @path is the blocks @content."""
+    with open(path, "rb") as f:
+        return all(f.read(len(block)) == block for block in content) and not f.read(1)
+
+
+def journal(path):
+    """The byte ranges of the journal of the image @path, as its superblock lists them."""
+    with open(path, "rb") as f:
+        data = f.read(superblock.SB_OFFSET + check.BLOCK)
+    sb = superblock.SB_OFFSET
+    at, end = sb + superblock.SB_FIELDS, sb + superblock.length(data, sb)
+    fields = {}
+    while at < end:
+        u64s, kind = struct.unpack_from("<II", data, at)
+        if not u64s:
+            break
+        fields[kind] = data[at + 8:at + u64s * 8]
+        at += u64s * 8
+    # each member has the same length, given first; its bucket size in sectors is at 26 (fs/sb/members_format.rs)
+    member = 8 + data[sb + 122] * struct.unpack_from("<H", fields[MEMBERS_V2])[0]
+    bucket = struct.unpack_from("<H", fields[MEMBERS_V2], member + 26)[0] * 512
+    numbers = [n for n, in struct.iter_unpack("<Q", fields.get(JOURNAL_V2, fields.get(JOURNAL_V1, b"")))]
+    runs = zip(numbers[::2], numbers[1::2]) if JOURNAL_V2 in fields else ((n, 1) for n in numbers)
+    return [(start * bucket, (start + n) * bucket) for start, n in runs if n]
+
+
+def touches(how, ranges):
+    """Whether the change @how is in one of the byte @ranges."""
+    if how[0] == "truncate":
+        return any(end > how[1] for _, end in ranges)
+    return any(start <= bit // 8 < end for bit in how[1] for start, end in ranges)
+
+
+def spoken(text):
+    """path -> what bcm says of it in @text: a set of "not read" and so on. A path can hold ": ", which also ends it, so
+    each beginning of a line up to one counts."""
+    out = collections.defaultdict(set)
+    for what, rest in SAID.findall(text):
+        what = FOLDER if check.FOLDER_ONLY in rest else what.decode()
+        for end in re.finditer(rb": ", rest):
+            out[check.plain(rest[:end.start()])].add(what)
+    return out
+
+
+def missing_is_said(says, path):
+    """Whether bcm @says that @path, or a folder it is in, is not all there."""
+    while True:
+        if says.get(path, set()) - {NOTE, FOLDER}:
+            return True
+        if not path:
+            return False
+        path = path.rpartition(b"/")[0]
+
+
+class Target:
+    """A row whose undamaged answers are known: from its manifest, and as recorded in the bundle, where check.py has
+    compared them with the manifest."""
+    def __init__(self, bundle, name, directory):
+        entry = bundle.rows[name]
+        if name in check.REFUSED or name in check.DAMAGED or name in check.PLANNED:
+            raise check.BadBundle("%s is refused or damaged as it is: there is no right answer to compare with" % name)
+        answers = bundle.answers.get(name, {})
+        self.name, self.secret = name, bundle.secret(name)
+        self.images = bundle.unpack(name, directory)
+        self.unclean = "unclean" in entry["flags"]
+        self.manifest = bundle.truth(name)
+        try:
+            self.listing = answers["list"].encode("latin-1")
+            self.super = answers["show-super"].encode()
+            data = {unesc(p): sha for p, sha in answers["export"].items()} if self.unclean else {
+                p: e["sha256"] for p, e in self.manifest.items()}
+        except KeyError as e:
+            raise check.BadBundle("%s: no recorded answer to %s; make the bundle with --export" % (name, e)) from e
+        self.empty = "empty" in entry["flags"]
+        self.subvolumes = check.subvolumes(bundle.read(entry["ops"]) if entry["ops"] else b"")
+        entries = check.without_lost_found(check.listed(self.listing))
+        self.truth = {p: dict(e, sha256=data.get(p, "-")) for p, e in entries.items()}
+        self.journals = [journal(path) for path in self.images] if self.unclean else []
+
+    def tasks(self, seeds):
+        """The variants of each image file, from the generator's seed for it and @seeds - 1 more."""
+        for number, path in enumerate(self.images):
+            first = hostile.seed(os.path.basename(path)[:-len(".img")])
+            for seed in [first] + ["%s:%d" % (first, n) for n in range(1, seeds)]:
+                for name, how in hostile.listing(path, seed):
+                    yield Task(number, seed, name, how)
+
+
+class Attack:
+    """All commands on one damaged copy, made in @directory."""
+    def __init__(self, target, task, reader, directory):
+        self.target, self.task, self.reader = target, task, reader
+        self.out = os.path.join(directory, "out")
+        self.images = [os.path.join(directory, os.path.basename(path)) for path in target.images]
+        self.failures, self.undecided, self.codes = [], collections.Counter(), []
+        self.torn = False  # bcm said that it left out the newest changes
+        # The journal of a filesystem that was shut down cleanly is not read, so no older state is right there.
+        self.may_be_older = target.unclean and touches(task.how, target.journals[task.number])
+
+    def content(self, number):
+        return blocks(self.target.images[number], self.task.how if number == self.task.number else None)
+
+    def fail(self, kind, command, text):
+        self.failures.append((kind, command, text))
+
+    def wrong(self, command, answer, text):
+        self.fail("wrong answer", command, "exit %d: %s: %s" % (answer.code, text, check.tail(answer.err)))
+
+    def ask(self, command, *args):
+        """bcm's answer, None if it has none. An image that changed is put right again."""
+        try:
+            a = self.reader.ask([":".join(self.images) if arg == check.IMAGE else arg for arg in args], self.target.secret,
+                                command != "cat")
+        except check.Crash as e:
+            self.fail(e.kind, command, str(e))
+            return None
+        finally:
+            for number, path in enumerate(self.images):
+                if not holds(path, self.content(number)):
+                    self.fail("image changed", command, os.path.basename(path))
+                    write(path, self.content(number))
+        self.codes.append(a.code)
+        self.torn = self.torn or b"are left out; this is the state just before them" in a.err
+        if a.code not in (check.OK, TOO_BIG, NAME) + SAYS_DAMAGE:
+            self.wrong(command, a, "an exit code that does not say that the image is damaged")
+        elif a.code and not a.err:
+            self.wrong(command, a, "no message")
+        elif a.code == check.OPEN and a.size:
+            self.wrong(command, a, "output of a filesystem that was not opened")
+        elif a.code == TOO_BIG:
+            self.undecided[LIMITED] += 1
+        return a
+
+    def run(self):
+        """The variant's result; Hang ends it at once."""
+        for number, path in enumerate(self.images):
+            write(path, self.content(number))
+        verdict = None
+        try:
+            self.super()
+            self.list()
+            self.subvolumes()
+            self.cat(self.export())
+            self.rescue()
+        except check.Hang as e:
+            self.fail("hang", "run", str(e))
+        if not self.failures:
+            verdict = ("undecided" if self.undecided[OLDER] or self.undecided[NOTED] else "right" if not any(self.codes) else
+                       "refused" if set(self.codes) <= {check.OK, check.OPEN} else "damage said")
+        return Result(self.task, verdict, self.failures, self.undecided, self.reader.asked, self.reader.peak)
+
+    def older(self, path, entry):
+        """Whether @entry, None if it is missing, can be what @path was before the last changes: a file of the row that
+        is not there yet, or not all of it."""
+        if not self.may_be_older:
+            return False
+        whole = self.target.manifest.get(path)
+        possible = entry is None or whole is not None and entry["kind"] == whole["kind"] and (
+            entry["kind"] != "f" or entry["size"] < whole["size"] or entry["sha256"] in ("-", whole["sha256"]))
+        if possible:
+            self.undecided[OLDER_SAID if self.torn else OLDER] += 1
+        return possible
+
+    def super(self):
+        a = self.ask("show-super", "show-super", check.IMAGE)
+        if a and a.code == check.OK and a.out != self.target.super:
+            self.wrong("show-super", a, "not the superblock" + check.first_difference(self.target.super, a.out))
+
+    def list(self):
+        a = self.ask("list", "list", "-R", check.IMAGE)
+        if not a:
+            return
+        text = re.sub(rb"^(d \d+ \d+ )\S+( lost\+found)$", rb"\1-\2", a.out, flags=re.M) if self.target.empty else a.out
+        if text == self.target.listing:
+            return
+        try:
+            got = check.without_lost_found(check.listed(text))
+        except ValueError as e:
+            return self.wrong("list", a, "not a listing: %s" % e)
+        truth = self.target.truth
+        other = [p for p in sorted(set(truth) | set(got)) if p not in truth or p not in got or
+                 any(truth[p][k] != got[p][k] for k in check.LISTED)]
+        if a.code == check.OK:
+            other = [p for p in other if not self.older(p, dict(got[p], sha256="-") if p in got else None)]
+            if other or not self.may_be_older:
+                self.wrong("list", a, "%d entries are not right%s" % (
+                    len(other), check.first_difference(self.target.listing, text)))
+        else:
+            self.undecided[LISTED] += sum(p in got for p in other)
+
+    def subvolumes(self):
+        a = self.ask("subvolumes", "subvolumes", check.IMAGE)
+        got = a and check.DELETED.sub(rb"\1", a.out)
+        if a and a.code == check.OK and got != self.target.subvolumes:
+            self.wrong("subvolumes", a, "not right" + check.first_difference(self.target.subvolumes, got))
+
+    def exported(self, command, *options):
+        """bcm's answer to an export, what it wrote, and what it says of which path."""
+        a = self.ask(command, "export", *options, check.IMAGE, self.out)
+        try:
+            got, lists = check.exported(self.out) if os.path.isdir(self.out) else ({}, b"")
+        finally:
+            shutil.rmtree(self.out, ignore_errors=True)
+        return a, got, spoken((a.err if a else b"") + b"\n" + lists)
+
+    def given(self, command, a, got, says):
+        """That each entry in @got, under its real name, is right, or bcm @says something of it."""
+        truth = check.copied(self.target.truth)
+        for path, entry in sorted(got.items()):
+            want, said = truth.get(path), says.get(path, set())
+            wrong = ["is not in the image"] if want is None else [k for k in manifest.FIELDS if entry[k] != want[k]]
+            if not wrong or said - {NOTE}:
+                continue
+            if NOTE in said and want and want["kind"] == entry["kind"] == "f" and wrong == ["sha256"]:
+                self.undecided[NOTED] += 1
+            elif not self.older(path, entry):
+                self.wrong(command, a, "%s: %s: not a word of it" % (esc(path), ", ".join(wrong)))
+
+    def export(self):
+        """The files to ask cat for: some that the export did not give, and some that it gave."""
+        a, got, says = self.exported("export")
+        truth = check.copied(self.target.truth)
+        if a:
+            self.given("export", a, got, says)
+            for path in sorted(set(truth) - set(got)):
+                if missing_is_said(says, path):
+                    if a.code == check.OK and truth[path]["kind"] not in check.SPECIAL:
+                        self.wrong("export", a, "%s: missing" % esc(path))
+                elif a.code in SAYS_DAMAGE + (TOO_BIG,):
+                    self.undecided[UNNAMED] += a.code == check.READ
+                elif not self.older(path, None):
+                    self.wrong("export", a, "%s: missing without a word" % esc(path))
+        files = sorted(p for p, e in truth.items() if e["kind"] == "f")
+        return check.spread([p for p in files if p not in got], CATS) + check.spread([p for p in files if p in got], CATS)
+
+    def cat(self, files):
+        for path in files:
+            a = self.ask("cat", "cat", check.IMAGE, esc(path))
+            want = self.target.truth[path]
+            if not a or a.code != check.OK or a.sha256 == want["sha256"]:
+                continue
+            if a.size == want["size"] and NOTE in spoken(a.err).get(path, set()):
+                self.undecided[NOTED] += 1
+            elif not self.older(path, dict(want, size=a.size, sha256=a.sha256)):
+                self.wrong("cat", a, "%s: other content, %d bytes" % (esc(path), a.size))
+
+    def rescue(self):
+        """What is saved has a name that says so, and is named; under a real name it must be right."""
+        a, got, says = self.exported("rescue", "--rescue")
+        if not a:
+            return
+        saved = {p for p, e in got.items() if e["kind"] != "d" and re.search(rb"\.(incomplete|unverified)", p.rpartition(b"/")[2])
+                 and p not in self.target.truth}
+        folders = {p for p, e in got.items() if e["kind"] == "d" and p in self.target.truth}  # for what is saved in them
+        self.given("rescue", a, {p: e for p, e in got.items() if p not in saved | folders}, says)
+        if saved and a.code == check.OK:
+            self.wrong("rescue", a, "%d files saved from an image that is not said to be damaged" % len(saved))
+        text = check.plain(a.err) + b"".join(says)
+        good = {check.unverified(p): e["sha256"] for p, e in self.target.truth.items()}
+        for path in sorted(saved):
+            if path.rpartition(b"/")[2] not in text and not self.is_said(says, path):
+                self.wrong("rescue", a, "%s: saved without a word" % esc(path))
+            if path in good and good[path] != got[path]["sha256"]:
+                self.undecided[UNVERIFIED] += 1
+
+    @staticmethod
+    def is_said(says, saved):
+        """Whether bcm @says something of the file that was @saved under another name."""
+        return any(re.sub(rb"\.(incomplete|unverified)(-\d+)?", b"", saved) == p for p in says)
+
+
+def attack(target, task, program, limit, memory, directory):
+    with tempfile.TemporaryDirectory(dir=directory) as d:
+        return Attack(target, task, check.Reader(program, limit, memory), d).run()
+
+
+def attack_all(jobs, tasks, *args):
+    """The result of each of @tasks, @jobs at a time; @args as attack() takes them, the target first."""
+    target, *others = args
+    if jobs == 1:
+        for task in tasks:
+            yield attack(target, task, *others)
+        return
+    pool = concurrent.futures.ProcessPoolExecutor(jobs)
+    try:
+        for f in [pool.submit(attack, target, task, *others) for task in tasks]:
+            yield f.result()
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
+class Tally:
+    """What came of all variants."""
+    def __init__(self):
+        self.report, self.recipes = check.Report({}), []
+        self.verdicts, self.undecided, self.variants = collections.Counter(), collections.defaultdict(list), 0
+        self.hung = self.runs = self.peak = 0
+
+    def add(self, target, r):
+        name = "%s, image %d, seed %s, %s" % (target.name, r.task.number, r.task.seed, r.task.name)
+        self.variants += 1
+        self.runs += r.runs
+        self.peak = max(self.peak, r.peak)
+        self.verdicts[r.verdict or "failed"] += 1
+        for kind, command, text in r.failures:
+            self.report.fail(kind, name, command, text)
+        self.hung += any(kind == "hang" for kind, _, _ in r.failures)
+        for what, n in r.undecided.items():
+            if n:
+                self.undecided[what].append((n, name))
+        if r.failures or r.verdict == "undecided":
+            self.recipes.append("%s\t%d\t%s\t%s" % (target.name, r.task.number, r.task.seed,
+                                                    hostile.line(r.task.name, r.task.how).rstrip("\n")))
+
+    def end(self):
+        for what, where in sorted(self.undecided.items()):
+            print("not decided: %s: %d times in %d variants, first in: %s" % (
+                what, sum(n for n, _ in where), len(where), where[0][1]))
+        if self.recipes:
+            print("recipes: row, image, seed, variant, what, size or bits")
+            print("\n".join(self.recipes))
+        return self.report.end()
+
+
+def run(options):
+    bundle = check.Bundle(options.bundle, False)
+    healthy = [r for r in bundle.rows if r not in check.REFUSED and r not in check.DAMAGED and r not in check.PLANNED]
+    chosen = options.row or (healthy if options.wide else DEFAULT)
+    unknown = set(chosen) - set(bundle.rows)
+    if unknown:
+        raise check.BadBundle("no such row: %s" % ", ".join(sorted(unknown)))
+    program, tally, wanted = os.path.abspath(options.bcm), Tally(), 0
+    print("hostile: %s" % check.Reader(program, options.limit).ask(["version"]).out.decode().strip(), flush=True)
+    for name in chosen:
+        with tempfile.TemporaryDirectory(prefix="hostile.") as work:
+            target = Target(bundle, name, work)
+            tasks = list(target.tasks(options.seeds))
+            if options.seed:
+                tasks = [Task(n, options.seed, *v) for n, path in enumerate(target.images)
+                         for v in hostile.listing(path, options.seed)]
+            if options.variant:
+                tasks = [t for t in tasks if t.name == options.variant]
+            wanted += len(tasks)
+            before = collections.Counter(tally.verdicts)
+            for result in attack_all(options.jobs, tasks, target, program, options.limit, options.memory << 20, work):
+                tally.add(target, result)
+                if tally.hung == check.MAX_HANGS:
+                    break
+            print("%-20s %s" % (name, ", ".join("%s %d" % v for v in sorted((tally.verdicts - before).items()))), flush=True)
+        if tally.hung == check.MAX_HANGS:
+            tally.report.fail("hang", name, "run", "not all was asked: %d variants hung" % tally.hung)
+            break
+    if not wanted:
+        raise check.BadBundle("no such variant")
+    code = tally.end()
+    print("hostile: %s: %d variants of %d rows, %d runs of bcm, at most %d MiB of memory: %s" % (
+        "FAILED" if code else "ok", tally.variants, len(chosen), tally.runs, tally.peak >> 20,
+        ", ".join("%s %d" % v for v in sorted(tally.verdicts.items()))))
+    return code
+
+
+def positive(text):
+    if int(text) < 1:
+        raise ValueError(text)
+    return int(text)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("bundle")
+    parser.add_argument("bcm")
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--wide", action="store_true", help="every row that is not refused or damaged as it is")
+    which.add_argument("--row", action="append", default=[], help="only this row (repeatable)")
+    parser.add_argument("--seeds", type=positive, default=1, help="how many times 32 variants of each image file (default: 1)")
+    parser.add_argument("--seed", help="this seed instead")
+    parser.add_argument("--variant", help="only the variants of this name")
+    parser.add_argument("--jobs", type=positive, default=1, help="variants at a time (default: 1)")
+    parser.add_argument("--limit", type=positive, default=60, help="seconds one run of bcm may take (default: 60)")
+    parser.add_argument("--memory", type=positive, default=check.MAX_MEMORY >> 20,
+                        help="MiB of memory one run may hold (default: %(default)s)")
+    options = parser.parse_args(argv)
+    check.keep_out_of_tmp()
+    os.environ.setdefault("TMPDIR", tempfile.gettempdir())  # for the processes of --jobs
+    try:
+        return run(options)
+    except (check.BadBundle, check.Crash, check.Hang) as e:
+        print("FAIL: %s" % e)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

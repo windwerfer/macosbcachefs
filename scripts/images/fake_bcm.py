@@ -189,10 +189,12 @@ def main():
         if "write" in lie:
             with open(first, "ab") as f:
                 f.write(b"!")
+        held = bytearray(b"x") * (lie.get("memory", 0) << 20)
         if "hang" in lie:
             time.sleep(600)
         if "crash" in lie:
             os.kill(os.getpid(), signal.SIGABRT)
+        del held
     sys.stderr.write(err)
     sys.stdout.buffer.write(out)
     sys.stdout.flush()

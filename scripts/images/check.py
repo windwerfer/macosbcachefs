@@ -13,6 +13,7 @@ The manifests are read by the modules of bcachefs-test-images, which scripts/ima
 
 import argparse
 import collections
+import contextlib
 import errno
 import gzip
 import hashlib
@@ -25,6 +26,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 sys.dont_write_bytecode = True
@@ -98,12 +100,19 @@ MIN_SUPER_LINES = 20  # a shorter show-super of upstream's is an error message
 MAX_HANGS = 3  # rows; after that the rest is not asked: each would wait for the limit again
 MAX_SHOWN = 60  # failures printed
 MAX_FILE = 256 << 20  # bytes bcm may write to one file; the largest in any row has 7 MB
+MAX_MEMORY = 2 << 30  # bytes of memory bcm may hold; not of address space, of which the engine reserves gigabytes
 MAX_SAID = 4 << 20  # bytes of bcm's messages that are read
 BLOCK = 1 << 20
 
 
 class Crash(Exception):
     """bcm ended by a signal, or with an exit code that is none of its own."""
+    kind = "crash"
+
+
+class TooMuchMemory(Crash):
+    """bcm held more memory than the limit."""
+    kind = "memory"
 
 
 class Hang(Exception):
@@ -142,10 +151,39 @@ def stacks(pid):
     return "\n" + r.stdout.decode(errors="replace")
 
 
+def resident(pid):
+    """The bytes of memory that process @pid holds; 0 if it ended."""
+    r = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return int(r.stdout or 0) * 1024
+
+
 class Reader:
-    """The program bcm, each run with a time limit."""
-    def __init__(self, program, limit):
-        self.program, self.limit, self.asked = program, limit, 0
+    """The program bcm, each run with a time limit and a limit of memory."""
+    def __init__(self, program, limit, memory=MAX_MEMORY):
+        self.program, self.limit, self.memory, self.asked = program, limit, memory, 0
+        self.peak = 0  # the most memory a run held, in bytes; not less than this program's own at its start
+
+    def wait(self, p, shown, err):
+        """Until @p has ended; one past a limit is left running, for the caller to kill."""
+        started = looked = time.monotonic()
+        held = 0
+        while p.returncode is None and held <= self.memory:
+            pid, status, usage = os.wait4(p.pid, os.WNOHANG)
+            now = time.monotonic()
+            if pid:
+                p.returncode = os.waitstatus_to_exitcode(status)
+                held = usage.ru_maxrss * (1 if SYSTEM == "macos" else 1024)
+                self.peak = max(self.peak, held)
+            elif now - started > self.limit:
+                where = stacks(p.pid)
+                raise Hang("%s: no end within %d s: %s%s" % (shown, self.limit, tail(said(err)), where))
+            elif now - looked > 1:
+                held, looked = resident(p.pid), now
+            else:
+                time.sleep(0.01)
+        if held > self.memory:
+            raise TooMuchMemory("%s: %d MiB of memory, the limit is %d: %s" % (
+                shown, held >> 20, self.memory >> 20, tail(said(err))))
 
     def ask(self, args, secret=b"", keep=True):
         """@secret on stdin, always a pipe: at a terminal bcm would wait for a passphrase. The output goes through a
@@ -156,10 +194,10 @@ class Reader:
             p = subprocess.Popen([self.program, *args], stdin=subprocess.PIPE, stdout=out, stderr=err,
                                  start_new_session=True, preexec_fn=limit_files)
             try:
-                p.communicate(secret, self.limit)
-            except subprocess.TimeoutExpired:
-                where = stacks(p.pid)
-                raise Hang("%s: no end within %d s: %s%s" % (shown, self.limit, tail(said(err)), where)) from None
+                with contextlib.suppress(BrokenPipeError):  # it need not read it
+                    with p.stdin:
+                        p.stdin.write(secret)
+                self.wait(p, shown, err)
             finally:
                 if p.poll() is None:
                     os.killpg(p.pid, signal.SIGKILL)
@@ -175,7 +213,7 @@ class Reader:
 
 class Report:
     """The failures, by kind; and which of the @expected differences occurred."""
-    KINDS = ("wrong answer", "crash", "hang", "image changed", "expectation", "bundle")
+    KINDS = ("wrong answer", "crash", "hang", "memory", "image changed", "expectation", "bundle")
 
     def __init__(self, expected):
         self.expected = expected  # (row, command, difference) -> reason
@@ -378,10 +416,14 @@ def exported(directory):
     return entries, lists
 
 
+def plain(text):
+    """@text of bcm's without its escapes."""
+    return re.sub(rb"\\x([0-9a-f]{2})|\\\\", lambda m: bytes([int(m[1], 16)]) if m[1] else b"\\", text)
+
+
 def names(text, path):
     """Whether bcm's message @text names @path, escaped as in a listing or not."""
-    plain = re.sub(rb"\\x([0-9a-f]{2})|\\\\", lambda m: bytes([int(m[1], 16)]) if m[1] else b"\\", text)
-    return b"/" + path in plain
+    return b"/" + path in plain(text)
 
 
 def named(text):
@@ -530,7 +572,7 @@ class Row:
                 self.report.complete(self.name, command)
                 runs[command] = self.reader.asked - before
             except Crash as e:
-                self.report.fail("crash", self.name, command, str(e))
+                self.report.fail(e.kind, self.name, command, str(e))
             except Hang as e:
                 self.report.fail("hang", self.name, command, "%s; the rest of this row was not asked" % e)
                 raise
