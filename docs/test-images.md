@@ -34,6 +34,7 @@ them. A bundle holds answers only if every check passed when it was made; withou
 | `export`, only with `--export` | everything it wrote, compared with the manifest: next section |
 | `export --rescue`, only with `--export` | the rows below: what it saved, under which name, with whose data |
 | refusals | exit code, message, and no output |
+| every row that was shut down | no answer calls it an older state or a disk not removed safely; `unclean` and `cut-off` were not shut down |
 | damaged rows | exit code 6, the damaged entry named, everything healthy still right |
 | encrypted | nothing without the right passphrase, which no message prints |
 
@@ -100,8 +101,8 @@ the export did not give and two that it gave. **A failure is:**
 
 | Counted | Why |
 |---|---|
-| an older state, said with exit code 6 | Only in the row `unclean`, and only if the damage is in the journal. A file may be missing or shorter there, and have the time at which `format` made it; one that never was in the row, is larger, has its full size and other data, or another mode, link target or time, is a failure. The journal of a filesystem that was shut down cleanly is not read, so in all other rows any other state is a failure. If `bcm` says only that the image is damaged, it has to name each file and folder that is not right: the btrees can also hold a newer state |
-| the state of the flush before the newest, exit code 0, or 5 from `cat` | By the same rules, and only with the note that the disk was not removed safely. `hostile.py` reads the numbers of the flushes in the journal of the undamaged image, and the number up to which `fs/` says that it replayed must be the last but one. Any other older state needs exit code 6 ([choices](agents/choices.md)) |
+| an older state, said with exit code 6 | Only in the row `unclean`, and only if the damage is in the journal. A file may be missing or shorter there, and have the time at which `format` made it; one that never was in the row, is larger, has data that are not the beginning of the right ones, or another mode, link target or time, is a failure. The journal of a filesystem that was shut down cleanly is not read, so in all other rows any other state is a failure. If `bcm` says only that the image is damaged, it has to name each file and folder that is not right: the btrees can also hold a newer state |
+| the state of the flush before the newest, exit code 0, or 5 from `cat` | By the same rules, and only with the note that the disk was not removed safely. `hostile.py` reads the numbers of the flushes in the journal of the undamaged image, and the number up to which `fs/` says that it replayed must be the last but one. A file may be missing only if the journal names it first after that flush. Any other older state needs exit code 6 ([choices](agents/choices.md)) |
 | another line of `show-super`, exit code 0 | Only for an image file whose superblock has no checksum, and only if `bcm` says so: [G37](gaps.md) |
 | other data in a file with a note, exit code 0 | [G22](gaps.md) |
 | something missing, or another line in a listing, with only the exit code to say so | exit code 6 is for the whole image; how much more `bcm` could name is not known here. `list` names an entry whose inode it cannot verify, but only the first 100: such a line is not counted |

@@ -63,6 +63,13 @@ LIES = [
     ("super: exit code", "v1.40-plain", {"command": "show-super", "code": 6}, "show-super: exit 6 instead of 0"),
     ("super of a refused image", "future-major", {"command": "show-super", "code": 6}, "refusal: show-super: not as on Linux"),
     ("list: exit code", "v1.40-plain", {"command": "list", "code": 6}, "list: exit 6 instead of 0"),
+    ("a note on a row that was shut down", "v1.40-plain", {"command": "list", "more": "bcm: note: %s.\n" % check.UNSAFE.decode()},
+     "v1.40-plain: list: it was shut down, but bcm says: This disk was not removed safely"),
+    ("the same on a damaged row", "cut-off-clean", {"command": "cat", "more": "bcm: note: %s.\n" % check.UNSAFE.decode()},
+     "cut-off-clean: cat: it was shut down, but bcm says: This disk"),
+    ("an older state of a row that was shut down", "trust",
+     {"command": "subvolumes", "code": 6, "more": "bcm: %s: x\n" % check.OLDER_STATE.decode()},
+     "trust: subvolumes: it was shut down, but bcm says: this is an older state"),
     ("list: an entry is missing", "v1.40-plain", {"command": "list", "out": [r"^[^\n]* modes/readonly\n", ""]},
      "only in image: modes/readonly"),
     ("list: an entry too many", "v1.40-plain", {"command": "list", "out": [r"\Z", "d 0755 0 1.000000000 more\n"]},
@@ -587,10 +594,11 @@ class Test(unittest.TestCase):
                 self.lie(dict(lie, command="subvolumes", memory=300))
                 self.assert_fails("memory: v1.40-plain: subvolumes: subvolumes", self.check_quickly("--row", "v1.40-plain"))
 
-    def attack(self, *args, unchecked=False, numbers=(2, 4, 7)):
+    def attack(self, *args, unchecked=False, numbers=(2, 4, 7), named=(7,)):
         """hostile.py; the images of the tests have no superblock to tell where the journal is, or whether it has a
-        checksum. All of the first block is a journal, whose flushes have these @numbers."""
-        with mock.patch.object(hostile, "flushes", return_value=set(numbers)), \
+        checksum. All of the first block is a journal, whose flushes have these @numbers; the entries @named name a file."""
+        written = [(n, True, b"f00000" if n in named else b"") for n in numbers]
+        with mock.patch.object(hostile, "entries", return_value=written), \
                 mock.patch.object(hostile, "journal", return_value=[(0, check.BLOCK)]), \
                 mock.patch.object(hostile, "no_checksum", return_value=unchecked):
             return run(self.bundle, self.program, "--limit", LIMIT, *args, program=hostile)
@@ -659,6 +667,8 @@ class Test(unittest.TestCase):
         with mock.patch.object(hostile, "touches", return_value=False):
             self.assert_fails("1 entries are not right", self.attack_once("unclean"))
         self.assert_fails("1 entries are not right", self.attack_once("unclean", numbers=(7,)))
+        for named in ((), (2,), (4,), (4, 7)):  # it was there before the newest flush
+            self.assert_fails("1 entries are not right", self.attack_once("unclean", named=named))
         for lie, failure in zip(OLDER_LIES, ("list: exit 0: 1 entries are not right", "cat: exit 0: ",
                                              "export: exit 0: d0/f00000: missing without a word")):
             for more in ("", NOTED, REPLAYED % 4, REPLAYED % 2 + NOTED, REPLAYED % 7 + NOTED, ONE_BACK + OLDER_WORDS["more"]):
@@ -668,7 +678,7 @@ class Test(unittest.TestCase):
         gone = {"command": "cat", "code": 5, "err": "x\n", "out": [r"\A.*\Z", ""]}
         self.lie(gone)
         self.assert_fails(": cat: exit 5: d0/f00000: it is in the image", self.attack_once("unclean"))
-        self.lie(dict(gone, more=ONE_BACK))
+        self.lie(dict(gone, args="d0/f00000", more=ONE_BACK))
         code, out = self.attack_once("unclean")
         self.assertEqual(code, 0, out)
         self.assertIn(": cat: d0/f00000 is missing", out)
@@ -677,10 +687,19 @@ class Test(unittest.TestCase):
             with self.subTest(never):
                 self.lie({"command": "list", "out": never, "more": ONE_BACK})
                 self.assert_fails("1 entries are not right", self.attack_once("unclean"))
+        path = os.path.join(self.dir, "tree")
+        self.addCleanup(shutil.rmtree, path)
+        with open(os.path.join(os.fsencode(rows.generate("unclean", path)[0]), b"d0/f00000"), "rb") as f:
+            start = f.read(8).decode("latin-1")
+        for text, right in ((start, True), (start[:-1] + chr(ord(start[-1]) ^ 1), False)):
+            self.lie({"command": "cat", "args": "d0/f00000", "out": [r"\A.*\Z", ""], "bytes": text, "more": ONE_BACK})
+            code, out = self.attack_once("unclean")
+            self.assertEqual(code, 0 if right else 1, out)
+            self.assertIn("not decided: " + hostile.OLDER if right else "d0/f00000: other content, 8 bytes", out)
         self.lie({"command": "export", "tree": [["chmod", "d0/f00000", 0o600]], "more": ONE_BACK})
         self.assert_fails("export: exit 0: d0/f00000: perm: not a word of it", self.attack_once("unclean"))
 
-    def test_the_flushes_of_a_journal(self):
+    def test_the_entries_of_a_journal(self):
         """By the magic made from the superblock's internal UUID, and only whole ones."""
         self.assertEqual(hostile.crc32c(b"123456789"), 0xe3069283)
         path = os.path.join(self.dir, "journal")
@@ -697,7 +716,9 @@ class Test(unittest.TestCase):
                 f.seek(at)
                 f.write(what)
             f.truncate(24576)
-        self.assertEqual(hostile.flushes(path, [(8192, 16384)]), {3, 5})
+        found = list(hostile.entries(path, [(8192, 16384)]))
+        self.assertEqual([e[:2] for e in found], [(3, True), (5, True), (6, False), (7, False)])
+        self.assertTrue(all(e[2].endswith(b"contents") for e in found))
 
     def test_a_killed_writer_leaves_an_older_state(self):
         """check.py takes that for right in the row `unclean`, if the exit code says it too."""
@@ -712,18 +733,23 @@ class Test(unittest.TestCase):
             self.assert_fails("unclean: %s: " % lie["command"], self.check_quickly("--row", "unclean", "--export"))
 
     def test_what_a_killed_format_leaves(self):
-        file = {"kind": "f", "perm": 0o4644, "size": 5, "mtime": "7.5", "sha256": "a", "target": None}
+        path = os.path.join(self.dir, "whole")
+        with open(path, "wb") as f:
+            f.write(b"12345")
+        sha = lambda data: check.hashlib.sha256(data).hexdigest()
+        file = {"kind": "f", "perm": 0o4644, "size": 5, "mtime": "7.5", "sha256": sha(b"12345"), "target": None}
         link = dict(file, kind="l", perm=0o777, sha256="-", target=b"to")
         for whole, change, possible in (
-                (file, {}, True), (file, {"sha256": "-"}, True), (file, {"size": 4, "sha256": "b"}, True),
+                (file, {}, True), (file, {"sha256": "-"}, True), (file, {"size": 4, "sha256": sha(b"1234")}, True),
+                (file, {"size": 0, "sha256": sha(b"")}, True), (file, {"size": 4, "sha256": sha(b"1235")}, False),
                 (file, {"perm": 0o644, "mtime": "100.0"}, True), (file, {"mtime": "160.9"}, True),
                 (file, {"sha256": "b"}, False), (file, {"size": 6, "sha256": "-"}, False), (file, {"perm": 0}, False),
                 (file, {"mtime": "99.9"}, False), (file, {"mtime": "161.0"}, False), (file, {"kind": "d"}, False),
                 (dict(file, mtime="-"), {"mtime": "9.0"}, True),
                 (link, {}, True), (link, {"size": 0}, True), (link, {"target": b"else"}, False)):
             with self.subTest(change, kind=whole["kind"]):
-                self.assertEqual(hostile.could_be(whole, dict(whole, **change), 100), possible)
-        self.assertFalse(hostile.could_be(None, file, 100))
+                self.assertEqual(hostile.could_be(whole, dict(whole, **change), 100, path), possible)
+        self.assertFalse(hostile.could_be(None, file, 100, path))
 
     def test_a_superblock_without_a_checksum(self):
         """Another field is no failure only if there is no checksum, and bcm says so."""

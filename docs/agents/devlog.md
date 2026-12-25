@@ -67,3 +67,7 @@ One short entry per finished piece of work, append-only, oldest first.
 - 2026-12-25, goal 2: the points of a review of how `bcm` tells what a journal lost: it looks at every bucket, a failed read is no
   silence, entries lost before the last use do not count, and missing numbers alone are the note ([choices](choices.md),
   [pitfalls](../pitfalls.md), [G28, G52, G53](../gaps.md)). Only rustfmt ran on it; it is not compiled yet.
+- 2026-12-25, goal 2: `check.py` fails if `bcm` calls a row that was shut down an older state or a disk not removed safely, and
+  `hostile.py` compares a file that is cut short with the beginning of the right one, and takes a missing one for right only if
+  the journal names it after the last flush but one ([test images](../test-images.md#damaged-copies)). The tests of the image
+  check ran; the checks did not run with this state of `bcm` yet.

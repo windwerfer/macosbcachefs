@@ -24,7 +24,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import check  # noqa: E402
-from bti import hostile, manifest, superblock  # noqa: E402  check.py has set the path
+from bti import hostile, manifest, rows, superblock  # noqa: E402  check.py has set the path
 from check import esc, unesc  # noqa: E402
 
 DEFAULT = ("unclean",)  # for every push: its journal is replayed, and it is quick
@@ -43,7 +43,7 @@ SECTOR = 512
 JSET_MAGIC = 0x245235c1a3625032  # with the first half of the internal UUID: how a journal entry begins (fs/sb/io.rs)
 UUID, HEADER = 40, struct.Struct("<QQIIIIQ")  # its place in the superblock; an entry from byte 16, up to its last_seq
 CRC32C, NO_FLUSH = 1, 1 << 5  # in the flags of an entry: the kind of its checksum, in the lowest 4 bits; it is no flush
-UNSAFE = b"note: This disk was not removed safely."  # crates/bcm/src/left.rs
+UNSAFE = b"note: %s." % check.UNSAFE
 REPLAYED = re.compile(rb"replaying entries \d+-(\d+)")  # fs/journal/read.rs, on stderr
 
 # What nobody can decide, counted by these names
@@ -136,9 +136,9 @@ def crc_table():
 CRC_TABLE = tuple(crc_table())
 
 
-def flushes(path, ranges):
-    """The numbers of the whole flushes in the journal of the image @path, which is in the byte @ranges."""
-    out = set()
+def entries(path, ranges):
+    """(number, whether it is a flush, its bytes) of each whole entry in the journal of the image @path, which is in the byte
+    @ranges."""
     with open(path, "rb") as f:
         f.seek(superblock.SB_OFFSET + UUID)
         magic = struct.unpack("<Q", f.read(8))[0] ^ JSET_MAGIC
@@ -147,12 +147,11 @@ def flushes(path, ranges):
             data = f.read(end - start)
             for at in range(0, len(data) - 16 - HEADER.size, SECTOR):
                 found, seq, _, flags, u64s, _, last_seq = HEADER.unpack_from(data, at + 16)
-                if found != magic or flags & NO_FLUSH or not last_seq or flags & 15 != CRC32C:
+                if found != magic or flags & 15 != CRC32C:
                     continue
                 entry = data[at:at + 16 + HEADER.size + u64s * 8]
                 if crc32c(entry[16:]) == struct.unpack_from("<I", entry)[0]:
-                    out.add(seq)
-    return out
+                    yield seq, not flags & NO_FLUSH and last_seq != 0, entry
 
 
 def no_checksum(path):
@@ -193,10 +192,18 @@ def missing_is_said(says, path):
         path = path.rpartition(b"/")[0]
 
 
-def could_be(whole, entry, born):
+def starts_as(path, entry):
+    """Whether the data of @entry, if it is known, is the beginning of the file @path."""
+    if entry["kind"] != "f" or entry["sha256"] == "-":
+        return True
+    with open(path, "rb") as f:
+        return check.hashlib.sha256(f.read(entry["size"])).hexdigest() == entry["sha256"]
+
+
+def could_be(whole, entry, born, path):
     """Whether @entry can be what format, killed at any time, had made of @whole, the entry of the manifest, in the
-    filesystem that was @born then (seconds). It makes a file with its mode and a time of its own, writes the data, and
-    sets the size and the right time last."""
+    filesystem that was @born then (seconds), from the file @path. It
+    makes a file with its mode and a time of its own, writes the data, and sets the size and the right time last."""
     if whole is None or entry["kind"] != whole["kind"] or entry["target"] != whole["target"]:
         return False
     if entry["perm"] not in (whole["perm"], whole["perm"] & 0o777):  # an export leaves out setuid and the like
@@ -204,7 +211,7 @@ def could_be(whole, entry, born):
     if entry["mtime"] != whole["mtime"] and whole["mtime"] != manifest.UNKNOWN and \
             not born <= seconds(entry["mtime"]) <= born + KILLED:
         return False
-    return entry["size"] < whole["size"] or entry["size"] == whole["size"] and entry["sha256"] in ("-", whole["sha256"])
+    return entry["size"] <= whole["size"] and starts_as(path, entry)
 
 
 class Target:
@@ -228,12 +235,17 @@ class Target:
             raise check.BadBundle("%s: no recorded answer to %s; make the bundle with --export" % (name, e)) from e
         self.empty = "empty" in entry["flags"]
         self.subvolumes = check.subvolumes(bundle.read(entry["ops"]) if entry["ops"] else b"")
-        entries = check.without_lost_found(check.listed(self.listing))
-        self.truth = {p: dict(e, sha256=data.get(p, "-")) for p, e in entries.items()}
+        listed = check.without_lost_found(check.listed(self.listing))
+        self.truth = {p: dict(e, sha256=data.get(p, "-")) for p, e in listed.items()}
         self.unchecked = [no_checksum(path) for path in self.images]
         self.journals = [journal(path) for path in self.images] if self.unclean else []
-        numbers = set().union(*(flushes(path, ranges) for path, ranges in zip(self.images, self.journals)))
-        self.before = sorted(numbers)[-2] if len(numbers) > 1 else None  # the flush directly before the newest
+        written = [e for path, ranges in zip(self.images, self.journals) for e in entries(path, ranges)]
+        *_, self.before, newest = [None, None] + sorted({seq for seq, flush, _ in written if flush})  # the last two flushes
+        # What may be missing in the state of the flush before the newest: a file is there from the entry with its name on
+        old, new = (b"".join(data for seq, _, data in written if self.before and low < seq <= high)
+                    for low, high in ((0, self.before), (self.before, newest)))
+        self.recent = {p for p in self.truth for name in (p.rpartition(b"/")[2],) if name in new and name not in old}
+        self.tree = os.fsencode(rows.generate(name, directory)[0]) if self.unclean else b""  # what format was given
         self.born = seconds(check.listed(self.listing)[check.LOST_FOUND]["mtime"]) if self.unclean else 0
 
     def tasks(self, seeds):
@@ -318,18 +330,21 @@ class Attack:
     def older(self, command, a, path, entry):
         """Whether @entry, None if it is missing, can be what @path was before the last changes: a file of the row that
         is not there yet, or not all of it. The answer @a has to say so: with a note if it is the state of the flush directly
-        before the newest one of the undamaged journal, by the number that the engine gives; else it has to end with READ. If
-        bcm knows of other damage alone, the state can also be newer than the right one, as nothing tells any more which changes
-        in the btrees never got into the journal; then it has to name everything that is not right, whatever its age."""
+        before the newest one of the undamaged journal, by the number that the engine gives, and then only what this journal
+        names first after that flush may be missing; else it has to end with READ. If bcm knows
+        of other damage alone, the state can also be newer than the right one, as nothing tells any more which changes in the
+        btrees never got into the journal; then it has to name everything that is not right, whatever its age."""
         said = check.OLDER_STATE in a.err
         if said:
             right = a.code == check.READ
         else:
             replayed = {int(n) for n in REPLAYED.findall(a.err)}
-            right = a.code in (check.OK, check.NOT_FOUND) and UNSAFE in a.err and replayed == {self.target.before}
+            right = a.code in (check.OK, check.NOT_FOUND) and UNSAFE in a.err and replayed == {self.target.before} and (
+                entry is not None or path in self.target.recent)
         if not self.may_be_older or not right:
             return False
-        if entry is not None and not could_be(self.target.manifest.get(path), entry, self.target.born):
+        if entry is not None and not could_be(self.target.manifest.get(path), entry, self.target.born,
+                                              os.path.join(self.target.tree, path)):
             return False
         self.count(OLDER_SAID if said else OLDER, command, esc(path) + ("" if entry else " is missing"))
         return True

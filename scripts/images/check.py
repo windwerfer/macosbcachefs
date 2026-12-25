@@ -36,7 +36,7 @@ GENERATOR = OURS + "/test-images"  # scripts/lib.sh: IMAGES_REPO
 BTI = GENERATOR + "/bti"
 sys.path.insert(0, os.path.join(GENERATOR, "lib"))
 try:
-    from bti import manifest
+    from bti import manifest, rows
     from bti.manifest import esc, unesc
 except ImportError:
     sys.exit("check.py: no bcachefs-test-images in %s; run scripts/images/fetch.sh" % GENERATOR)
@@ -73,6 +73,7 @@ SPECIAL_COUNT = re.compile(rb"\b(\d+) special files? ")
 # bcm's exit codes (crates/bcm-core/src/error.rs); any other is a crash
 OK, OPEN, NOT_FOUND, READ = 0, 4, 5, 6
 OLDER_STATE = b"this is an older state of the image"  # crates/bcm/src/damage.rs
+UNSAFE = b"This disk was not removed safely"  # crates/bcm/src/left.rs
 CLEAN = (OK, 2, 3, OPEN, NOT_FOUND, READ, 7, 8)
 
 # Rows that must be refused, or fail: the exit code of every command that opens the filesystem, and its message
@@ -515,12 +516,21 @@ class Row:
         newest entries. The exit code has to be READ then."""
         return "unclean" in self.flags and OLDER_STATE in answer.err
 
+    @property
+    def shut_down(self):
+        """Whether the last writer shut the filesystem down. The flags in index.json do not say it of a row whose fixture was
+        killed; and the superblock of a refused row may say anything."""
+        return "unclean" not in self.flags and self.name not in rows.CRASHED and self.name not in REFUSED
+
     def ask(self, *args, images=None, secret=None, keep=True):
         """bcm's answer. After every run, also a crashed one, each image file must have the hash it had before."""
         image = ":".join(images or self.images)
         try:
-            return self.reader.ask([image if a == IMAGE else a for a in args], self.secret if secret is None else secret,
-                                   keep)
+            a = self.reader.ask([image if a == IMAGE else a for a in args], self.secret if secret is None else secret, keep)
+            for words in (UNSAFE, OLDER_STATE):
+                if self.shut_down and words in a.err:
+                    self.differs(args[0], "it was shut down, but bcm says: %s" % words.decode())
+            return a
         finally:
             after = [file_sha(path) for path in self.images]
             for path, old, new in zip(self.images, self.hashes, after):

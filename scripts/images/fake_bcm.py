@@ -177,6 +177,7 @@ def main():
         code = lie.get("code", code)
         if "out" in lie:
             out = re.sub(lie["out"][0].encode(), lie["out"][1].encode(), out, count=1, flags=re.S | re.M)
+            out += lie.get("bytes", "").encode("latin-1")
         err = lie.get("err", err)
         err = cut(lie.get("unsaid"), err) + lie.get("more", "")
         if "unlisted" in lie:
