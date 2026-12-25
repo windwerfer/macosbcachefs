@@ -362,54 +362,57 @@ impl Image {
         Ok(buf[..len].to_vec())
     }
 
-    /// Every subvolume, by ID, with the path of its root as upstream's
-    /// inum_to_path() finds it (a note in it when the walk up stopped).
-    pub fn subvolumes(&self) -> Result<Vec<Subvol>> {
-        let fs = self.fs();
-        let trans = bcachefs_kernel::btree_trans!(fs);
-        let mut keys: Vec<(u64, Subvolume)> = Vec::new();
-        let mut iter = BtreeIter::new(&trans, Btree::subvolumes, POS_MIN, BtreeIterFlags::empty());
-        iter.for_each(&trans, |_, _, k| {
-            if let Some(v) = subvolume::val(k) {
-                keys.push((k.k.p.offset, v));
-            }
-            Ok(())
+    /// Every subvolume by its ID, or why it cannot be told; and the error that the
+    /// reading of them ended with.
+    pub fn subvolumes(&self) -> (Vec<(u64, Result<Subvol>)>, Result<()>) {
+        let mut keys: Vec<(u64, Option<Subvolume>)> = Vec::new();
+        let read = {
+            let trans = bcachefs_kernel::btree_trans!(self.fs());
+            let flags = BtreeIterFlags::empty();
+            let mut iter = BtreeIter::new(&trans, Btree::subvolumes, POS_MIN, flags);
+            iter.for_each(&trans, |_, _, k| {
+                keys.push((k.k.p.offset, subvolume::val(k)));
+                Ok(())
+            })
+        };
+        let read = self
+            .noted(read)
+            .map_err(|e| engine_error(Class::Read, "reading the subvolumes", &e));
+        let found = keys.into_iter().map(|(id, v)| (id, self.subvolume(id, v)));
+        (found.collect(), read)
+    }
+
+    /// The subvolume with this ID, whose key holds @v; None if that is no subvolume's.
+    /// Its path is as upstream's inum_to_path() finds it, with a note in it when the
+    /// walk up stopped.
+    fn subvolume(&self, id: u64, v: Option<Subvolume>) -> Result<Subvol> {
+        let (Ok(id), Some(v)) = (u32::try_from(id), v) else {
+            let why = "its ID or its key is none of a subvolume: the image is damaged";
+            return Err(Error::new(Class::Read, why));
+        };
+        let root = SubvolInum {
+            subvol: id,
+            inum: v.inode.get(),
+        };
+        let trans = bcachefs_kernel::btree_trans!(self.fs());
+        let mut path = Printbuf::new();
+        let found = trans.lockrestart_do(|t| namei::inum_to_path(t, root, &mut path));
+        self.noted(found)
+            .map_err(|e| engine_error(Class::Read, "its path", &e))?;
+        Ok(Subvol {
+            id,
+            ro: v.ro(),
+            snapshot: v.snap(),
+            state: match v.state_compat() {
+                SubvolumeState::live => SubvolState::Live,
+                SubvolumeState::unlinked => SubvolState::Unlinked,
+                SubvolumeState::deleted => SubvolState::Deleted,
+                s => SubvolState::Unknown(s.0),
+            },
+            creation_parent: v.creation_parent.get(),
+            fs_path_parent: v.fs_path_parent.get(),
+            path: path.as_bytes().to_vec(),
         })
-        .map_err(|e| engine_error(Class::Read, "reading the subvolumes", &e))?;
-        drop(iter);
-        let mut out = Vec::with_capacity(keys.len());
-        for (id, v) in keys {
-            let id = u32::try_from(id).map_err(|_| {
-                Error::new(
-                    Class::Read,
-                    format!("subvolume {id}: not an ID: the image is damaged"),
-                )
-            })?;
-            let root = SubvolInum {
-                subvol: id,
-                inum: v.inode.get(),
-            };
-            let mut path = Printbuf::new();
-            trans
-                .lockrestart_do(|t| namei::inum_to_path(t, root, &mut path))
-                .map_err(|e| engine_error(Class::Read, &format!("subvolume {id}'s path"), &e))?;
-            let state = v.state_compat();
-            out.push(Subvol {
-                id,
-                ro: v.ro(),
-                snapshot: v.snap(),
-                state: match state {
-                    SubvolumeState::live => SubvolState::Live,
-                    SubvolumeState::unlinked => SubvolState::Unlinked,
-                    SubvolumeState::deleted => SubvolState::Deleted,
-                    s => SubvolState::Unknown(s.0),
-                },
-                creation_parent: v.creation_parent.get(),
-                fs_path_parent: v.fs_path_parent.get(),
-                path: path.as_bytes().to_vec(),
-            });
-        }
-        Ok(out)
     }
 
     /// The files with an operation that recovery would finish, which this reader

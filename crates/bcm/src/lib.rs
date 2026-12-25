@@ -27,7 +27,7 @@ use bcachefs_kernel::posix::inode::InodeUnpacked;
 use bcachefs_kernel::snapshots::subvolume::SubvolInum;
 use bcm_core::cli::{self, Command, Source};
 use bcm_core::error::{Class, Error, Result};
-use bcm_core::listing::{Entry, Kind};
+use bcm_core::listing::{Entry, Kind, Subvol};
 use engine::Image;
 use export::{How, export};
 use host::System;
@@ -121,11 +121,10 @@ fn dispatch(c: Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> 
             };
             export(img, &System, &path, &dir, how, report)
         }),
-        Command::Subvolumes { source } => reading(&source, err, |img, _| {
-            for s in img.subvolumes()? {
-                write_out(out, format!("{}\n", s.line()).as_bytes())?;
-            }
-            Ok(())
+        Command::Subvolumes { source } => reading(&source, err, |img, report| {
+            let (found, read) = img.subvolumes();
+            subvolumes(found, out, report)?;
+            read
         }),
     }
 }
@@ -163,6 +162,21 @@ fn entry(img: &dyn Tree, path: Vec<u8>, inum: SubvolInum, bi: &InodeUnpacked) ->
         mtime_nsec,
         target,
     })
+}
+
+/// A line for each subvolume that was @found; one that cannot be told is noted.
+fn subvolumes(
+    found: Vec<(u64, Result<Subvol>)>,
+    out: &mut dyn Write,
+    report: &mut Report<'_>,
+) -> Result<()> {
+    for (id, subvol) in found {
+        match subvol {
+            Ok(s) => write_out(out, format!("{}\n", s.line()).as_bytes())?,
+            Err(e) => report.unread(&format!("subvolume {id}"), e),
+        }
+    }
+    Ok(())
 }
 
 /// An error if nobody can tell whether a change of the file @inum was cut off: its
@@ -435,6 +449,32 @@ mod tests {
             assert_eq!((e.class, &out[..]), (Class::Read, &b"12"[..]));
             assert_eq!(e.msg, format!("/f: {index} ({what})"));
         }
+    }
+
+    #[test]
+    fn a_subvolume_that_cannot_be_told_is_named_and_the_others_listed() {
+        let good = |id: u32, path: &str| {
+            let s = Subvol {
+                id,
+                ro: false,
+                snapshot: false,
+                state: bcm_core::listing::SubvolState::Live,
+                creation_parent: 0,
+                fs_path_parent: 0,
+                path: path.into(),
+            };
+            (u64::from(id), Ok(s))
+        };
+        let bad = Err(Error::new(Class::Read, "its path: EIO"));
+        let found = vec![good(1, "/"), (7, bad), good(8, "/s")];
+        let mut out = Vec::new();
+        let (code, said) = ended(|report| subvolumes(found, &mut out, report));
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(out, b"1 - 0 0 /\n8 - 0 0 /s\n");
+        assert!(
+            said.starts_with("bcm: not read: subvolume 7: its path: EIO\n"),
+            "{said}"
+        );
     }
 
     #[test]
