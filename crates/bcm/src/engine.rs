@@ -44,9 +44,11 @@ use bcm_core::cli::Source;
 use bcm_core::error::{Class, Error, Result};
 use bcm_core::listing::{Kind, Subvol, SubvolState};
 use bcm_core::names::printable;
+use rustix::fs::OFlags;
 use std::cell::OnceCell;
 use std::ffi::CString;
 use std::ops::{ControlFlow, Range, RangeInclusive};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Once;
 
@@ -113,11 +115,26 @@ fn device(image: &Path) -> Result<CString> {
 }
 
 /// What a missing or unreadable image file looks like, before fs/ says it
-/// differently: a host error, not a damaged filesystem.
+/// differently: a host error, not a damaged filesystem. What is neither a file nor
+/// a disk is not opened: the open of a pipe waits for somebody to write to it.
 fn check_readable(image: &Path) -> Result<()> {
-    std::fs::File::open(image)
+    let said = |e| host(host_shown(image), &e);
+    let kind = std::fs::metadata(image).map_err(said)?.file_type();
+    // a Mac's /dev/rdisk is a character device
+    let disk = kind.is_block_device() || (cfg!(target_os = "macos") && kind.is_char_device());
+    if !kind.is_file() && !disk {
+        return Err(Error::new(
+            Class::HostIo,
+            format!("{}: neither a file nor a disk", host_shown(image)),
+        ));
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        // should it have become a pipe since
+        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
+        .open(image)
         .map(drop)
-        .map_err(|e| host(host_shown(image), &e))
+        .map_err(said)
 }
 
 fn read_only_opts() -> OptsGiven {
@@ -845,6 +862,22 @@ mod tests {
             Class::Read
         );
         assert_eq!(check_symlink_size(u64::MAX).unwrap_err().class, Class::Read);
+    }
+
+    #[test]
+    fn what_is_neither_a_file_nor_a_disk_is_refused_and_not_waited_for() {
+        let pipe = std::env::temp_dir().join(format!("bcm-engine-{}-pipe", std::process::id()));
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        for image in [pipe.clone(), std::env::temp_dir()] {
+            let (to, from) = std::sync::mpsc::channel();
+            std::thread::spawn(move || to.send(devices(&image)));
+            let e = from.recv_timeout(std::time::Duration::from_secs(60));
+            let e = e.expect("it waits for a writer").unwrap_err();
+            assert_eq!(e.class, Class::HostIo);
+            assert!(e.msg.ends_with(": neither a file nor a disk"), "{}", e.msg);
+        }
+        std::fs::remove_file(pipe).unwrap();
     }
 
     #[test]
