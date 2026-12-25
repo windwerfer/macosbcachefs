@@ -10,13 +10,18 @@ Current state only, at most 60 lines. History is in the [devlog](docs/agents/dev
 - `damaged-images` (here) and `trust-rows` (in a worktree of `bcachefs-test-images`, not pushed): five more images, with the
   damage that `trust.rs` looks for. All passed with the reader from before its review; with the present one they still
   have to run: `scripts/images/bundle.sh small --export`, then each check switched off once.
+- `check-tidy` (on top of `damaged-images`): the points of SonarCloud's first scan of `main`, all in the scripts that check the
+  images; `scripts/images/test-check.sh` has still to pass on its last commit, "WIP".
+- `main` was pushed at b20c1fa: `quality.yml` run 51735336155 passed; of `ci.yml` run 51735336081 the Linux jobs passed, the four
+  Macs were still running. SonarCloud's gate is red until `check-tidy` is in (ten points in test scripts, coverage 79.2 %).
 - What a worker compiles runs on the cloud computer: push its branch as `cloud/NAME` (a `test/` branch first), give the job.
 
 ## Exact next step
-1. Look at the first run of `main`: `ci.yml` on four Macs, `quality.yml`, SonarCloud.
-2. The run of the damaged images above. Then the generator's commit goes to GitHub (ask the owner), then the pin in
-   `scripts/images/`, in the same push as the merge of `damaged-images`.
-3. The owner sets the secret `SONAR_TOKEN` and switches SonarCloud's Automatic Analysis off.
+1. Read `ci.yml` run 51735336081 and record it in works.md.
+2. Read the two local runs: `/var/tmp/macbcachefs/tmp/trust-bundle.log` with `/var/tmp/macbcachefs/mutants/*.log` (each check
+   switched off once: all six have to turn red), and `test-check.sh` on `check-tidy`; if none is there, run them again.
+3. Merge `check-tidy` into `damaged-images`. The generator's commit goes to GitHub (ask the owner), then the pin in
+   `TEST_IMAGES`, in the same push as the merge into `main`. Then look at SonarCloud again.
 4. The open gates of goal 2: choose the profile, images with flipped bits, a release build.
 5. The RCU stress test on Apple Silicon (G19).
 
