@@ -629,8 +629,27 @@ class Test(unittest.TestCase):
         self.lie(*OLDER_LIES)
         with mock.patch.object(hostile, "touches", return_value=False):
             self.assert_fails("1 entries are not right", self.attack_once("unclean"))
-        self.lie({"command": "list", "out": [r"\Z", "f 0644 1 1.000000000 more\n"]})
-        self.assert_fails("1 entries are not right", self.attack_once("unclean"))
+        for never in ([r"\Z", "f 0644 1 1.000000000 more\n"], [r"0644 \d+(?= \S+ d0/f00000$)", "0644 %d" % 2**60],
+                      [r"0644(?= \d+ \S+ d0/f00000$)", "0000"], [r"\S+(?= d0/f00000$)", "9999999999.000000000"]):
+            with self.subTest(never):
+                self.lie({"command": "list", "out": never})
+                self.assert_fails("1 entries are not right", self.attack_once("unclean"))
+        self.lie({"command": "export", "tree": [["chmod", "d0/f00000", 0o600]]})
+        self.assert_fails("export: exit 0: d0/f00000: perm: not a word of it", self.attack_once("unclean"))
+
+    def test_what_a_killed_format_leaves(self):
+        file = {"kind": "f", "perm": 0o4644, "size": 5, "mtime": "7.5", "sha256": "a", "target": None}
+        link = dict(file, kind="l", perm=0o777, sha256="-", target=b"to")
+        for whole, change, possible in (
+                (file, {}, True), (file, {"sha256": "-"}, True), (file, {"size": 4, "sha256": "b"}, True),
+                (file, {"perm": 0o644, "mtime": "100.0"}, True), (file, {"mtime": "160.9"}, True),
+                (file, {"sha256": "b"}, False), (file, {"size": 6, "sha256": "-"}, False), (file, {"perm": 0}, False),
+                (file, {"mtime": "99.9"}, False), (file, {"mtime": "161.0"}, False), (file, {"kind": "d"}, False),
+                (dict(file, mtime="-"), {"mtime": "9.0"}, True),
+                (link, {}, True), (link, {"size": 0}, True), (link, {"target": b"else"}, False)):
+            with self.subTest(change, kind=whole["kind"]):
+                self.assertEqual(hostile.could_be(whole, dict(whole, **change), 100), possible)
+        self.assertFalse(hostile.could_be(None, file, 100))
 
     def test_a_superblock_without_a_checksum(self):
         """Another field is no failure only if there is no checksum, and bcm says so."""

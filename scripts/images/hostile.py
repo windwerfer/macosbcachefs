@@ -32,6 +32,7 @@ CATS = 2  # files that an export did not give, and as many that it gave, read by
 SAYS_DAMAGE = (check.OPEN, check.READ)  # the exit codes that say that the image is damaged, or not to be read
 TOO_BIG, NAME = 8, 7  # a size past the limit; a name that the target does not take
 NO_CHECKSUM = b"note: the superblock has no checksum"  # crates/bcm/src/report.rs
+KILLED = 60  # seconds after its lost+found was made in which the format of an unclean row is surely killed (bti/build.py)
 ZEROES = bytes(check.BLOCK)
 NOTE, FOLDER = "note", "folder not verified"
 SAID = re.compile(rb"^(?:bcm: )?(not read|not verified|not written|left out|too large|not supported|note): /(.*)$", re.M)
@@ -115,6 +116,10 @@ def no_checksum(path):
         return superblock.csum_type(f.read(superblock.SB_OFFSET + superblock.SB_FIELDS), superblock.SB_OFFSET) == 0
 
 
+def seconds(mtime):
+    return int(mtime.partition(".")[0])
+
+
 def touches(how, ranges):
     """Whether the change @how is in one of the byte @ranges."""
     if how[0] == "truncate":
@@ -143,6 +148,20 @@ def missing_is_said(says, path):
         path = path.rpartition(b"/")[0]
 
 
+def could_be(whole, entry, born):
+    """Whether @entry can be what format, killed at any time, had made of @whole, the entry of the manifest, in the
+    filesystem that was @born then (seconds). It makes a file with its mode and a time of its own, writes the data, and
+    sets the size and the right time last."""
+    if whole is None or entry["kind"] != whole["kind"] or entry["target"] != whole["target"]:
+        return False
+    if entry["perm"] not in (whole["perm"], whole["perm"] & 0o777):  # an export leaves out setuid and the like
+        return False
+    if entry["mtime"] != whole["mtime"] and whole["mtime"] != manifest.UNKNOWN and \
+            not born <= seconds(entry["mtime"]) <= born + KILLED:
+        return False
+    return entry["size"] < whole["size"] or entry["size"] == whole["size"] and entry["sha256"] in ("-", whole["sha256"])
+
+
 class Target:
     """A row whose undamaged answers are known: from its manifest, and as recorded in the bundle, where check.py has
     compared them with the manifest."""
@@ -168,6 +187,7 @@ class Target:
         self.truth = {p: dict(e, sha256=data.get(p, "-")) for p, e in entries.items()}
         self.unchecked = [no_checksum(path) for path in self.images]
         self.journals = [journal(path) for path in self.images] if self.unclean else []
+        self.born = seconds(check.listed(self.listing)[check.LOST_FOUND]["mtime"]) if self.unclean else 0
 
     def tasks(self, seeds):
         """The variants of each image file, from the generator's seed for it and @seeds - 1 more."""
@@ -257,12 +277,10 @@ class Attack:
         got into the journal; then it has to name everything that is not right, whatever its age."""
         if not self.may_be_older:
             return False
-        whole = self.target.manifest.get(path)
-        possible = entry is None or whole is not None and entry["kind"] == whole["kind"] and (
-            entry["kind"] != "f" or entry["size"] < whole["size"] or entry["sha256"] in ("-", whole["sha256"]))
-        if possible:
-            self.count(OLDER_SAID if self.torn else OLDER, command, esc(path) + ("" if entry else " is missing"))
-        return possible
+        if entry is not None and not could_be(self.target.manifest.get(path), entry, self.target.born):
+            return False
+        self.count(OLDER_SAID if self.torn else OLDER, command, esc(path) + ("" if entry else " is missing"))
+        return True
 
     def super(self):
         a = self.ask("show-super", "show-super", check.IMAGE)
