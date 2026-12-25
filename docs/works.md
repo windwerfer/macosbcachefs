@@ -2,6 +2,23 @@
 
 Only what ran, with command, machine and date.
 
+## `bcm mount` on a Mac, the third run (2026-12-25)
+
+GitHub's computer, `mount-trial.yml` run 51850400037 at fd4ec5d, **macOS 15.8.3 on Intel**, `scripts/mount-trial.sh`: exit 0. What
+the runs below proved holds; new:
+
+- **A damaged entry of a folder is not lost in silence any more:** `ls`, `ls -la`, `ls -f` and `find` name it. `cat`, `cp -R`, `ditto` and
+  `tar -cvf` end with exit 1 and name it; plain `tar` ends with exit 1 without the name.
+- **The server killed,** still with the options `soft` and `deadtimeout=60`: the first access failed after 8 s, later ones after 0 s,
+  `umount -f` took 2 s; with an access every few seconds macOS unmounted by itself within 66 s.
+
+| Seconds, optimized build, each taken once | `bcm export` | all read, `tar` | all copied, `ditto` |
+|---|---|---|---|
+| 5000 files of a few bytes | 2.869 | 5.968 | 7.602 |
+| One file of 256 MiB | 1.658 | | 0.532 |
+
+**Not proved:** what was changed after fd4ec5d; macOS 26 and Apple Silicon, Finder by hand.
+
 ## `bcm mount` on a Mac, the second run (2026-12-25)
 
 GitHub's computer, `mount-trial.yml` run 51820993055 at d013fdb, **macOS 15.8.3 on Intel**, `scripts/mount-trial.sh`: exit 0. What
