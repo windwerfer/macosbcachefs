@@ -629,8 +629,12 @@ impl<'a> Export<'a> {
         } else if !above && (self.img.doubtful_names(e.inum) || file()) {
             report.unread_folder(&path, DOUBTFUL_NAMES);
         } else {
-            if entry.is_empty() && evidence.of_the_inodes() {
-                let why = evidence.reasons(damaged).join("; ");
+            // below a doubted directory its own entry has not been said yet
+            let mut why = entry;
+            if why.is_empty() && evidence.of_the_inodes() {
+                why = evidence.reasons(damaged).join("; ");
+            }
+            if !why.is_empty() {
                 report.unverified_folder(&path, format_args!("{why}; {MAY_BE_WRONG}"));
             }
             if !above {
@@ -1567,12 +1571,21 @@ mod tests {
             .damaged()
             .doubtful_dir("")
             .dir("d")
-            .unverified_by("d", crate::doubt::ALL);
+            .unverified_by("d", crate::doubt::ALL)
+            // the btrees can be of different ages then, and so contradict each other
+            .dir("e")
+            .unverified_by("e", crate::doubt::ALL)
+            .wrong_entry("e")
+            .dir("e/f")
+            .wrong_entry("e/f");
         let (code, said) = exported(&img, &to);
         assert_eq!(code, 6, "{said}");
         let line = format!("; {MAY_BE_WRONG}");
-        let named = |l: &String| l.starts_with("not verified: /d: ") && l.ends_with(&line);
-        assert_eq!(list(&to).iter().filter(|l| named(l)).count(), 1, "{said}");
+        for path in ["d", "e", "e/f"] {
+            let start = format!("not verified: /{path}: ");
+            let named = |l: &&String| l.starts_with(&start) && l.ends_with(&line);
+            assert_eq!(list(&to).iter().filter(named).count(), 1, "{path}: {said}");
+        }
     }
 
     #[test]
