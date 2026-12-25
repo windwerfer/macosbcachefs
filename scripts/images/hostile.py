@@ -335,17 +335,19 @@ class Attack:
         return a, got, spoken((a.err if a else b"") + b"\n" + lists)
 
     def given(self, command, a, got, says):
-        """That each entry in @got, under its real name, is right, or bcm @says something of it."""
+        """That each entry in @got, under its real name, is right, or bcm @says something of it and ends with an error."""
         truth = check.copied(self.target.truth)
         for path, entry in sorted(got.items()):
             want, said = truth.get(path), says.get(path, set())
             wrong = ["is not in the image"] if want is None else [k for k in manifest.FIELDS if entry[k] != want[k]]
-            if not wrong or said - {NOTE}:
+            named = said - {NOTE}
+            if not wrong or named and a.code not in (check.OK, NAME):  # those two say that the image is good
                 continue
             if NOTE in said and want and want["kind"] == entry["kind"] == "f" and wrong == ["sha256"]:
                 self.count(NOTED, command, esc(path))
             elif a.code != check.OK or not self.older(command, path, entry):
-                self.wrong(command, a, "%s: %s: not a word of it" % (esc(path), ", ".join(wrong)))
+                self.wrong(command, a, "%s: %s: %s" % (
+                    esc(path), ", ".join(wrong), "named, but not by the exit code" if named else "not a word of it"))
 
     def export(self):
         """The files to ask cat for: some that the export did not give, and some that it gave."""
