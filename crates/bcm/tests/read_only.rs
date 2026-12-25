@@ -34,13 +34,32 @@ const WRITES: [&str; 8] = [
     "set_nochanges(false)",
 ];
 
-#[test]
-fn no_source_calls_a_write() {
+/// Lookups that can give an older state of an inode (docs/pitfalls.md).
+const OLD_INODE: [&str; 6] = [
+    "find_by_inum(fs",
+    "find_by_inum(self",
+    "find_by_inum_trans(",
+    "find_by_inum_nowarn_trans(",
+    "find_by_inum_in_snapshot(",
+    "BtreeIterFlags::CACHED",
+];
+
+fn none_mentions(words: &[&str]) {
     for (file, text) in SOURCES {
-        for w in WRITES {
+        for w in words {
             assert!(!text.contains(w), "crates/bcm/src/{file} mentions {w}");
         }
     }
+}
+
+#[test]
+fn no_source_calls_a_write() {
+    none_mentions(&WRITES);
+}
+
+#[test]
+fn no_source_may_get_an_old_inode() {
+    none_mentions(&OLD_INODE);
 }
 
 /// Every source file is one SOURCES checks; read from the tree, so only where

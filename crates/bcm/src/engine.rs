@@ -10,6 +10,7 @@ use crate::walk::{File, Listed, Tree, host_shown};
 use crate::{host, origin, unlock};
 use bcachefs_kernel::btree::bkey::{BkeySC, BkeyV, POS_MIN, pos, spos};
 use bcachefs_kernel::btree::iter::{BtreeIter, BtreeIterFlags};
+use bcachefs_kernel::btree::trans_attempt::TransAttempt;
 use bcachefs_kernel::c;
 use bcachefs_kernel::data::reflink_format::ReflinkP;
 use bcachefs_kernel::data::{
@@ -434,8 +435,7 @@ impl Image {
             let at = (k.k.p.inode, k.k.p.offset);
             let d_type = dirent::Dirent::from(k).d_type();
             let inum = dirent::lookup_target(t, dir, k)?;
-            let mut snapshot = subvolume::lookup_live(t, inum.subvol)?.snapshot();
-            let bi = inode::find_by_inum_snapshot(t, inum.inum, snapshot, flags)?;
+            let (bi, mut snapshot) = newest_inode(t, inum)?;
             let mut named = trust::named(at, d_type, &bi);
             if named == Named::IfRemembered {
                 let mut iter = BtreeIter::uninit(t.trans());
@@ -514,6 +514,19 @@ impl Image {
     }
 }
 
+/// Inode @inum as its subvolume has it now, and that one's snapshot. The one way to
+/// look up an inode here: inode::find_by_inum() and all else that goes through the
+/// key cache can give an older state of it, or none, as the journal is not replayed
+/// into the btrees.
+fn newest_inode(
+    t: &TransAttempt<'_, '_>,
+    inum: SubvolInum,
+) -> std::result::Result<(InodeUnpacked, u32), BchError> {
+    let snapshot = subvolume::lookup_live(t, inum.subvol)?.snapshot();
+    let bi = inode::find_by_inum_snapshot(t, inum.inum, snapshot, BtreeIterFlags::empty())?;
+    Ok((bi, snapshot))
+}
+
 /// Whether @k is data without a checksum. Space without data is not, nor is data
 /// inside the index: the node's checksum covers it.
 fn no_checksum(fs: &Fs, k: BkeySC<'_>) -> bool {
@@ -526,14 +539,15 @@ fn no_checksum(fs: &Fs, k: BkeySC<'_>) -> bool {
 
 impl Tree for Image {
     fn inode(&self, inum: SubvolInum) -> Result<InodeUnpacked> {
-        self.noted(inode::find_by_inum(self.fs(), inum))
-            .map_err(|e| {
-                engine_error(
-                    Class::Read,
-                    &format!("inode {}:{}", inum.subvol, inum.inum),
-                    &e,
-                )
-            })
+        let trans = bcachefs_kernel::btree_trans!(self.fs());
+        let found = trans.lockrestart_do(|t| newest_inode(t, inum).map(|(bi, _)| bi));
+        self.noted(found).map_err(|e| {
+            engine_error(
+                Class::Read,
+                &format!("inode {}:{}", inum.subvol, inum.inum),
+                &e,
+            )
+        })
     }
 
     /// @name in directory @dir, if it is there.
