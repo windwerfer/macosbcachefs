@@ -39,9 +39,13 @@ SAID = re.compile(rb"^(?:bcm: )?(not read|not verified|not written|left out|too 
 LAST_WORDS = re.compile(rb"^(?:bcm: )?Export (?:finished|stopped)", re.M)  # crates/bcm/src/ending.rs
 JOURNAL_V1, JOURNAL_V2, MEMBERS_V2 = 0, 9, 11  # fields of the superblock (fs/format.rs)
 
+SECTOR = 512
+JSET_MAGIC = 0x245235c1a3625032  # with the first half of the internal UUID: how a journal entry begins (fs/sb/io.rs)
+UUID, MAGIC, HEADER = 40, 16, 56  # its place in the superblock, that of the magic in an entry, and the length of its header
+
 # What nobody can decide, counted by these names
 OLDER_SAID = "an older state, and bcm says so"
-OLDER = "an older state without a word: the damage is in the journal"
+OLDER = "an older state without a word: the beginning of a journal entry is damaged (G28)"
 NOTED = "exit 0, other data in a file with a note (G22)"
 UNNAMED = "export: missing, and only the exit code says so"
 UNLISTED = "list: missing, and only the exit code says so"
@@ -110,6 +114,20 @@ def journal(path):
     numbers = [n for n, in struct.iter_unpack("<Q", fields.get(JOURNAL_V2, fields.get(JOURNAL_V1, b"")))]
     runs = zip(numbers[::2], numbers[1::2]) if JOURNAL_V2 in fields else ((n, 1) for n in numbers)
     return [(start * bucket, (start + n) * bucket) for start, n in runs if n]
+
+
+def headers(path, ranges):
+    """The byte ranges of the headers of all entries, old ones too, in the journal of the image @path, which is in @ranges."""
+    out = []
+    with open(path, "rb") as f:
+        f.seek(superblock.SB_OFFSET + UUID)
+        magic = struct.pack("<Q", struct.unpack("<Q", f.read(8))[0] ^ JSET_MAGIC)
+        for start, end in ranges:
+            f.seek(start)
+            for at in range(start, end, SECTOR):
+                if f.read(SECTOR)[MAGIC:MAGIC + 8] == magic:
+                    out.append((at, at + HEADER))
+    return out
 
 
 def no_checksum(path):
@@ -189,6 +207,7 @@ class Target:
         self.truth = {p: dict(e, sha256=data.get(p, "-")) for p, e in entries.items()}
         self.unchecked = [no_checksum(path) for path in self.images]
         self.journals = [journal(path) for path in self.images] if self.unclean else []
+        self.headers = [headers(path, ranges) for path, ranges in zip(self.images, self.journals)]
         self.born = seconds(check.listed(self.listing)[check.LOST_FOUND]["mtime"]) if self.unclean else 0
 
     def tasks(self, seeds):
@@ -208,9 +227,10 @@ class Attack:
         self.images = [os.path.join(directory, os.path.basename(path)) for path in target.images]
         self.failures, self.codes = [], []
         self.undecided, self.example = collections.Counter(), {}
-        self.torn = False  # bcm said that it left out the newest changes
         # The journal of a filesystem that was shut down cleanly is not read, so no other state is right there.
         self.may_be_older = target.unclean and touches(task.how, target.journals[task.number])
+        # An entry whose header is damaged can look like space never written.
+        self.may_be_silent = self.may_be_older and task.how[0] == "flip" and touches(task.how, target.headers[task.number])
 
     def content(self, number):
         return blocks(self.target.images[number], self.task.how if number == self.task.number else None)
@@ -239,7 +259,6 @@ class Attack:
                     self.fail("image changed", command, os.path.basename(path))
                     write(path, self.content(number))
         self.codes.append(a.code)
-        self.torn = self.torn or b"are left out; this is the state just before them" in a.err
         if a.code == check.NOT_FOUND and command == "cat":
             pass  # cat() judges it
         elif a.code not in (check.OK, TOO_BIG, NAME) + SAYS_DAMAGE:
@@ -272,16 +291,19 @@ class Attack:
         return Result(self.task, verdict, self.failures, self.undecided, self.example, self.reader.asked,
                       self.reader.peak)
 
-    def older(self, command, path, entry):
+    def older(self, command, a, path, entry):
         """Whether @entry, None if it is missing, can be what @path was before the last changes: a file of the row that
-        is not there yet, or not all of it. To be asked only for an answer that says nothing of damage. If bcm knows of
-        some, the state can also be newer than the right one, as nothing tells any more which changes in the btrees never
-        got into the journal; then it has to name everything that is not right, whatever its age."""
-        if not self.may_be_older:
+        is not there yet, or not all of it. The answer @a has to say that the state is an older one, and end with READ;
+        without a word only where bcm may have seen nothing of the damage. If it knows of other damage alone, the state can
+        also be newer than the right one, as nothing tells any more which changes in the btrees never got into the
+        journal; then it has to name everything that is not right, whatever its age."""
+        said = check.OLDER_STATE in a.err
+        if not self.may_be_older or not (a.code == check.READ if said else
+                                         self.may_be_silent and a.code in (check.OK, check.NOT_FOUND)):
             return False
         if entry is not None and not could_be(self.target.manifest.get(path), entry, self.target.born):
             return False
-        self.count(OLDER_SAID if self.torn else OLDER, command, esc(path) + ("" if entry else " is missing"))
+        self.count(OLDER_SAID if said else OLDER, command, esc(path) + ("" if entry else " is missing"))
         return True
 
     def super(self):
@@ -308,9 +330,10 @@ class Attack:
         truth = self.target.truth
         other = [p for p in sorted(set(truth) | set(got)) if p not in truth or p not in got or
                  any(truth[p][k] != got[p][k] for k in check.LISTED)]
+        older = [p for p in other if self.older("list", a, p, dict(got[p], sha256="-") if p in got else None)]
+        other = [p for p in other if p not in older]
         if a.code == check.OK:
-            other = [p for p in other if not self.older("list", p, dict(got[p], sha256="-") if p in got else None)]
-            if other or not self.may_be_older:
+            if other or not older:
                 self.wrong("list", a, "%d entries are not right%s" % (
                     len(other), check.first_difference(self.target.listing, text)))
         elif a.code == check.READ:
@@ -350,7 +373,7 @@ class Attack:
                 continue
             if NOTE in said and want and want["kind"] == entry["kind"] == "f" and wrong == ["sha256"]:
                 self.count(NOTED, command, esc(path))
-            elif a.code != check.OK or not self.older(command, path, entry):
+            elif not self.older(command, a, path, entry):
                 self.wrong(command, a, "%s: %s: %s" % (
                     esc(path), ", ".join(wrong), "named, but not by the exit code" if named else "not a word of it"))
 
@@ -364,10 +387,12 @@ class Attack:
                 if missing_is_said(says, path):
                     if a.code == check.OK and truth[path]["kind"] not in check.SPECIAL:
                         self.wrong("export", a, "%s: missing" % esc(path))
+                elif self.older("export", a, path, None):
+                    pass
                 elif a.code in SAYS_DAMAGE + (TOO_BIG,):
                     if a.code == check.READ:
                         self.count(UNNAMED, "export", esc(path))
-                elif not self.older("export", path, None):
+                else:
                     self.wrong("export", a, "%s: missing without a word" % esc(path))
         files = sorted(p for p, e in truth.items() if e["kind"] == "f")
         return check.spread([p for p in files if p not in got], CATS) + check.spread([p for p in files if p in got], CATS)
@@ -376,13 +401,13 @@ class Attack:
         for path in files:
             a = self.ask("cat", "cat", check.IMAGE, esc(path))
             want = self.target.truth[path]
-            if a and a.code == check.NOT_FOUND and not self.older("cat", path, None):
+            if a and a.code == check.NOT_FOUND and not self.older("cat", a, path, None):
                 self.wrong("cat", a, "%s: it is in the image" % esc(path))
             if not a or a.code != check.OK or a.sha256 == want["sha256"]:
                 continue
             if a.size == want["size"] and NOTE in spoken(a.err).get(path, set()):
                 self.count(NOTED, "cat", esc(path))
-            elif not self.older("cat", path, dict(want, size=a.size, sha256=a.sha256)):
+            elif not self.older("cat", a, path, dict(want, size=a.size, sha256=a.sha256)):
                 self.wrong("cat", a, "%s: other content, %d bytes" % (esc(path), a.size))
 
     def rescue(self):

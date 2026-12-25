@@ -72,6 +72,7 @@ SPECIAL_COUNT = re.compile(rb"\b(\d+) special files? ")
 
 # bcm's exit codes (crates/bcm-core/src/error.rs); any other is a crash
 OK, OPEN, NOT_FOUND, READ = 0, 4, 5, 6
+OLDER_STATE = b"this is an older state of the image"  # crates/bcm/src/damage.rs
 CLEAN = (OK, 2, 3, OPEN, NOT_FOUND, READ, 7, 8)
 
 # Rows that must be refused, or fail: the exit code of every command that opens the filesystem, and its message
@@ -509,6 +510,11 @@ class Row:
     def damaged(self):
         return self.name in DAMAGED or self.name in PLANNED
 
+    def older(self, answer):
+        """Whether @answer is of an older state, and says so: a writer that was killed can leave a journal without one of its
+        newest entries. The exit code has to be READ then."""
+        return "unclean" in self.flags and OLDER_STATE in answer.err
+
     def ask(self, *args, images=None, secret=None, keep=True):
         """bcm's answer. After every run, also a crashed one, each image file must have the hash it had before."""
         image = ":".join(images or self.images)
@@ -611,8 +617,10 @@ class Row:
         text = a.out
         if "empty" in self.flags:  # an old, empty filesystem gets its lost+found in memory, at each open
             text = re.sub(rb"^(d \d+ \d+ )\S+( lost\+found)$", rb"\1-\2", text, flags=re.M)
-        if not self.code("list", a, READ if self.damaged else OK):
+        if not self.code("list", a, READ if self.damaged or self.older(a) else OK):
             return
+        if self.older(a):
+            print("%s: bcm reads an older state, and says so: %s" % (self.name, tail(a.err)))
         want = self.linux("list", text.decode("latin-1")).encode("latin-1")
         if text != want:
             self.differs("list", "not the text from Linux", first_difference(want, text))
@@ -683,7 +691,7 @@ class Row:
                     self.cat_one(other.encode(), files[path])
         a = self.ask("cat", IMAGE, "/no such/file", keep=False)
         # with the damaged node met on the way nobody can tell, as in planned_cats()
-        want = READ if self.name == IN_NODE and a.code == READ else NOT_FOUND
+        want = READ if self.name == IN_NODE and a.code == READ or self.older(a) else NOT_FOUND
         if self.code("cat", a, want) and a.size:
             self.differs("cat", "output for a file that is not there")
 
@@ -705,7 +713,7 @@ class Row:
     def cat_one(self, path, want):
         a = self.ask("cat", IMAGE, esc(path), keep=False)
         want = want or self.linux("cat " + esc(path), a.sha256)
-        if a.code != OK or a.sha256 != want:
+        if a.code != (READ if self.older(a) else OK) or a.sha256 != want:
             self.differs("cat", "%s: other content" % esc(path), ": exit code %d, %d bytes: %s" % (
                 a.code, a.size, tail(a.err)))
 
@@ -713,7 +721,7 @@ class Row:
         a = self.ask("subvolumes", IMAGE)
         want = subvolumes(self.bundle.read(self.entry["ops"]) if self.entry["ops"] else b"")
         got = DELETED.sub(rb"\1", a.out)
-        if self.code("subvolumes", a, OK) and got != want:
+        if self.code("subvolumes", a, READ if self.older(a) else OK) and got != want:
             self.differs("subvolumes", "not those that were made", first_difference(want, got))
 
     def export(self):
@@ -722,7 +730,7 @@ class Row:
             return self.differs("export", "not checked, as there is no listing to compare it with")
         out = os.path.join(self.directory, "export")
         a = self.ask("export", IMAGE, out)
-        self.code("export", a, READ if self.damaged else OK)
+        self.code("export", a, READ if self.damaged or self.older(a) else OK)
         try:
             got, lists = exported(out)
         finally:

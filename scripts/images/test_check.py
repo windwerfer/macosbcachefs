@@ -296,7 +296,9 @@ HOSTILE_LIES = [
      ": subvolumes: v1.40-plain.img"),
 ]
 # What is no failure: the lies, and what is said of them
-OLDER_LIES = [{"command": "list", "out": [r"^f[^\n]*\n", ""]}, {"command": "cat", "out": [r"\A.*\Z", ""]}]
+OLDER_LIES = [{"command": "list", "out": [r"^f[^\n]*\n", ""]}, {"command": "cat", "out": [r"\A.*\Z", ""]},
+              {"command": "export", "tree": [["unlink unseen", "d0/f00000"]]}]
+OLDER_WORDS = {"code": 6, "more": "bcm: %s: x\n" % check.OLDER_STATE.decode()}
 HOSTILE_TRUTHS = [
     ("all is refused", "v1.40-plain", [{"command": c, "code": 4, "err": "x", "out": [r"\A.*\Z", ""]} for c in (
         "show-super", "list", "subvolumes", "cat", "export", "rescue")], "of memory: refused 1"),
@@ -582,12 +584,20 @@ class Test(unittest.TestCase):
                 self.lie(dict(lie, command="subvolumes", memory=300))
                 self.assert_fails("memory: v1.40-plain: subvolumes: subvolumes", self.check_quickly("--row", "v1.40-plain"))
 
-    def attack(self, *args, unchecked=False):
+    def attack(self, *args, unchecked=False, header=False):
         """hostile.py; the images of the tests have no superblock to tell where the journal is, or whether it has a
-        checksum."""
-        with mock.patch.object(hostile, "journal", return_value=[(0, check.BLOCK)]), \
+        checksum. All of the first block is a journal; with @header it is the beginning of an entry too."""
+        with mock.patch.object(hostile, "headers", return_value=[(0, check.BLOCK)] if header else []), \
+                mock.patch.object(hostile, "journal", return_value=[(0, check.BLOCK)]), \
                 mock.patch.object(hostile, "no_checksum", return_value=unchecked):
             return run(self.bundle, self.program, "--limit", LIMIT, *args, program=hostile)
+
+    def first_cut(self):
+        """The name of a variant that is cut short."""
+        with tempfile.NamedTemporaryFile(dir=self.dir) as f:
+            f.write(b"some bytes")
+            f.flush()
+            return next(name for name, how in hostile.hostile.listing(f.name, "x") if how[0] == "truncate")
 
     def attack_once(self, row, *args, **how):
         return self.attack("--row", row, "--variant", "flip-00-block0", *args, **how)
@@ -622,15 +632,41 @@ class Test(unittest.TestCase):
                     self.assertNotIn("not decided", out)
 
     def test_an_older_state(self):
-        """Right only where the journal is damaged, and not with a file that never was."""
-        self.lie(*OLDER_LIES)
+        """Right only where the journal is damaged, if bcm says so and ends with an error, and not with a file that never
+        was."""
+        said = [dict(lie, **OLDER_WORDS) for lie in OLDER_LIES]
+        self.lie(*said)
         code, out = self.attack_once("unclean")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, "not decided: %s: [1-9]" % hostile.OLDER_SAID)
+        self.assertIn("damage said 1", out)
+        for unnamed in (hostile.UNNAMED, hostile.UNLISTED, hostile.LISTED):
+            self.assertNotIn(unnamed, out)
+        for lie, failure in zip(OLDER_LIES, ("list: exit 0: 1 entries are not right", "cat: exit 0: ",
+                                             "export: exit 0: d0/f00000: missing without a word")):
+            for more in ("", OLDER_WORDS["more"]):  # not a word, or not by the exit code
+                for header in (False, True):
+                    with self.subTest(lie["command"], more=more, header=header):
+                        self.lie(dict(lie, more=more))
+                        result = self.attack_once("unclean", header=header)
+                        if more or not header:
+                            self.assert_fails(failure, result)
+                        else:
+                            self.assertEqual(result[0], 0, result[1])
+
+    def test_an_older_state_without_a_word(self):
+        """Counted only where the beginning of an entry of the journal is damaged, and by a changed bit."""
+        self.lie(*OLDER_LIES)
+        code, out = self.attack_once("unclean", header=True)
         self.assertEqual(code, 0, out)
         self.assertIn("not decided: %s: " % hostile.OLDER, out)
         self.assertIn("undecided 1", out)
         self.assertIn("\nunclean\t0\t", out)
+        cut = self.attack("--row", "unclean", "--variant", self.first_cut(), header=True)
+        self.assert_fails("1 entries are not right", cut)
         self.lie({"command": "cat", "code": 5, "err": "x", "out": [r"\A.*\Z", ""]})
-        code, out = self.attack_once("unclean")
+        self.assert_fails(": cat: exit 5: d0/f00000: it is in the image", self.attack_once("unclean"))
+        code, out = self.attack_once("unclean", header=True)
         self.assertEqual(code, 0, out)
         self.assertIn(": cat: d0/f00000 is missing", out)
         self.lie({"command": "export", "code": 6, "more": "x\n", "tree": [["append", "d0/f00000", "x"]]})
@@ -640,18 +676,42 @@ class Test(unittest.TestCase):
         self.assert_fails("export: exit 6: d0: mtime: not a word of it", self.attack_once("unclean"))
         self.lie(dict(newer, more="bcm: not verified: /d0: x; %s\n" % check.FOLDER_ONLY.decode()))
         self.assertEqual(self.attack_once("unclean")[0], 0)
-        self.lie(*[dict(lie, more="these are left out; this is the state just before them.\n") for lie in OLDER_LIES])
-        self.assertIn("not decided: %s: " % hostile.OLDER_SAID, self.attack_once("unclean")[1])
         self.lie(*OLDER_LIES)
         with mock.patch.object(hostile, "touches", return_value=False):
-            self.assert_fails("1 entries are not right", self.attack_once("unclean"))
+            self.assert_fails("1 entries are not right", self.attack_once("unclean", header=True))
         for never in ([r"\Z", "f 0644 1 1.000000000 more\n"], [r"0644 \d+(?= \S+ d0/f00000$)", "0644 %d" % 2**60],
                       [r"0644(?= \d+ \S+ d0/f00000$)", "0000"], [r"\S+(?= d0/f00000$)", "9999999999.000000000"]):
             with self.subTest(never):
                 self.lie({"command": "list", "out": never})
-                self.assert_fails("1 entries are not right", self.attack_once("unclean"))
+                self.assert_fails("1 entries are not right", self.attack_once("unclean", header=True))
         self.lie({"command": "export", "tree": [["chmod", "d0/f00000", 0o600]]})
-        self.assert_fails("export: exit 0: d0/f00000: perm: not a word of it", self.attack_once("unclean"))
+        self.assert_fails("export: exit 0: d0/f00000: perm: not a word of it", self.attack_once("unclean", header=True))
+        self.lie(dict(OLDER_WORDS, command="export", tree=[["chmod", "d0/f00000", 0o600]]))
+        self.assert_fails("export: exit 6: d0/f00000: perm: not a word of it", self.attack_once("unclean"))
+
+    def test_where_journal_entries_begin(self):
+        """By the magic made from the superblock's internal UUID."""
+        path = os.path.join(self.dir, "journal")
+        magic = (int.from_bytes(b"12345678", "little") ^ hostile.JSET_MAGIC).to_bytes(8, "little")
+        with open(path, "wb") as f:
+            for at, what in ((4096 + 40, b"12345678"), (8192 + 16, magic), (9216 + 16, magic), (9728 + 24, magic),
+                             (20480 + 16, magic)):
+                f.seek(at)
+                f.write(what)
+            f.truncate(24576)
+        self.assertEqual(hostile.headers(path, [(8192, 16384)]), [(8192, 8248), (9216, 9272)])
+
+    def test_a_killed_writer_leaves_an_older_state(self):
+        """check.py takes that for right in the row `unclean`, if the exit code says it too."""
+        every = [dict(OLDER_WORDS, command=c) for c in ("list", "subvolumes", "cat", "export")]
+        self.lie(*every)
+        code, out = self.check_quickly("--row", "unclean", "--export")
+        self.assertEqual(code, 0, out)
+        self.assertIn("unclean: bcm reads an older state, and says so: ", out)
+        self.assertEqual(self.check_quickly("--row", "v1.40-plain", "--export")[0], 1)
+        for lie in every:
+            self.lie(dict(lie, code=0))
+            self.assert_fails("unclean: %s: " % lie["command"], self.check_quickly("--row", "unclean", "--export"))
 
     def test_what_a_killed_format_leaves(self):
         file = {"kind": "f", "perm": 0o4644, "size": 5, "mtime": "7.5", "sha256": "a", "target": None}
