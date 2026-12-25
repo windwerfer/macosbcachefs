@@ -15,6 +15,7 @@ mod origin;
 mod out;
 mod report;
 mod rescue;
+pub mod stderr;
 #[cfg(test)]
 mod test_tree;
 mod trust;

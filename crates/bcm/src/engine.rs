@@ -42,6 +42,7 @@ use bcachefs_kernel::util::task::{Join, WaitSync, waiter};
 use bcm_core::cli::Source;
 use bcm_core::error::{Class, Error, Result};
 use bcm_core::listing::{Kind, Subvol, SubvolState};
+use bcm_core::names::printable;
 use std::cell::OnceCell;
 use std::ffi::CString;
 use std::ops::{ControlFlow, Range, RangeInclusive};
@@ -227,7 +228,8 @@ impl Image {
                 "no device of the filesystem is online",
             ));
         }
-        Ok(buf.to_string())
+        // the label is the image's
+        Ok(printable(buf.as_bytes()))
     }
 
     /// A damaged superblock can say 0, and next_multiple_of(0) panics.

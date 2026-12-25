@@ -2,6 +2,9 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: All of `bcm`'s stderr goes through a pipe and a thread of its own that escapes control characters: the engine writes
+  its log straight to stderr, with names as the image has them, and has no place to step in without a patch. A panic is let out
+  first; what is still in the pipe when a signal kills `bcm` is lost.
 - 2026-12-25: A file whose count of data does not match its extents, on an image with no other sign of damage, is copied with a
   note that names it, exit code 0: on such an image the count alone can be wrong, and an error would call good files bad
   ([G22](../gaps.md)). `cat` says the same. On an image known to be damaged the file counts as damaged, as before.

@@ -28,12 +28,33 @@ fn invisible(c: char) -> bool {
 
 /// The lossless, printable form of @name.
 pub fn escape(name: &[u8]) -> String {
-    let mut out = String::with_capacity(name.len());
-    for chunk in name.utf8_chunks() {
+    escaped(name, |c| match c {
+        '\\' => Some("\\\\"),
+        ' ' => Some(" "),
+        _ => None,
+    })
+}
+
+/// @text of several lines, with names in it that the image chose, for a terminal:
+/// what escape() does, but that a tab, a newline and a `\` stay as they are.
+pub fn printable(text: &[u8]) -> String {
+    escaped(text, |c| match c {
+        '\\' => Some("\\"),
+        ' ' => Some(" "),
+        '\t' => Some("\t"),
+        '\n' => Some("\n"),
+        _ => None,
+    })
+}
+
+/// @bytes, each character that @known gives a form for in that one.
+fn escaped(bytes: &[u8], known: impl Fn(char) -> Option<&'static str>) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
         for c in chunk.valid().chars() {
-            if c == '\\' {
-                out.push_str("\\\\");
-            } else if c.is_control() || (c.is_whitespace() && c != ' ') || invisible(c) {
+            if let Some(form) = known(c) {
+                out.push_str(form);
+            } else if c.is_control() || c.is_whitespace() || invisible(c) {
                 let mut buf = [0u8; 4];
                 for b in c.encode_utf8(&mut buf).bytes() {
                     out.push_str(&format!("\\x{b:02x}"));
@@ -133,6 +154,19 @@ mod tests {
         assert_eq!(escape(b"\x7f"), "\\x7f");
         // a C1 control character, valid UTF-8 but not printable
         assert_eq!(escape("x\u{85}".as_bytes()), "x\\xc2\\x85");
+    }
+
+    #[test]
+    fn a_text_keeps_its_lines_and_no_other_control_character() {
+        let plain = "Label:\tcaf\u{e9} \\ x\n  next\n";
+        assert_eq!(printable(plain.as_bytes()), plain);
+        assert_eq!(
+            printable(b"a\x1b]0;b\x07\rc\x7f\xc2\x9b\xff"),
+            "a\\x1b]0;b\\x07\\x0dc\\x7f\\xc2\\x9b\\xff"
+        );
+        for b in (0..=255u8).filter(|b| !b"\t\n".contains(b)) {
+            assert!(!printable(&[b]).contains(char::is_control), "{b}");
+        }
     }
 
     #[test]

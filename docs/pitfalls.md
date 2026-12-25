@@ -4,6 +4,9 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
 
 ## Engine and macOS
 
+- **A name or label of an image can hold what a terminal obeys** (colours, its title, text over other text). Our own messages
+  escape names; the engine's log does not. Everything on stderr passes `crates/bcm/src/stderr.rs`, so write there only with
+  the usual `eprint!` or `io::stderr()`; text for stdout that the engine made goes through `names::printable()`.
 - **An inode looked up through the key cache can be an old one:** on a disk that was not shut down and has a snapshot, a
   change made shortly before the snapshot is in the journal under the snapshot above, and the cache looks only at the exact
   place. `bcm` does not replay the journal into the btrees, so it takes every inode with `newest_inode()` in `engine.rs`;
