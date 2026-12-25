@@ -2,9 +2,10 @@
 //! `show-super` on an image whose superblock has no checksum, as `format` made
 //! them before the first mount in old versions.
 
+mod common;
+
+use common::Image;
 use std::io::Result;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// The superblock of the row v1.37-empty of bcachefs-test-images: its words that
 /// are not zero, each with its place, the bytes in the order of the disk.
@@ -66,7 +67,7 @@ const SIZE: usize = 64 << 20;
 const COPIES: [usize; 3] = [8, 0x808, 0x1f800];
 
 /// An image of superblocks alone, the last with the bits @changed at @place.
-struct Made(PathBuf);
+struct Made(Image);
 
 impl Made {
     fn new(name: &str, place: usize, changed: u8) -> Result<Self> {
@@ -81,9 +82,8 @@ impl Made {
             sb[at..at + 8].copy_from_slice(&word.to_be_bytes());
         }
         sb[NUMBER] = copies;
-        let path = format!("bcm-superblock-{}-{name}", std::process::id());
-        let made = Made(std::env::temp_dir().join(path));
-        let file = std::fs::File::create(&made.0)?;
+        let made = Made(Image::named(&format!("superblock-{name}")));
+        let file = std::fs::File::create(&made.0.0)?;
         file.set_len(SIZE as u64)?;
         for (n, sector) in COPIES.into_iter().take(copies.into()).enumerate() {
             sb[OFFSET..OFFSET + 8].copy_from_slice(&(sector as u64).to_le_bytes());
@@ -97,28 +97,7 @@ impl Made {
 
     /// The exit code of `show-super`, its output and its messages.
     fn shown(&self) -> Result<(Option<i32>, String, String)> {
-        self.asked(&["show-super"], None)
-    }
-
-    /// The same of the command @before the image, with @after it.
-    fn asked(
-        &self,
-        before: &[&str],
-        after: Option<&Path>,
-    ) -> Result<(Option<i32>, String, String)> {
-        let bcm = Command::new(env!("CARGO_BIN_EXE_bcm"))
-            .args(before)
-            .arg(&self.0)
-            .args(after)
-            .output()?;
-        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
-        Ok((bcm.status.code(), text(&bcm.stdout), text(&bcm.stderr)))
-    }
-}
-
-impl Drop for Made {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        self.0.asked(&["show-super"], None)
     }
 }
 
@@ -155,13 +134,13 @@ fn copies_that_differ_put_all_in_doubt() {
         let want = Some(if changed == 0 { 0 } else { 6 });
         let doubted = changed != 0;
 
-        let (code, out, said) = made.asked(&["list", "-R"], None).unwrap();
+        let (code, out, said) = made.0.asked(&["list", "-R"], None).unwrap();
         assert_eq!(code, want, "{said}");
         assert!(out.ends_with(" lost+found\n"), "{out}");
         assert_eq!(said.contains(&named), doubted, "{said}");
 
-        let to = made.0.with_extension("export");
-        let (code, _, said) = made.asked(&["export"], Some(&to)).unwrap();
+        let to = made.0.0.with_extension("export");
+        let (code, _, said) = made.0.asked(&["export"], Some(&to)).unwrap();
         let there = to.join("lost+found").is_dir();
         let _ = std::fs::remove_dir_all(&to);
         assert_eq!(code, want, "{said}");

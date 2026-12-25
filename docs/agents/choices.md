@@ -2,6 +2,10 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: If the newest flush of the journal is damaged or may be missing, every command that reads files ends with 6 and says
+  that an older state is read, after an ordinary power cut too: the two cannot be told apart ([G50](../gaps.md)), and success
+  with files missing is worse. The note with exit code 0 stays for an entry that was never flushed: no program was told that
+  it is stored. The files of the older state keep their own names: that state is whole, only not the newest.
 - 2026-12-25: "Not a directory" and "not a regular file" are exit code 6, not 2, if nobody can verify the very inode that says so,
   as `list` asks. Damage elsewhere in the image leaves them 2: `cat` of a folder is a mistake, whatever data is lost.
 - 2026-12-25: The superblocks are read again once for an open, and what is needed of them is kept: a layout can claim 61 copies of

@@ -5,11 +5,11 @@
 //! state is read here, so that no command ends well with an answer that may be
 //! wrong.
 
+use crate::journal::{Journal, Older};
 use bcachefs_kernel::format::{Btree, CsumType, JsetEntryType, Sb, SbFieldExt};
 use bcachefs_kernel::fs::{Fs, FsFlag};
 use bcachefs_kernel::init::dev::SbHandle;
 use bcachefs_kernel::journal::read::entry_type;
-use bcachefs_kernel::journal::seq_blacklist_format::SbFieldJournalSeqBlacklist;
 use bcachefs_kernel::opts::OptsGiven;
 use bcachefs_kernel::os::rcu;
 use bcachefs_kernel::sb::io::read_super_silent;
@@ -18,7 +18,6 @@ use bcachefs_kernel::sb::members_format::MemberErrorType;
 use std::cell::Cell;
 use std::ffi::CString;
 use std::fmt;
-use std::ops::Range;
 use std::sync::atomic::Ordering::Relaxed;
 
 /// The btrees a superblock's lost data bits can name. A journal key's or a
@@ -98,50 +97,6 @@ fn leads_to_names(btree: Btree) -> bool {
 /// is no known btree's.
 fn bit(btree: Btree) -> u64 {
     1 << btree.0.min(BTREES - 1)
-}
-
-/// What replaying the journal in memory went by.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Journal {
-    /// Entries replayed whose checksum is wrong: their keys may be too.
-    unverified: usize,
-    /// An entry newer than all that are replayed was left out for its checksum,
-    /// or isn't there at all, and the state before it is what is read. A write
-    /// cut off by a power cut looks the same.
-    torn: bool,
-}
-
-impl Journal {
-    /// Of @entries, each as (seq, whether it is replayed, whether its checksum
-    /// is right). One not replayed changes no answer, unless it is newer than
-    /// all that are. @unused gives the numbers no entry was ever written with.
-    fn new(entries: &[(u64, bool, bool)], unused: impl FnOnce() -> Vec<Range<u64>>) -> Self {
-        let newest = entries.iter().filter(|e| e.1).map(|e| e.0).max();
-        let above: Vec<_> = entries.iter().filter(|e| Some(e.0) > newest).collect();
-        Journal {
-            unverified: entries.iter().filter(|e| e.1 && !e.2).count(),
-            torn: above.iter().any(|e| !e.2)
-                || newest.is_some_and(|n| gap(n, above.iter().map(|e| e.0).collect(), unused)),
-        }
-    }
-}
-
-/// Whether an entry between @newest and the last of @above is missing: one
-/// whose header is damaged is taken for empty space, and nothing is kept of it.
-fn gap(newest: u64, above: Vec<u64>, unused: impl FnOnce() -> Vec<Range<u64>>) -> bool {
-    let missing = |mut known: Vec<Range<u64>>| {
-        known.sort_by_key(|r| r.start);
-        let mut next = newest.saturating_add(1);
-        for r in known {
-            if r.start > next {
-                break;
-            }
-            next = next.max(r.end);
-        }
-        above.iter().any(|&seq| seq > next)
-    };
-    let found = || above.iter().map(|&seq| seq..seq.saturating_add(1));
-    missing(found().collect()) && missing(found().chain(unused()).collect())
 }
 
 /// A device, and the superblock taken of it.
@@ -246,7 +201,7 @@ impl Watch {
             superblocks: Superblocks::new(&newest, opts),
             marked: marked(&newest),
             repaired: fs.flags.get(FsFlag::errors_fixed) && !explained,
-            journal: journal(fs, &newest),
+            journal: Journal::of(fs, newest.iter().map(|(_, h)| h.sb())),
             rootless: rootless(fs),
             unverified: Cell::new(0),
             checksums: Cell::new(checksum_errors(fs)),
@@ -283,9 +238,9 @@ impl Watch {
         self.rootless & bit(btree) != 0
     }
 
-    /// Whether the newest changes were left out, as after a power cut.
-    pub fn torn(&self) -> bool {
-        self.journal.torn
+    /// Whether a write that nobody was told is stored was cut off, and nothing else.
+    pub fn cut_off(&self) -> bool {
+        self.journal.cut_off
     }
 
     /// Whether a superblock has no checksum: what it says may be wrong.
@@ -325,7 +280,7 @@ impl Watch {
     /// Whether something is lost that cannot be tied to single files, so that
     /// none can be trusted: a btree that all depend on or without its root, what
     /// the journal replayed, or the superblock. Data marked as lost before this open is not
-    /// that: every node in use may be good.
+    /// that: every node in use may be good. Nor is an older state: it is whole.
     pub fn untied(&self, fs: &Fs) -> bool {
         let of_all = |b: Btree| {
             let root = self.root_is_gone(b) && NEVER_EMPTY.contains(&b);
@@ -357,6 +312,7 @@ impl Watch {
             superblock: self.superblocks.differ,
             repaired: self.repaired,
             journal: self.journal.unverified,
+            older: self.journal.older,
             failed_reads: failed_since(&self.failed_before, &failed_reads(fs)),
             other: [FsFlag::error, FsFlag::topology_error, FsFlag::emergency_ro]
                 .into_iter()
@@ -374,8 +330,12 @@ impl Watch {
             || found.failed_reads != 0
             || found.other
             || lost.iter().any(|b| !earlier(b) || lost_now(*b));
+        let marked = lost.iter().any(earlier);
         Some(Damage {
-            cause: cause(given, devices, lost.iter().any(earlier), new),
+            cause: match given >= devices && !marked && !new {
+                true => Cause::Older,
+                false => cause(given, devices, marked, new),
+            },
             found,
         })
     }
@@ -427,32 +387,6 @@ fn marked(newest: &[Newest<'_>]) -> u64 {
         .fold(0, |bits, b| bits | 1 << b)
 }
 
-/// The journal's part of @fs, just opened from the devices of @newest: a clean
-/// filesystem's isn't read.
-fn journal(fs: &Fs, newest: &[Newest<'_>]) -> Journal {
-    let Some(keys) = fs.journal_keys_get() else {
-        return Journal::default();
-    };
-    let entries: Vec<_> = keys
-        .value()
-        .all_replays()
-        .map(|(i, j)| (j.seq.get(), !i.ignored(), i.csum_good))
-        .collect();
-    Journal::new(&entries, || skipped(newest))
-}
-
-/// The journal sequence numbers the superblocks say an earlier recovery skipped. The
-/// open adds its own, in memory: not those.
-fn skipped(newest: &[Newest<'_>]) -> Vec<Range<u64>> {
-    let mut skipped = Vec::new();
-    for (_, h) in newest {
-        if let Some(f) = h.sb().field::<SbFieldJournalSeqBlacklist>() {
-            skipped.extend(f.start.iter().map(|r| r.start.get()..r.end.get()));
-        }
-    }
-    skipped
-}
-
 fn checksum_errors(fs: &Fs) -> i64 {
     fs.online_members()
         .map(|ca| ca.errors[MemberErrorType::checksum].load(Relaxed))
@@ -499,6 +433,8 @@ struct Found {
     repaired: bool,
     /// Journal entries replayed with a wrong checksum.
     journal: usize,
+    /// The state that is read is not the newest.
+    older: Option<Older>,
     /// Reads of a device that failed, though another copy may have been good.
     failed_reads: u64,
     /// `fs/` met an inconsistency.
@@ -514,6 +450,7 @@ impl Found {
         self.superblock
             || self.repaired
             || self.journal != 0
+            || self.older.is_some()
             || self.failed_reads != 0
             || self.other
             || !self.btrees.is_empty()
@@ -521,7 +458,12 @@ impl Found {
 
     /// Whether it can be why a name is not found.
     fn hides_names(&self) -> bool {
-        self.names || self.superblock || self.repaired || self.journal != 0 || self.other
+        self.names
+            || self.superblock
+            || self.repaired
+            || self.journal != 0
+            || self.older.is_some()
+            || self.other
     }
 }
 
@@ -536,6 +478,9 @@ impl fmt::Display for Found {
         }
         if self.journal != 0 {
             parts.push(format!("journal entries: {}", self.journal));
+        }
+        if let Some(older) = self.older {
+            parts.push(older.to_string());
         }
         if self.failed_reads != 0 {
             parts.push(format!("failed reads of a disk: {}", self.failed_reads));
@@ -559,6 +504,8 @@ enum Cause {
     Marked,
     /// Damage met now; whether some was noted on the image before.
     Damaged { marked: bool },
+    /// Nothing but that the newest changes were left out.
+    Older,
 }
 
 /// Without all its devices a filesystem looks damaged: whether it is shows
@@ -649,11 +596,17 @@ impl Damage {
         }
     }
 
+    /// Whether an older state than the newest is read.
+    pub fn older(&self) -> bool {
+        self.found.older.is_some()
+    }
+
     /// What to say of a path that leads nowhere, for want of a name or as it goes on
     /// after a file, if this can be why.
     pub fn hides_names(&self) -> Option<&'static str> {
         self.found.hides_names().then_some(match self.cause {
             Cause::DeviceMissing(..) => "the missing disk may be why",
+            Cause::Older => "it may be among the newest changes, which are left out",
             _ => "the damage may be why",
         })
     }
@@ -663,6 +616,17 @@ impl Damage {
         Damage {
             cause: Cause::DeviceMissing(1, 2),
             found: Found::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn of_an_older_state() -> Self {
+        Damage {
+            cause: Cause::Older,
+            found: Found {
+                older: Some(Older::new(4, 8)),
+                ..Found::default()
+            },
         }
     }
 
@@ -681,6 +645,16 @@ impl Damage {
     }
 }
 
+/// What an older state is, in the words that scripts/images/hostile.py looks for.
+pub const OLDER: &str = "this is an older state of the image";
+
+/// What to do about an older state and nothing else. A computer that mounts it writable goes on
+/// from there, and drops what is left out for good (fs/journal/seq_blacklist.rs).
+const ADVICE_OLDER: &str = "Export the files first, and see whether something is missing. Until \
+                            you know, keep the original as it is, and do not use the disk on a \
+                            Linux computer: that goes on from this older state. `--rescue` \
+                            cannot bring back what was left out.";
+
 /// What to do about damage, for somebody who is no programmer.
 const ADVICE: &str = "Rescue your files first: `bcm export` copies the good ones, `bcm export \
                       --rescue` what can be saved of the others. Do not repair the disk before \
@@ -689,12 +663,21 @@ const ADVICE: &str = "Rescue your files first: `bcm export` copies the good ones
                       original as it is, and repair only a copy.";
 
 /// Two lines, so that with a command's own error it is three: what happened;
-/// what to do, and what an expert asks for.
+/// what to do, and what an expert asks for. Before them a line on an older state, if there is
+/// more than that.
 impl fmt::Display for Damage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const MAY: &str = "files may be missing or wrong. What was read is still there.";
         const STAYS: &str = "stays until a repair.";
+        if self.older() {
+            write!(
+                f,
+                "{OLDER}: the newest changes in it are damaged, or a power cut stopped them, and \
+                 are left out. Newer files or changes can be missing.\nbcm: "
+            )?;
+        }
         match self.cause {
+            Cause::Older => return write!(f, "{ADVICE_OLDER} ({})", self.found),
             Cause::DeviceMissing(given, devices) => write!(
                 f,
                 "{}: {MAY}\nbcm: {}",
@@ -846,49 +829,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_a_replayed_entry_or_the_newest_counts() {
-        let of = |unverified, torn| Journal { unverified, torn };
-        let (good, bad) = (true, false);
-        for (entries, want) in [
-            (vec![], of(0, false)),
-            (vec![(14, true, good), (15, true, good)], of(0, false)),
-            (vec![(14, true, bad), (15, true, good)], of(1, false)),
-            (vec![(14, true, bad), (15, true, bad)], of(2, false)),
-            // left out: older than what is replayed, or never flushed
-            (vec![(13, false, bad), (14, true, good)], of(0, false)),
-            (vec![(14, true, good), (15, false, good)], of(0, false)),
-            // the newest
-            (vec![(14, true, good), (15, false, bad)], of(0, true)),
-            (vec![(15, false, bad)], of(0, true)),
-        ] {
-            assert_eq!(Journal::new(&entries, Vec::new), want, "{entries:?}");
-        }
-    }
-
-    #[test]
-    fn an_entry_missing_above_the_newest_replayed_is_a_torn_one() {
-        let torn = |above: &[u64], unused: &[(u64, u64)]| {
-            let mut entries = vec![(13, true, true), (14, true, true), (15, true, true)];
-            entries.extend(above.iter().map(|&seq| (seq, false, true)));
-            let unused = || unused.iter().map(|r| r.0..r.1).collect();
-            Journal::new(&entries, unused).torn
-        };
-        assert!(torn(&[17, 18], &[]), "16's header is destroyed");
-        assert!(torn(&[16, 18], &[]));
-        assert!(!torn(&[16, 17], &[]), "never flushed");
-        assert!(!torn(&[], &[]), "nothing shows a lost last one");
-        // an earlier recovery went on past what a crash may have left
-        assert!(!torn(&[16, 4200, 4201], &[(17, 4200)]));
-        assert!(!torn(&[4200], &[(100, 4200), (16, 101)]));
-        assert!(torn(&[16, 4200], &[(18, 4200)]));
-        assert!(torn(&[4200, 4202], &[(16, 4200)]));
-        assert!(torn(&[u64::MAX], &[]));
-        // one missing below the newest is an error of the open
-        let below = [(13, true, true), (15, true, true)];
-        assert!(!Journal::new(&below, Vec::new).torn);
-    }
-
     fn watch() -> Watch {
         Watch {
             superblocks: Superblocks::default(),
@@ -981,6 +921,38 @@ mod tests {
         assert_eq!(cause(2, 2, true, false), Marked);
         assert_eq!(cause(1, 1, true, true), Damaged { marked: true });
         assert_eq!(cause(1, 1, false, true), Damaged { marked: false });
+    }
+
+    #[test]
+    fn an_older_state_is_said_alone_and_before_any_other_damage() {
+        const NAMED: &str = "journal entries left out: all after 4, the newest seen is 8";
+        let alone = Damage::of_an_older_state();
+        assert_eq!(alone.state(), State::Damaged);
+        assert!(alone.hides_names().unwrap().contains("newest changes"));
+        let said = alone.to_string();
+        assert!(said.starts_with("this is an older state of the image: "));
+        assert!(said.contains("Newer files or changes can be missing."));
+        assert!(said.contains("a power cut"), "{said}");
+        assert!(said.ends_with(&format!(" ({NAMED})")), "{said}");
+        assert!(!said.contains("the image is damaged"), "{said}");
+        assert_eq!(said.lines().count(), 2);
+
+        for (cause, words) in [
+            (Cause::Damaged { marked: false }, "the image is damaged: "),
+            (Cause::Marked, "marked as having lost data earlier"),
+            (Cause::DeviceMissing(1, 2), "a device of this filesystem"),
+        ] {
+            let said = Damage {
+                cause,
+                ..Damage::of_an_older_state()
+            }
+            .to_string();
+            let lines: Vec<_> = said.lines().collect();
+            assert_eq!(lines.len(), 3, "{said}");
+            assert!(lines[0].starts_with(OLDER), "{said}");
+            assert!(lines[1].contains(words), "{said}");
+            assert!(lines[2].ends_with(&format!(" (Damaged: {NAMED})")));
+        }
     }
 
     #[test]

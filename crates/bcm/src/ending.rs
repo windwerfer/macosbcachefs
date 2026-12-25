@@ -2,7 +2,7 @@
 //! The last words of an export: short, with numbers instead of names. Each
 //! entry was named when it was met, and is in the list.
 
-use crate::damage::{State, give_all};
+use crate::damage::{OLDER, State, give_all};
 
 /// The good files and links of an export: those left out were not asked for.
 #[derive(Default, Clone, Copy)]
@@ -46,10 +46,15 @@ pub struct Ending {
     pub list: Option<Result<String, String>>,
     /// Where it stopped early.
     pub stopped: Option<String>,
+    /// The image was read in an older state than its newest.
+    pub older: bool,
     /// What was to be exported could not be read at all.
     pub nothing: bool,
     pub rescue: bool,
 }
+
+/// What an older state means for an export.
+const CAN_BE_MISSING: &str = "newer files or changes can be missing";
 
 /// @n of something: @one, or @many.
 fn count(n: u64, one: &str, many: &str) -> String {
@@ -73,6 +78,9 @@ impl Ending {
                 format!(
                     "Export stopped at {path}: {why}. What comes after it was not copied; links come last."
                 )
+            }
+            (None, State::Damaged) if self.older => {
+                format!("Export finished, but {OLDER}: {CAN_BE_MISSING}.")
             }
             (None, State::Damaged) => "Export finished, but the image is damaged.".into(),
             (None, State::DiskMissing(given, disks)) => format!(
@@ -99,8 +107,11 @@ impl Ending {
             text +=
                 &format!("\n  a disk of this file system is missing ({given} of {disks} given)");
         }
+        if self.older && (early || state != State::Damaged) {
+            text += &format!("\n  {OLDER}: {CAN_BE_MISSING}");
+        }
         let whole = !early && state == State::Healthy && !self.any_lost();
-        if !whole && self.good.copied != 0 {
+        if !whole && (self.good.copied != 0 || (self.older && !early)) {
             text += &format!("\n  {copied}");
         }
         if self.good.links != 0 {
@@ -421,6 +432,36 @@ mod tests {
         assert_eq!(
             end.text(State::Damaged, ""),
             "Export finished, but the image is damaged.\n  2 files copied"
+        );
+    }
+
+    #[test]
+    fn r1_an_older_state_is_said_in_every_ending() {
+        let older = "this is an older state of the image: newer files or changes can be missing";
+        let mut end = Ending {
+            good: copied(2),
+            older: true,
+            ..Ending::default()
+        };
+        assert_eq!(
+            end.text(State::Damaged, ""),
+            format!("Export finished, but {older}.\n  2 files copied")
+        );
+        let said = end.text(State::DiskMissing(1, 2), "");
+        let first = "Export finished, but a disk of this file system is missing (1 of 2 given).";
+        assert!(said.starts_with(&format!("{first}\n  {older}\n  2 files copied\n")));
+        end.stopped = Some("/c".into());
+        let said = end.text(State::Damaged, "full");
+        assert!(said.starts_with("Export stopped at /c: full."), "{said}");
+        assert!(said.ends_with(&format!("\n  {older}\n  2 files copied")));
+        let nothing = Ending {
+            older: true,
+            nothing: true,
+            ..Ending::default()
+        };
+        assert_eq!(
+            nothing.text(State::Damaged, "/: EIO"),
+            format!("Export finished, but nothing was copied: /: EIO\n  {older}")
         );
     }
 

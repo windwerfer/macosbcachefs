@@ -15,10 +15,9 @@ use std::io::Write;
 /// writes a line or more for each.
 const MAX_NAMED: u64 = 100;
 
-/// A power cut leaves the last write to the journal half done, and leaving it
-/// out is right; a damaged one looks the same, so it is said and no error.
-const TORN: &str = "note: the last changes before a crash or power cut were incomplete and are \
-                    left out; this is the state just before them.";
+/// No error: no program is told that its data is stored before a flush, and this was none.
+const CUT_OFF: &str = "note: a crash or power cut stopped the last write, and it is left out. No \
+                       program had been told yet that this was saved.";
 
 /// The bits of a superblock without a checksum may be wrong, and only copies of it that
 /// differ show that.
@@ -29,8 +28,8 @@ const UNCHECKED_SUPERBLOCK: &str = "note: the superblock has no checksum, so not
 /// What is no error, but to be said.
 #[derive(Debug, Default)]
 pub struct Notes {
-    /// The journal's newest entry was left out, as after a power cut.
-    pub torn: bool,
+    /// A write was cut off that nobody was told is stored, and nothing else.
+    pub cut_off: bool,
     pub unchecked_superblock: bool,
     /// Not all disks were given: the words for that.
     pub missing: Option<String>,
@@ -323,6 +322,7 @@ impl<'a> Report<'a> {
             names: self.names,
             list,
             stopped: stopped.map(shorten),
+            older: false,
             nothing: false,
             rescue,
         });
@@ -363,8 +363,8 @@ impl<'a> Report<'a> {
 
     /// What there is to say of an image that is not known to be damaged.
     fn notes(&mut self, notes: Notes) {
-        if notes.torn {
-            self.say(TORN);
+        if notes.cut_off {
+            self.say(CUT_OFF);
         }
         if notes.unchecked_superblock {
             self.say(UNCHECKED_SUPERBLOCK);
@@ -401,9 +401,11 @@ impl<'a> Report<'a> {
             Ok(()) => None,
         };
         let state = damage.as_ref().map_or(State::Healthy, Damage::state);
+        let older = damage.as_ref().is_some_and(Damage::older);
         let damage = damage.map(|d| d.to_string());
         let mut words = Vec::new();
-        if let Some(ending) = self.ending.take() {
+        if let Some(mut ending) = self.ending.take() {
+            ending.older = older;
             // the end of an export says itself that a disk is missing
             if !matches!(state, State::DiskMissing(..)) {
                 words.extend(damage);
@@ -703,8 +705,8 @@ mod tests {
     }
 
     #[test]
-    fn changes_left_out_as_after_a_power_cut_are_a_note() {
-        for (damage, torn, noted) in [
+    fn a_write_cut_off_that_was_no_flush_is_a_note() {
+        for (damage, cut_off, noted) in [
             (false, true, true),
             (false, false, false),
             (true, true, false),
@@ -713,14 +715,45 @@ mod tests {
             let damage = damage.then(|| Damage::of_btrees(&["inodes"]));
             let good = damage.is_none();
             let notes = Notes {
-                torn,
+                cut_off,
                 ..Notes::default()
             };
             let r = Report::new(&mut err).end(Ok(()), damage, notes);
             assert_eq!(r.is_ok(), good);
             let said = String::from_utf8(err).unwrap();
-            assert_eq!(said.starts_with("bcm: note: the last changes"), noted);
+            assert_eq!(said.starts_with("bcm: note: a crash or power cut"), noted);
             assert_eq!(said.lines().count(), usize::from(noted), "{said}");
+        }
+    }
+
+    #[test]
+    fn r1_an_older_state_never_ends_well() {
+        const OLDER: &str = "this is an older state of the image";
+        let mut err = Vec::new();
+        let damage = || Some(Damage::of_an_older_state());
+        let r = Report::new(&mut err).end(Ok(()), damage(), Notes::default());
+        let e = r.unwrap_err();
+        assert_eq!(e.class, Class::Read);
+        assert!(e.msg.starts_with(OLDER), "{}", e.msg);
+
+        // the last words of an export say it too, whatever it copied
+        for rescue in [false, true] {
+            let mut err = Vec::new();
+            let mut report = Report::new(&mut err);
+            report.keep();
+            report.ended(Good::default(), rescue, None, |_| Ok("list".into()));
+            let r = report.end(Ok(()), damage(), Notes::default());
+            let e = r.unwrap_err();
+            assert_eq!(e.class, Class::Read);
+            assert_eq!(
+                e.msg,
+                format!(
+                    "Export finished, but {OLDER}: newer files or changes can be missing.\n  \
+                     0 files copied"
+                )
+            );
+            let said = String::from_utf8(err).unwrap();
+            assert!(said.starts_with(&format!("bcm: {OLDER}: ")), "{said}");
         }
     }
 

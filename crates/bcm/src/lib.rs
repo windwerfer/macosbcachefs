@@ -10,6 +10,7 @@ mod ending;
 pub mod engine;
 mod export;
 mod host;
+mod journal;
 mod lost;
 mod origin;
 mod out;
