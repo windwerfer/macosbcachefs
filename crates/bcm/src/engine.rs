@@ -150,7 +150,6 @@ fn read_only_opts() -> OptsGiven {
 
 pub struct Image {
     fs: OpenFs,
-    devs: Vec<CString>,
     watch: Watch,
     /// Read when first asked for.
     cut_off: OnceCell<CutOff>,
@@ -190,7 +189,6 @@ impl Image {
         let watch = Watch::new(&fs, &devs, &as_opened);
         Ok(Image {
             fs,
-            devs,
             watch,
             cut_off: OnceCell::new(),
         })
@@ -203,8 +201,7 @@ impl Image {
     /// What the reads so far may have missed, the image being damaged or not
     /// all of it given; @unread, whether one of them failed.
     pub fn damage(&self, unread: bool) -> Option<Damage> {
-        self.watch
-            .damage(&self.fs, &self.devs, &read_only_opts(), unread)
+        self.watch.damage(&self.fs, unread)
     }
 
     /// What the superblocks show alone, which is all that open_super() reads.

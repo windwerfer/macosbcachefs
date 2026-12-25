@@ -2,6 +2,8 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: The superblocks are read again once for an open, and what is needed of them is kept: a layout can claim 61 copies of
+  32 MiB, and what is lost is asked for each file of an export.
 - 2026-12-25: `bcm list` names each entry whose inode nobody can verify, by what `export` asks too: the nodes that lead to the
   inode, and damage that is tied to no file. It prints the line all the same. That is one more look at those nodes for each entry,
   on a sound image too: a cheaper test first could miss a node whose damage is seen only when it is read.
