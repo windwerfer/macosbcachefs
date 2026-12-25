@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Runs the unit tests of the command-line reader in crates/ on Linux, then compiles it and its tests for both
 # Mac architectures. No Mac program is linked or run. Takes bcachefs-tools/ and crates/ as they are.
-# usage: scripts/test-reader.sh
+# usage: scripts/test-reader.sh   (TEST_LIMIT: the seconds one test program may take, 900 by default)
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 [[ $# -eq 0 ]] || { echo "usage: scripts/test-reader.sh" >&2; exit 2; }
@@ -18,6 +18,7 @@ export MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN
 name_commit
 
 cd "$ROOT/crates"
+limit_tests
 cargo test --locked --workspace
 for target in x86_64-apple-darwin aarch64-apple-darwin; do
   # The programs are compiled whole but not made: `true` stands in for the linker.

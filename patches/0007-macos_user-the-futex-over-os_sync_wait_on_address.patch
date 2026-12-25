@@ -12,11 +12,11 @@ runs them over the syscall and the same buckets.
 
 Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
 ---
- futex/lib.rs                 |   4 ++
+ futex/lib.rs                 |   4 +
  futex/user.rs                |  13 ++++
- os/macos_user/futex.rs       |  73 +++++++++++++++++++
- os/macos_user/futex_tests.rs | 136 +++++++++++++++++++++++++++++++++++
- 4 files changed, 226 insertions(+)
+ os/macos_user/futex.rs       |  73 ++++++++++++++++++
+ os/macos_user/futex_tests.rs | 140 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 230 insertions(+)
  create mode 100644 os/macos_user/futex.rs
  create mode 100644 os/macos_user/futex_tests.rs
 
@@ -162,10 +162,10 @@ index 0000000000000000000000000000000000000000..1cf9325833dc960d11d22dfcd3882755
 +}
 diff --git a/os/macos_user/futex_tests.rs b/os/macos_user/futex_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6caea48c4c6089474065eabdf6bdb1496d8eba02
+index 0000000000000000000000000000000000000000..2865b6541b9c577ae4eec001b6ccb2ab5dbb952a
 --- /dev/null
 +++ b/os/macos_user/futex_tests.rs
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,140 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +//! The futex crate, by what fs/ calls: on macOS over macos_user's futex.rs, on
@@ -234,9 +234,13 @@ index 0000000000000000000000000000000000000000..6caea48c4c6089474065eabdf6bdb149
 +    let word = AtomicU32::new(0);
 +    std::thread::scope(|s| for me in 0..2 {
 +        let word = &word;
-+        s.spawn(move || while { let v = word.load(SeqCst); v < TURNS } {
++        // One load a round: the last turn taken between two would be waited on for ever
++        s.spawn(move || loop {
 +            let v = word.load(SeqCst);
-+            if v % 2 == me && v < TURNS {
++            if v >= TURNS {
++                break;
++            }
++            if v % 2 == me {
 +                word.store(v + 1, SeqCst);
 +                futex_wake(word, 1);
 +            } else {

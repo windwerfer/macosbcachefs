@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Builds the engine in bcachefs-tools/ for this Linux machine, then runs upstream's own test suite on it:
 # the reference our patches must not change. Takes the clone as it is, uncommitted changes included.
-# usage: scripts/build-linux.sh
+# usage: scripts/build-linux.sh   (TEST_LIMIT: the seconds one test program may take, 900 by default)
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 [[ $# -eq 0 ]] || { echo "usage: scripts/build-linux.sh" >&2; exit 2; }
@@ -16,6 +16,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 export CARGO_TARGET_DIR=$OUT/target-linux
 # The toolchain is the one rust-toolchain.toml names: the clone lies below it.
 cd "$ENGINE"
+limit_tests
 cargo build --locked -p bcachefs-kernel
 cargo test --locked --no-fail-fast
 echo "build-linux: ok: built and tested $(engine_git describe --always --dirty)"

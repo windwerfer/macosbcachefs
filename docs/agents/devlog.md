@@ -34,3 +34,5 @@ One short entry per finished piece of work, append-only, oldest first.
 - 2026-12-25, goal 1: the points of a review of `os/macos_user` fixed: tests for the prompt, the stack traces and the
   start-up, an open that never waits, free memory in the kernel's pages, Ctrl-C at the prompt; two wrong look-ups of
   symbols found on the way ([G19, G20](../gaps.md)). Not compiled or run yet.
+- 2026-12-25, goal 1: the futex test `turns_lose_no_wake` hung once on Linux: it read its word twice a round, and could wait on
+  the last turn after it was taken. It reads once now; `build-linux.sh` and `test-reader.sh` limit each test program's time.

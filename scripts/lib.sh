@@ -106,3 +106,12 @@ build_reader() {
   [[ -x "$BCM" ]] || die "cargo built no $BCM"
   [[ "$("$BCM" version)" = *"${BCM_COMMIT:-unknown}"* ]] || die "$BCM is not of commit ${BCM_COMMIT:-unknown}"
 }
+
+# On Linux: each test program that cargo runs is stopped, and fails, after TEST_LIMIT seconds (900). The last test it
+# named is the one that hangs. A test that hangs would otherwise hold the lock of heavy.sh.
+limit_tests() {
+  local arch
+  arch=$(uname -m | tr '[:lower:]' '[:upper:]')
+  [[ "${TEST_LIMIT:=900}" =~ ^[1-9][0-9]*$ ]] || die "TEST_LIMIT is not a number of seconds: $TEST_LIMIT"
+  export "CARGO_TARGET_${arch}_UNKNOWN_LINUX_GNU_RUNNER=timeout --verbose --kill-after=10 $TEST_LIMIT"
+}
