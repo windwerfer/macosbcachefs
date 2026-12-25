@@ -249,6 +249,7 @@ RESCUE_LIES = [
 # The same for hostile.py, on one variant: what is tried, row, the lies, the failure they must give
 FIRST = r"[^\n]* modes/readonly\n"
 GONE = {"command": "export", "tree": [READONLY, ["unlink unseen", "modes/readonly"]]}
+ENDED = "bcm: Export finished with errors.\n"
 SAVED_ONE = {"command": "rescue", "tree": [["write", "x.incomplete", "x"]]}
 HOSTILE_LIES = [
     ("a crash", "v1.40-plain", [{"command": "list", "crash": 1}], "crash: v1.40-plain, image 0, seed "),
@@ -271,15 +272,16 @@ HOSTILE_LIES = [
     ("another file is named", "v1.40-plain", [dict(GONE, code=7, more="bcm: not read: /modes/readonly2: x\n")],
      "export: exit 7: modes/readonly: missing without a word"),
     ("wrong data, exit 6 but not named", "v1.40-plain",
-     [{"command": "export", "code": 6, "err": "x", "tree": [READONLY, ["append", "modes/readonly", "x"]]}],
+     [{"command": "export", "code": 6, "err": ENDED, "tree": [READONLY, ["append", "modes/readonly", "x"]]}],
      "export: exit 6: modes/readonly: perm, size, mtime, sha256: not a word of it"),
     ("a note is no excuse for a wrong size", "v1.40-plain",
      [{"command": "export", "more": "bcm: note: /modes/readonly: x\n", "tree": [READONLY, ["append", "modes/readonly", "x"]]}],
      "modes/readonly: perm, size, mtime, sha256: not a word of it"),
-    ("a file too many", "v1.40-plain", [{"command": "export", "code": 6, "err": "x", "tree": [["write", "more", ""]]}],
+    ("a file too many", "v1.40-plain", [{"command": "export", "code": 6, "err": ENDED, "tree": [["write", "more", ""]]}],
      "export: exit 6: more: is not in the image: not a word of it"),
+    ("no last words", "v1.40-plain", [{"command": "export", "code": 6, "err": "bcm: /: EIO\n"}], "export: exit 6: no last words"),
     ("saved from a good image", "v1.40-plain", [SAVED_ONE], "rescue: exit 0: 1 files saved from an image that is not said"),
-    ("saved without a word", "v1.40-plain", [dict(SAVED_ONE, code=6, err="x\n")], "x.incomplete: saved without a word"),
+    ("saved without a word", "v1.40-plain", [dict(SAVED_ONE, code=6, err=ENDED)], "x.incomplete: saved without a word"),
     ("saved under a real name", "v1.40-plain",
      [{"command": "rescue", "code": 6, "tree": [["mkdir", "modes"], ["write", "modes/readonly", "x"]]}],
      "rescue: exit 6: modes/readonly: "),
@@ -294,7 +296,7 @@ HOSTILE_TRUTHS = [
     ("a file is missing and named", "v1.40-plain", [dict(GONE, code=6, more="bcm: not read: /modes/readonly: a: b\n")],
      "of memory: damage said 1"),
     ("its folder is named", "v1.40-plain", [dict(GONE, code=6, more="bcm: not read: /modes: x\n")], "of memory: damage said 1"),
-    ("a file is missing, and only the exit code says so", "v1.40-plain", [dict(GONE, code=6, err="x")],
+    ("a file is missing, and only the exit code says so", "v1.40-plain", [dict(GONE, code=6, err=ENDED)],
      "not decided: %s: 2 times in 1 variants, first in: v1.40-plain, image 0" % hostile.UNNAMED),
     ("a listing with exit 6", "v1.40-plain", [{"command": "list", "code": 6, "err": "x", "out": ["-> nowhere", "-> x"]}],
      "not decided: " + hostile.LISTED),
@@ -609,7 +611,7 @@ class Test(unittest.TestCase):
         self.assertIn(": cat: d0/f00000 is missing", out)
         self.lie({"command": "export", "code": 6, "more": "x\n", "tree": [["append", "d0/f00000", "x"]]})
         self.assert_fails("export: exit 6: d0/f00000: size, mtime, sha256: not a word of it", self.attack_once("unclean"))
-        newer = {"command": "export", "code": 6, "err": "x\n", "tree": [["touch", "d0", [9, 9]]]}
+        newer = {"command": "export", "code": 6, "err": ENDED, "tree": [["touch", "d0", [9, 9]]]}
         self.lie(newer)
         self.assert_fails("export: exit 6: d0: mtime: not a word of it", self.attack_once("unclean"))
         self.lie(dict(newer, more="bcm: not verified: /d0: x; %s\n" % check.FOLDER_ONLY.decode()))

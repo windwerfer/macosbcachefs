@@ -323,7 +323,16 @@ impl<'a> Report<'a> {
             names: self.names,
             list,
             stopped: stopped.map(shorten),
+            nothing: false,
             rescue,
+        });
+    }
+
+    /// An export came to nothing: what it was to copy could not be read.
+    pub fn nothing_copied(&mut self) {
+        self.ending = Some(Ending {
+            nothing: true,
+            ..Ending::default()
         });
     }
 

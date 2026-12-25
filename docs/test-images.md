@@ -91,7 +91,7 @@ Each copy is asked with `show-super`, `list -R`, `subvolumes`, `export`, `export
 the export did not give and two that it gave. **A failure is:**
 
 - a crash, a signal, an exit code that `bcm` does not define, a hang, too much memory, or a change of the damaged image, looked
-  for after every run; exit code 2, 3 or 5 (not found), which do not say that the image is damaged; an error without a message;
+  for after every run; exit code 2, 3 or 5 (not found), which do not say that the image is damaged; an error without a message; an export with exit code 6 and without its last words;
 - **with exit code 0:** any answer that is not the undamaged image's, or a file that is missing;
 - **with any exit code:** a file or folder under its real name that is not right and that no message names, or one that is not
   in the image; a file saved by `--rescue` that is not named.

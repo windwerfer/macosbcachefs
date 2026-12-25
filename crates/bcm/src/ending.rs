@@ -46,6 +46,8 @@ pub struct Ending {
     pub list: Option<Result<String, String>>,
     /// Where it stopped early.
     pub stopped: Option<String>,
+    /// What was to be exported could not be read at all.
+    pub nothing: bool,
     pub rescue: bool,
 }
 
@@ -66,6 +68,7 @@ impl Ending {
     /// The first line of it.
     fn headline(&self, state: State, why: &str, copied: &str) -> String {
         match (&self.stopped, state) {
+            _ if self.nothing => format!("Export finished, but nothing was copied: {why}"),
             (Some(path), _) => {
                 format!(
                     "Export stopped at {path}: {why}. What comes after it was not copied; links come last."
@@ -91,11 +94,12 @@ impl Ending {
     pub fn text(&self, state: State, why: &str) -> String {
         let copied = count(self.good.copied, "file copied", "files copied");
         let mut text = self.headline(state, why, &copied);
-        if let (Some(_), State::DiskMissing(given, disks)) = (&self.stopped, state) {
+        let early = self.nothing || self.stopped.is_some();
+        if let (true, State::DiskMissing(given, disks)) = (early, state) {
             text +=
                 &format!("\n  a disk of this file system is missing ({given} of {disks} given)");
         }
-        let whole = self.stopped.is_none() && state == State::Healthy && !self.any_lost();
+        let whole = !early && state == State::Healthy && !self.any_lost();
         if !whole && self.good.copied != 0 {
             text += &format!("\n  {copied}");
         }
@@ -535,6 +539,21 @@ mod tests {
         let stopped = end.text(state, "full");
         assert!(stopped.starts_with("Export stopped at /c: full."));
         assert!(stopped.contains("\n  a disk of this file system is missing (1 of 2 given)\n"));
+    }
+
+    #[test]
+    fn an_export_that_could_read_nothing_says_so_whatever_the_image() {
+        let end = Ending {
+            nothing: true,
+            ..Ending::default()
+        };
+        let first = "Export finished, but nothing was copied: /: EIO";
+        for state in [State::Healthy, State::Damaged] {
+            assert_eq!(end.text(state, "/: EIO"), first);
+        }
+        let said = end.text(State::DiskMissing(1, 2), "/: EIO");
+        let missing = "\n  a disk of this file system is missing (1 of 2 given)\nGive all its ";
+        assert!(said.starts_with(&format!("{first}{missing}")), "{said}");
     }
 
     #[test]

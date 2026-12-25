@@ -64,20 +64,10 @@ pub fn export(
     report: &mut Report<'_>,
 ) -> Result<()> {
     let max_output = how.max_output;
-    let way = follow(img, path)?;
-    let (top, top_u) = (way.inum, way.inode);
-    if kind(&top_u).map_err(|e| of(path, e))? != Kind::Dir {
-        return Err(Error::new(
-            Class::Usage,
-            format!("{}: not a directory", shown(path)),
-        ));
-    }
-    let mut plan = Plan::new((top, &top_u), img.memory());
-    report.keep();
-    let planned = walk(img, path, (top, top_u), true, report, &mut |e| plan.add(e));
-    planned.map_err(|e| match e.class {
-        Class::TooBig => of(path, Error::new(e.class, e.msg + "; nothing was written")),
-        _ => e,
+    let mut plan = planned(img, path, report).inspect_err(|e| {
+        if e.class == Class::Read {
+            report.nothing_copied();
+        }
     })?;
     let damaged = report.any_unread() || img.damaged();
     if damaged && how.good() {
@@ -134,6 +124,27 @@ pub fn export(
     let files = export.files;
     report.ended(files, how.rescue, stopped, |text| export.write_list(text));
     done
+}
+
+/// All that is below @path. What cannot be read of it is noted in @report, but
+/// without @path itself there is nothing.
+fn planned(img: &dyn Tree, path: &[Vec<u8>], report: &mut Report<'_>) -> Result<Plan> {
+    let way = follow(img, path)?;
+    let (top, top_u) = (way.inum, way.inode);
+    if kind(&top_u).map_err(|e| of(path, e))? != Kind::Dir {
+        return Err(Error::new(
+            Class::Usage,
+            format!("{}: not a directory", shown(path)),
+        ));
+    }
+    let mut plan = Plan::new((top, &top_u), img.memory());
+    report.keep();
+    let read = walk(img, path, (top, top_u), true, report, &mut |e| plan.add(e));
+    read.map_err(|e| match e.class {
+        Class::TooBig => of(path, Error::new(e.class, e.msg + "; nothing was written")),
+        _ => e,
+    })?;
+    Ok(plan)
 }
 
 /// Why a file of @size bytes is left out, with @room left of the limit @max.
@@ -2556,7 +2567,19 @@ mod tests {
         let to = Scratch::new("top");
         let (code, said) = exported(&TestTree::new().cut_dir(""), &to);
         assert_eq!(code, 6, "{said}");
-        assert_eq!(lines(&said).last(), Some(&"/: reading a directory: EIO"));
+        assert_eq!(
+            said,
+            "bcm: Export finished, but nothing was copied: /: reading a directory: EIO\n"
+        );
+        assert!(!to.0.exists());
+
+        // the inode of what is to be exported
+        let img = TestTree::new().no_inode("d");
+        let (code, said) =
+            ended(|report| export(&img, &System, &[b"d".to_vec()], &to.0, WHOLE, report));
+        assert_eq!(code, 6, "{said}");
+        let last = "bcm: Export finished, but nothing was copied: inode 1:";
+        assert!(said.starts_with(last), "{said}");
         assert!(!to.0.exists());
     }
 

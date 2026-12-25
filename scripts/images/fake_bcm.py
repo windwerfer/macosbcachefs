@@ -13,6 +13,7 @@ import time
 
 STATE = os.environ["FAKE_BCM"]
 REFUSED = 4
+FINISHED = "bcm: Export finished.\n"
 
 
 def load(name):
@@ -44,7 +45,7 @@ def export(entries, out):
             stamp(path, e)
     for path, e in reversed(dirs):
         stamp(path, e)
-    said = "".join("bcm: not supported: /%s: a special file\n" % p for p in pipes)
+    said = "".join("bcm: not supported: /%s: a special file\n" % p for p in pipes) + FINISHED
     for n, what in ((files, "file%s copied"), (links, "link%s copied"), (len(pipes), "special file%s left out")):
         said += "  %d %s\n" % (n, what % ("" if n == 1 else "s")) if n else ""
     return said
@@ -102,7 +103,7 @@ def answer(command, args, secret):
     if command == "rescue":
         export(row["rescue"], args[0])
         write_list(args[0], row["saved"])
-        return code, b"", in_short(row["saved"])
+        return code, b"", in_short(row["saved"]) + FINISHED
     if args[0] in row["cats"]:
         code, sha = row["cats"][args[0]]
         if not sha:

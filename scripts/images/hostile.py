@@ -35,6 +35,7 @@ NO_CHECKSUM = b"note: the superblock has no checksum"  # crates/bcm/src/report.r
 ZEROES = bytes(check.BLOCK)
 NOTE, FOLDER = "note", "folder not verified"
 SAID = re.compile(rb"^(?:bcm: )?(not read|not verified|not written|left out|too large|not supported|note): /(.*)$", re.M)
+LAST_WORDS = re.compile(rb"^(?:bcm: )?Export (?:finished|stopped)", re.M)  # crates/bcm/src/ending.rs
 JOURNAL_V1, JOURNAL_V2, MEMBERS_V2 = 0, 9, 11  # fields of the superblock (fs/format.rs)
 
 # What nobody can decide, counted by these names
@@ -306,6 +307,8 @@ class Attack:
     def exported(self, command, *options):
         """bcm's answer to an export, what it wrote, and what it says of which path."""
         a = self.ask(command, "export", *options, check.IMAGE, self.out)
+        if a and a.code == check.READ and not LAST_WORDS.search(a.err):
+            self.wrong(command, a, "no last words")
         try:
             got, lists = check.exported(self.out) if os.path.isdir(self.out) else ({}, b"")
         finally:
