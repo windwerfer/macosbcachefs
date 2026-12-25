@@ -47,6 +47,9 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
 The sources are Apple's: NFS-327.140.2, xnu-11417.140.69, Libc-1725.40.4, file_cmds-457.140.3, copyfile-224 and libarchive-151.140.2 in
 apple-oss-distributions.
 
+- **It takes "bad cookie" for the end of a folder,** without an error: `nfs_vnop_readdir()` sets the end and drops `NFSERR_BAD_COOKIE`. So
+  `nfs.rs` answers with an I/O error if a folder's names changed between two parts of a listing, though RFC 1813 has the other. From the
+  source, not tried.
 - **It cuts a link target after 1023 bytes, without an error** (seen on macOS 15; `nfs3_readlink_rpc()`, the same in
   NFS-343.100.5). Linux allows 4095. So `nfs.rs` refuses a longer one with the number of `ENAMETOOLONG`, which the client hands on.
 - **An entry that gives an error can vanish without a word.** `ls`, `cp -R` and other programs over `fts(3)` read folders with

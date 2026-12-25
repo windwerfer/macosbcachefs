@@ -2,6 +2,8 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: The verifier of a listing in `bcm mount` is a hash of its names. If a client goes on with another one the answer is an I/O error,
+  not "bad cookie", which macOS takes for the end of the folder ([pitfall](../pitfalls.md)).
 - 2026-12-25: Before `bcm mount` says that a name is not there it looks into the folder's listing: an entry in the wrong place is only
   there, and macOS keeps a "not found". The other way, `nonegnamecache`, would leave the first answer wrong and make macOS ask again for
   each `._` name. The price is reading a folder's names once for its first name that is not there; the last four are kept.

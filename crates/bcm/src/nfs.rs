@@ -44,6 +44,8 @@ const MAX_TARGET: usize = 1023;
 /// for them bit by bit, some at a time.
 const LISTINGS: usize = 4;
 const PIECES: usize = 4;
+/// The most memory that one of those listings takes, in bytes: some millions of names.
+const MAX_LISTING: u64 = 256 << 20;
 /// The most files, or names, of which is kept what became of them. Once that many files
 /// were refused no other is opened: it may be one that was, and is not kept.
 const MAX_KNOWN: usize = 1 << 16;
@@ -155,6 +157,8 @@ struct Shown {
 /// What a directory holds, as it is given.
 struct Listing {
     names: Vec<Vec<u8>>,
+    /// The same if the names are.
+    verifier: u64,
     /// Why there may be more.
     incomplete: Option<String>,
 }
@@ -183,6 +187,7 @@ pub struct Server<'a, 'e> {
     noted: HashSet<SubvolInum>,
     /// The most kept of each of these.
     max_known: usize,
+    max_listing: u64,
     /// As the image has them: almost every call needs that of its file.
     inodes: HashMap<SubvolInum, InodeUnpacked>,
     listings: VecDeque<(SubvolInum, Rc<Listing>)>,
@@ -208,6 +213,7 @@ impl<'a, 'e> Server<'a, 'e> {
             bad_names: HashSet::new(),
             noted: HashSet::new(),
             max_known: MAX_KNOWN,
+            max_listing: MAX_LISTING,
             inodes: HashMap::new(),
             listings: VecDeque::new(),
             pieces: VecDeque::new(),
@@ -330,15 +336,14 @@ impl<'a, 'e> Server<'a, 'e> {
             }
             16 | 17 => {
                 let cookie = arg(args.u64())?;
-                // the same for all listings: they do not change
-                let _verifier = arg(args.u64())?;
+                let verifier = arg(args.u64())?;
                 let names = arg(args.u32())?;
                 let all = if n == 17 { arg(args.u32())? } else { names };
                 let room = Room {
                     names: names as usize,
                     all: all.min(MAX_READ) as usize,
                 };
-                self.readdir(file, cookie, n == 17, room, &mut out)?;
+                self.readdir(file, (cookie, verifier), n == 17, room, &mut out)?;
             }
             18 => {
                 self.optional_attributes(file, &mut out)?;
@@ -749,7 +754,7 @@ impl<'a, 'e> Server<'a, 'e> {
         if let Some((_, listing)) = self.listings.iter().find(|l| l.0 == dir.0) {
             return listing.clone();
         }
-        let (mut entries, read) = self.img.readdir(dir.0, dir.1);
+        let (mut entries, read) = self.img.readdir_within(dir.0, dir.1, self.max_listing);
         let all = entries.len();
         entries.retain(|e| can_be_given(&e.name));
         let incomplete = match read {
@@ -762,8 +767,12 @@ impl<'a, 'e> Server<'a, 'e> {
             }
             Ok(()) => None,
         };
+        let names: Vec<_> = entries.into_iter().map(|e| e.name).collect();
+        let mut hash = DefaultHasher::new();
+        names.hash(&mut hash);
         let listing = Rc::new(Listing {
-            names: entries.into_iter().map(|e| e.name).collect(),
+            names,
+            verifier: hash.finish(),
             incomplete,
         });
         self.listings.truncate(LISTINGS - 1);
@@ -773,11 +782,13 @@ impl<'a, 'e> Server<'a, 'e> {
 
     /// The entries of @dir from @cookie on, the number of those that the client has; `.` and
     /// `..` are the first two. If there may be more than are known, that they
-    /// end is not said, and asking for more is an error.
+    /// end is not said, and asking for more is an error. So it is if the client has the
+    /// @verifier of other names, as a listing that is read again can miss some: the number
+    /// would lead to the wrong one.
     fn readdir(
         &mut self,
         dir: File<'_>,
-        cookie: u64,
+        (cookie, verifier): (u64, u64),
         plus: bool,
         mut room: Room,
         out: &mut Writer,
@@ -786,6 +797,12 @@ impl<'a, 'e> Server<'a, 'e> {
             return Err(Status::NotDir);
         }
         let listing = self.listing(dir);
+        if cookie != 0 && verifier != listing.verifier {
+            // not BadCookie: macOS takes that for the end of the directory, without an error
+            // (nfs_vnop_readdir() in nfs_vnops.c)
+            let why = "its names are not the same when they are read again";
+            return Err(self.refuse(dir.0, None, why));
+        }
         let own = [&b"."[..], b".."];
         let all = own.len() + listing.names.len();
         let first = usize::try_from(cookie).ok().filter(|&c| c <= all);
@@ -794,7 +811,7 @@ impl<'a, 'e> Server<'a, 'e> {
             return Err(self.refuse(dir.0, None, why));
         }
         self.optional_attributes(dir, out)?;
-        out.u64(0);
+        out.u64(listing.verifier);
         // the status, no more entries, and whether that was the last
         room.all = room.all.saturating_sub(4 + out.len() + 8);
         let names = own
@@ -929,6 +946,8 @@ mod tests {
     struct Client<'a, 'e> {
         server: Server<'a, 'e>,
         uid: Option<u32>,
+        /// That of the last listing.
+        verifier: u64,
     }
 
     /// What @test does with a server of @img: the exit code, and what was said.
@@ -937,7 +956,11 @@ mod tests {
             let owner = Owner { uid: UID, gid: 20 };
             let server = Server::new(img, owner, SECRET, report);
             let uid = Some(UID);
-            test(&mut Client { server, uid });
+            test(&mut Client {
+                server,
+                uid,
+                verifier: 0,
+            });
             Ok(())
         })
     }
@@ -1076,7 +1099,13 @@ mod tests {
         /// One answer of READDIR, or of READDIRPLUS, of at most @room bytes: the entries, and
         /// whether those are the last.
         fn page(&mut self, dir: &[u8], from: u64, plus: bool, room: u32) -> (Vec<Entry>, bool) {
-            let args = [Bytes(dir), Long(from), Long(0), N(room), N(room)];
+            let args = [
+                Bytes(dir),
+                Long(from),
+                Long(self.verifier),
+                N(room),
+                N(room),
+            ];
             let result = match plus {
                 true => self.ok(17, &args),
                 false => self.ok(16, &args[..4]),
@@ -1084,7 +1113,7 @@ mod tests {
             assert!(result.len() + 4 <= room as usize);
             let mut r = Reader::new(&result);
             given(&mut r);
-            assert_eq!(r.u64(), Some(0));
+            self.verifier = r.u64().unwrap();
             let mut entries = Vec::new();
             while r.u32() == Some(1) {
                 let id = r.u64().unwrap();
@@ -1266,7 +1295,7 @@ mod tests {
                 }
             }
             let mut no = |cookie, room| {
-                let args = [Bytes(&root), Long(cookie), Long(0), N(room)];
+                let args = [Bytes(&root), Long(cookie), Long(c.verifier), N(room)];
                 c.no(16, &args)
             };
             assert_eq!(no(0, 120), Status::TooSmall as u32);
@@ -1595,11 +1624,55 @@ mod tests {
                 let root = c.root();
                 let (entries, end) = c.page(&root, 0, false, 4096);
                 assert_eq!((entries.len(), end), (3, false));
-                let args = [Bytes(&root), Long(3), Long(0), N(4096)];
+                let args = [Bytes(&root), Long(3), Long(c.verifier), N(4096)];
                 assert_eq!(c.no(16, &args), Status::Io as u32);
             });
             assert_eq!(code, 6);
         }
+    }
+
+    #[test]
+    fn a_folder_with_other_names_when_it_is_read_again_does_not_go_on() {
+        let img = TestTree::new().file("a", b"").file("b", b"").file("c", b"");
+        let (code, said) = served(&img.vanishing("a"), |c| {
+            let root = c.root();
+            // two entries, and `.` and `..`
+            let (entries, end) = c.page(&root, 0, false, 4 + 88 + 8 + 4 * 28 + 8);
+            assert_eq!((entries.len(), end), (4, false));
+            // the same names: it goes on
+            assert_eq!(c.page(&root, 4, false, 4096).0.len(), 1);
+            c.server.listings.clear();
+            for _ in 0..2 {
+                let args = [Bytes(&root), Long(4), Long(c.verifier), N(4096)];
+                assert_eq!(c.no(16, &args), Status::Io as u32);
+            }
+            // from the start it can be read
+            let (entries, end) = c.page(&root, 0, false, 4096);
+            assert_eq!((entries.len(), end), (4, true));
+        });
+        assert_eq!(code, 6);
+        let why = "its names are not the same when they are read again";
+        assert_eq!(said.matches(why).count(), 1, "{said}");
+    }
+
+    #[test]
+    fn a_folder_with_more_names_than_there_is_room_for_does_not_end() {
+        let img = TestTree::new().file("a", b"").file("b", b"");
+        let (code, said) = served(&img, |c| {
+            c.server.max_listing = size_of::<crate::walk::Listed>() as u64 + 1;
+            let root = c.root();
+            let (entries, end) = c.page(&root, 0, false, 4096);
+            assert_eq!((entries.len(), end), (3, false));
+            let args = [Bytes(&root), Long(3), Long(c.verifier), N(4096)];
+            assert_eq!(c.no(16, &args), Status::Io as u32);
+            // what is past it can be looked up
+            c.at("b");
+        });
+        assert_eq!(code, 6);
+        assert!(
+            said.contains("more names than are held in memory"),
+            "{said}"
+        );
     }
 
     #[test]

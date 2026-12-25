@@ -7,7 +7,7 @@ use crate::damage::{Damage, Watch, devices_given, missing_devices, not_all_given
 use crate::doubt::{Doubt, Evidence, Extent, Extents, Said};
 use crate::report::Notes;
 use crate::trust::{self, CutOff, Named};
-use crate::walk::{File, Listed, Tree, host_shown};
+use crate::walk::{File, Listed, Tree, host_shown, too_many_names};
 use crate::{host, origin, unlock};
 use bcachefs_kernel::btree::bkey::{BkeySC, BkeyV, POS_MIN, pos, spos};
 use bcachefs_kernel::btree::iter::{BtreeIter, BtreeIterFlags};
@@ -604,7 +604,12 @@ impl Tree for Image {
         }
     }
 
-    fn readdir(&self, dir: SubvolInum, dir_u: &InodeUnpacked) -> (Vec<Listed>, Result<()>) {
+    fn readdir_within(
+        &self,
+        dir: SubvolInum,
+        dir_u: &InodeUnpacked,
+        room: u64,
+    ) -> (Vec<Listed>, Result<()>) {
         let fs = self.fs();
         let mut hash = match str_hash::hash_info_init(fs, dir_u) {
             Ok(hash) => hash,
@@ -613,19 +618,21 @@ impl Tree for Image {
                 return (Vec::new(), Err(e));
             }
         };
-        let mut entries = Vec::new();
+        let mut found = Entries {
+            // 0 and 1 are `.` and `..`, which readdir's caller adds
+            pos: 2,
+            entries: Vec::new(),
+            left: room,
+            full: false,
+        };
         let read = self
-            .noted(dirent::readdir(
-                fs,
-                dir,
-                &mut hash,
-                // 0 and 1 are `.` and `..`, which readdir's caller adds
-                &mut Entries {
-                    pos: 2,
-                    entries: &mut entries,
-                },
-            ))
+            .noted(dirent::readdir(fs, dir, &mut hash, &mut found))
             .map_err(|e| engine_error(Class::Read, "reading a directory", &e));
+        let read = match found.full {
+            true => read.and(Err(too_many_names(room))),
+            false => read,
+        };
+        let mut entries = found.entries;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         (entries, read)
     }
@@ -771,12 +778,15 @@ fn check_symlink_size(size: u64) -> Result<()> {
     Ok(())
 }
 
-struct Entries<'a> {
+struct Entries {
     pos: u64,
-    entries: &'a mut Vec<Listed>,
+    entries: Vec<Listed>,
+    /// How many bytes they may still take, and whether there were more.
+    left: u64,
+    full: bool,
 }
 
-impl dirent::DirEmit for Entries<'_> {
+impl dirent::DirEmit for Entries {
     fn pos(&self) -> u64 {
         self.pos
     }
@@ -786,12 +796,19 @@ impl dirent::DirEmit for Entries<'_> {
     }
 
     fn emit(&mut self, name: &[u8], _pos: u64, _ino: u64, d_type: dirent::DType) -> bool {
-        self.entries.push(Listed {
+        let listed = Listed {
             name: name.to_vec(),
             // the kind's bits of a mode; a subvolume's fit none
             kind: Kind::from_mode(u32::from(d_type.0) << 12),
-        });
-        true
+        };
+        match self.left.checked_sub(listed.bytes()) {
+            Some(left) => {
+                self.left = left;
+                self.entries.push(listed);
+            }
+            None => self.full = true,
+        }
+        !self.full
     }
 }
 
@@ -864,6 +881,23 @@ mod tests {
         assert_eq!(devs[1].to_str().unwrap(), b.to_str().unwrap());
         std::fs::remove_file(a).unwrap();
         std::fs::remove_file(b).unwrap();
+    }
+
+    #[test]
+    fn a_listing_ends_where_its_room_does() {
+        use bcachefs_kernel::posix::dirent::{DType, DirEmit};
+        let mut found = Entries {
+            pos: 2,
+            entries: Vec::new(),
+            left: 2 * (size_of::<Listed>() as u64 + 3),
+            full: false,
+        };
+        let mut emit = |name: &[u8]| found.emit(name, 0, 0, DType::dir);
+        assert!(emit(b"one") && emit(b"two"));
+        assert!(!emit(b"") && !emit(b"six"));
+        assert!(found.full);
+        let names: Vec<_> = found.entries.iter().map(|e| &e.name[..]).collect();
+        assert_eq!(names, [b"one", b"two"]);
     }
 
     #[test]
