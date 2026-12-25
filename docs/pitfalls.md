@@ -16,7 +16,13 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
   are private. The calls are linked directly, so an older macOS should refuse to start the program.
 - **A raw disk takes only whole blocks of its own**, and the engine reads single 512-byte sectors. `source.rs`
   reads a disk through a buffer of whole blocks; do not bypass it.
-- **Opening a named pipe waits for its other end.** Look at what a path is before opening it.
+- **Opening a named pipe waits for its other end,** and a serial `/dev/tty.*` for a carrier. Look at what a path is
+  before opening it, and open with `O_NONBLOCK`: another file can take its place in between. The flag is harmless on
+  a disk, whose driver ignores it, but `fcntl(F_SETFL)` fails there with `ENOTTY` (from Apple's sources, not tried).
+- **`hw.pagesize` is the process's page size, not the kernel's:** 4 KiB under Rosetta, where the kernel counts pages of
+  16 KiB. The page counts of `sysctl` go with `vm.pagesize`.
+- **`backtrace::resolve()` looks up the byte before the address it is given,** and a symbol's `addr()` is the address
+  looked up, not where the function starts. `stacktrace.rs` adds the byte and asks `dladdr` for the start.
 - **`shim_bindings.rs` is written by hand.** After moving the pin, compare it with what bindgen makes on Linux.
 - **Without a passphrase the open of an encrypted image waits for one.** Read the superblock first and refuse, or
   pass the passphrase.

@@ -20,12 +20,12 @@ Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
  errno/Cargo.toml             |  4 ++
  errno/lib.rs                 | 18 +++++++-
  fs/errcode.rs                |  2 +-
- os/macos_user/blkdev.rs      |  9 ++--
+ os/macos_user/blkdev.rs      |  7 ++-
  os/macos_user/errno.rs       | 85 ++++++++++++++++++++++++++++++++++++
  os/macos_user/errno_tests.rs | 64 +++++++++++++++++++++++++++
  os/macos_user/sys.rs         | 26 +----------
  os/macos_user/sys_tests.rs   | 16 +++----
- 9 files changed, 182 insertions(+), 43 deletions(-)
+ 9 files changed, 181 insertions(+), 42 deletions(-)
  create mode 100644 os/macos_user/errno.rs
  create mode 100644 os/macos_user/errno_tests.rs
 
@@ -106,7 +106,7 @@ index d633f545de9c3fbc80f4a773dd0d046c9cefc487..e1751117917a78e1741dbbe353aec687
  }
  
 diff --git a/os/macos_user/blkdev.rs b/os/macos_user/blkdev.rs
-index 40b963cd98b9a440a8738259f76bd21b09fe5fa5..61da08bc7eb91a44041a6f43e118bc3d2cd0c14e 100644
+index af8c17eddc46807720221f51acdbc442fd6eb519..9166a4be9962470fc25cee683c40fb6e00637a8f 100644
 --- a/os/macos_user/blkdev.rs
 +++ b/os/macos_user/blkdev.rs
 @@ -7,7 +7,6 @@
@@ -117,20 +117,18 @@ index 40b963cd98b9a440a8738259f76bd21b09fe5fa5..61da08bc7eb91a44041a6f43e118bc3d
  use crate::c;
  use crate::os::{bio::Bio, kobject::Kobject};
  use crate::posix::dev::dev_t;
-@@ -84,18 +83,18 @@ pub fn open_by_path(path: &CStr, mode: c::blk_mode_t, _holder: *const c_void,
+@@ -100,17 +99,17 @@ pub fn open_by_path(path: &CStr, mode: c::blk_mode_t, _holder: *const c_void,
  
      let path_os = OsStr::from_bytes(path.to_bytes());
-     // Looked at before it's opened: opening a pipe waits for its other end
+     // Looked at before it's opened: a pipe, or some devices, notice an open
 -    let kind = FileType::from_raw_mode(std::fs::metadata(path_os).map_err(|e| errno(&e))?.mode() as _);
 +    let kind = FileType::from_raw_mode(std::fs::metadata(path_os)?.mode() as _);
      if !matches!(kind, FileType::RegularFile | FileType::BlockDevice | FileType::CharacterDevice) {
          return Err(Errno::ENOTBLK);
      }
  
--    let file = File::open(path_os).map_err(|e| errno(&e))?;
--    let meta = file.metadata().map_err(|e| errno(&e))?;
-+    let file = File::open(path_os)?;
-+    let meta = file.metadata()?;
+-    let (file, meta) = open_without_waiting(path_os).map_err(|e| errno(&e))?;
++    let (file, meta) = open_without_waiting(path_os)?;
  
      let (dev, source) = match FileType::from_raw_mode(meta.mode() as _) {
          FileType::RegularFile => (dev_t::NONE, Source::image(file, meta.len())),
@@ -302,7 +300,7 @@ index 0000000000000000000000000000000000000000..98e42e84531e4122b8683691ec1645a7
 +    assert_eq!(Errno::from(rustix::io::Errno::NOTSUP), Errno::EOPNOTSUPP);
 +}
 diff --git a/os/macos_user/sys.rs b/os/macos_user/sys.rs
-index 4d01cded3e75ff01cbeb6055c86d09063867b02a..3e139ba4157a7dd67d41a9118f102487fa81cebe 100644
+index e1452d514c2265447cac53238bd2319248d12a38..7768bd7ad0386b6e53a78a9520f0cbd1cdb1f15d 100644
 --- a/os/macos_user/sys.rs
 +++ b/os/macos_user/sys.rs
 @@ -1,35 +1,11 @@
@@ -343,7 +341,7 @@ index 4d01cded3e75ff01cbeb6055c86d09063867b02a..3e139ba4157a7dd67d41a9118f102487
  pub mod futex {
      use bcachefs_futex::{futex_wait, futex_wake, Sleep, SleepError, HZ};
 diff --git a/os/macos_user/sys_tests.rs b/os/macos_user/sys_tests.rs
-index 3f15af2b09df7f4786db137f0c715a0e0729a9a9..61cb44fe4f230af48e3207a0c537382c4dffa261 100644
+index 258c6dbf45dae27448b98337c16d8237aa323bee..461790325c3584b2eea78fb62dd4b30f24a9b347 100644
 --- a/os/macos_user/sys_tests.rs
 +++ b/os/macos_user/sys_tests.rs
 @@ -3,21 +3,17 @@

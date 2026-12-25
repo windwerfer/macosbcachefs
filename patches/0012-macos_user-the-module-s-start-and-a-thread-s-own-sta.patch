@@ -12,18 +12,20 @@ patch 0012.
 
 Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
 ---
- os/macos_user/module.rs     | 25 +++++++++++++
- os/macos_user/stacktrace.rs | 72 +++++++++++++++++++++++++++++++++++++
- 2 files changed, 97 insertions(+)
+ os/macos_user/module.rs           | 34 +++++++++++
+ os/macos_user/stacktrace.rs       | 99 +++++++++++++++++++++++++++++++
+ os/macos_user/stacktrace_tests.rs | 63 ++++++++++++++++++++
+ 3 files changed, 196 insertions(+)
  create mode 100644 os/macos_user/module.rs
  create mode 100644 os/macos_user/stacktrace.rs
+ create mode 100644 os/macos_user/stacktrace_tests.rs
 
 diff --git a/os/macos_user/module.rs b/os/macos_user/module.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a46282f935bd35aa6ba74319b5fb360fccedf3f8
+index 0000000000000000000000000000000000000000..089935f3cb449af6def7f8578b5c99a867504a42
 --- /dev/null
 +++ b/os/macos_user/module.rs
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,34 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +//! The module, in a process: init/module.rs's bcachefs_init() run as a
@@ -49,12 +51,21 @@ index 0000000000000000000000000000000000000000..a46282f935bd35aa6ba74319b5fb360f
 +    }
 +    init
 +};
++
++#[cfg(test)]
++mod tests {
++    /// Used before it's made, it panics: only bcachefs_init() makes it.
++    #[test]
++    fn init_ran_before_main() {
++        let _made: &crate::util::task::TaskList = &crate::util::task::TASKS;
++    }
++}
 diff --git a/os/macos_user/stacktrace.rs b/os/macos_user/stacktrace.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3098a64c3a0897720d925ad97ad1ecfe54c8ca7a
+index 0000000000000000000000000000000000000000..8df808b37fdac6b376cfc8098f3941c58ddc61ac
 --- /dev/null
 +++ b/os/macos_user/stacktrace.rs
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,99 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +//! A task's stack, on macOS: this thread's, unwound and its symbols looked up
@@ -63,6 +74,7 @@ index 0000000000000000000000000000000000000000..3098a64c3a0897720d925ad97ad1ecfe
 +
 +use crate::c;
 +use crate::util::ffi::c_ulong;
++use core::ffi::CStr;
 +use std::sync::Once;
 +
 +#[path = "../stacktrace.rs"]
@@ -102,28 +114,123 @@ index 0000000000000000000000000000000000000000..3098a64c3a0897720d925ad97ad1ecfe
 +    nr
 +}
 +
-+/// The function @addr is in - the last symbol, those before it inlined into it
-+/// - as its name, mangled, and where it starts.
-+fn function_at(addr: c_ulong) -> Option<(String, c_ulong)> {
++/// The name of the function @addr is in, mangled: the last symbol's, those
++/// before it inlined into it. resolve() takes any address for one a call
++/// returns to, and looks up the byte before.
++fn function_at(addr: c_ulong) -> Option<String> {
 +    let mut found = None;
-+    backtrace::resolve(core::ptr::without_provenance_mut(addr), |sym| {
++    backtrace::resolve(core::ptr::without_provenance_mut(addr.wrapping_add(1)), |sym| {
 +        if let Some(name) = sym.name() {
-+            let start = sym.addr().map_or(addr, |p| p.addr() as c_ulong);
-+            found = Some((String::from_utf8_lossy(name.as_bytes()).into_owned(), start));
++            found = Some(String::from_utf8_lossy(name.as_bytes()).into_owned());
 +        }
 +    });
 +    found
 +}
 +
-+/// @f's name, mangled as the binary has it: a function's address.
-+pub fn fn_name(f: c_ulong) -> String {
-+    function_at(f).map_or_else(|| format!("{f:#x}"), |(name, _)| name)
++/// Where the function @name starts, which @addr is in. The backtrace crate
++/// doesn't say: its symbols have the address they were looked up by. None if
++/// dyld has another name for @addr, as in a binary that was stripped.
++fn start_of(name: &str, addr: c_ulong) -> Option<c_ulong> {
++    // SAFETY: pointers, which may be null
++    let mut info: libc::Dl_info = unsafe { core::mem::zeroed() };
++    // SAFETY: @addr is looked up, not read, and @info is ours to write
++    let found = unsafe { libc::dladdr(core::ptr::without_provenance(addr), &mut info) } != 0;
++    if !found || info.dli_sname.is_null() {
++        return None;
++    }
++    // SAFETY: a C string in the image @addr is in, which stays loaded
++    let theirs = unsafe { CStr::from_ptr(info.dli_sname) };
++    (theirs.to_bytes() == name.as_bytes()).then(|| info.dli_saddr.addr() as c_ulong)
 +}
 +
-+/// @addr's symbol, "name+0xoff", mangled as the binary has it. It's where a
-+/// call returns to, which can be the next function: the call is the byte
-+/// before.
++/// @f's name, mangled as the binary has it: a function's address.
++pub fn fn_name(f: c_ulong) -> String {
++    function_at(f).unwrap_or_else(|| format!("{f:#x}"))
++}
++
++/// @addr's symbol, "name+0xoff", mangled as the binary has it, or the name
++/// alone where its start isn't known. @addr is where a call returns to, which
++/// can be the next function: the call is the byte before.
 +pub fn symbolize(addr: c_ulong) -> String {
-+    function_at(addr.wrapping_sub(1))
-+        .map_or_else(|| format!("{addr:#x}"), |(name, start)| format!("{name}+{:#x}", addr.wrapping_sub(start)))
++    let call = addr.wrapping_sub(1);
++    let Some(name) = function_at(call) else {
++        return format!("{addr:#x}");
++    };
++    match start_of(&name, call) {
++        Some(start) => format!("{name}+{:#x}", addr.wrapping_sub(start)),
++        None        => name,
++    }
++}
++
++#[cfg(test)]
++#[path = "stacktrace_tests.rs"]
++mod tests;
+diff --git a/os/macos_user/stacktrace_tests.rs b/os/macos_user/stacktrace_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..925bcdbccf06506e4a3def9fe77a1bb15b5e0a69
+--- /dev/null
++++ b/os/macos_user/stacktrace_tests.rs
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! stacktrace.rs, on a Mac: the unwinder and dyld are macOS's.
++
++use super::*;
++use crate::os::sched::current;
++use core::ptr::null_mut;
++use core::sync::atomic::{AtomicPtr, Ordering::Relaxed};
++
++#[inline(never)]
++fn taken_here(store: &mut [c_ulong]) -> usize {
++    // SAFETY: this thread's task, and as much room as @store has
++    unsafe { save_tsk(current(), store.as_mut_ptr(), store.len(), 0) }
++}
++
++#[test]
++fn a_stack_names_the_functions_on_it() {
++    let mut store = [0; 512];
++    let nr = taken_here(&mut store);
++    assert!(nr > 0 && nr < store.len(), "{nr} frames");
++    assert!(store[..nr].iter().all(|&ip| ip != 0));
++    assert!(store[nr..].iter().all(|&ip| ip == 0));
++
++    let names: Vec<String> = store[..nr].iter().map(|&ip| symbolize(ip)).collect();
++    for name in ["taken_here", "a_stack_names_the_functions_on_it"] {
++        assert!(names.iter().any(|n| n.contains(name)), "{name} is not in {names:#?}");
++    }
++}
++
++#[test]
++fn no_more_frames_than_there_is_room_for() {
++    let mut store = [0; 3];
++    assert_eq!(taken_here(&mut store[..2]), 2);
++    assert_eq!(store[2], 0);
++    assert_eq!(taken_here(&mut []), 0);
++    // SAFETY: no task, so nothing is looked at
++    assert_eq!(unsafe { save_tsk(null_mut(), store.as_mut_ptr(), store.len(), 0) }, 0);
++}
++
++#[test]
++fn another_threads_stack_is_empty() {
++    let task = AtomicPtr::new(current());
++    let nr = std::thread::scope(|s| {
++        s.spawn(|| {
++            let mut store = [0; 8];
++            // SAFETY: the thread of the task waits for this one
++            unsafe { save_tsk(task.load(Relaxed), store.as_mut_ptr(), store.len(), 0) }
++        }).join().unwrap()
++    });
++    assert_eq!(nr, 0);
++}
++
++#[test]
++fn an_address_is_a_name_and_an_offset() {
++    let f = taken_here as *const () as c_ulong;
++    let name = fn_name(f);
++    assert!(name.contains("taken_here"), "{name}");
++    assert_eq!(symbolize(f + 3), format!("{name}+0x3"));
++
++    // nothing is mapped there
++    assert_eq!(fn_name(1), "0x1");
++    assert_eq!(symbolize(2), "0x2");
 +}
