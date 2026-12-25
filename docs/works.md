@@ -2,6 +2,15 @@
 
 Only what ran, with command, machine and date.
 
+## Damaged disks and what the journal lost, on real Macs (2026-12-25)
+
+GitHub's computers, `ci.yml` run 51858732451 at 26ace92 (branch `test/hostile-images`), **macOS 15.8.3 on Intel and macOS 26.7.3 on Apple
+Silicon**, debug builds: `scripts/test-macos.sh` passed, and `scripts/images/check.sh` on the small bundle: 27 rows, 509 runs of `bcm` on each, no
+failure. Among the rows are damaged folders, files and subvolumes, and disks not shut down. On Linux in the same run `build-linux.sh`,
+`test-reader.sh` (239 tests), `check-all.sh` and the small bundle passed.
+
+**Not proved:** random damage (`check.sh --hostile`) on a Mac, the full bundle with this state of `bcm` on a Mac, a journal of more than 32
+buckets that `fs/` wrote ([G52](gaps.md)).
 
 ## All test images on Intel Macs (2026-12-25)
 
