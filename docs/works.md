@@ -137,6 +137,17 @@ In the Linux dev container, git 2.56.1, `scripts/import-reader.sh` in a scratch 
 
 **Not proved:** that a merged or renamed tree builds.
 
+## The fixes for damaged images (2026-12-25)
+
+In the Linux dev container, pin 66f0d49, `patches/0004` in its new form and `0015` to `0023`, taken from the siblings
+(origin in each patch):
+
+- **They apply:** 23 patches; a second `scripts/apply-patches.sh` says "already applied", and an export changes nothing.
+- **`scripts/build-linux.sh`** (2026-12-25, Rust 1.100.0): exit 0; errno 4, futex 8, engine library 169, `bcachefs` 69 (58
+  without these patches), documentation tests 7 passed. **`scripts/build-macos.sh`**: exit 0, compiled for both Macs.
+
+**Not proved:** these patches on a Mac, and the images of `scripts/images/` with them.
+
 ## The errno table (2026-12-24): built and run since, see above with the engine
 
 In the Linux dev container, Rust 1.100.0, `patches/0014`: the table's four portable tests pass, compiled with a bare

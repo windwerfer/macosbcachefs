@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Tue, 22 Dec 2026 15:28:31 +0100
+Subject: [PATCH] btree/read: a root that names another btree's is lost
+
+Two btree roots in the journal, or in the superblock's clean section,
+can name the same node when one of them is damaged. btree_root_read()
+panicked on the second, "hashing a btree root's node: EEXIST", as the
+first has the node in the cache.
+
+The node says in its header which btree's it is. If the damaged root is
+read first, that fails to validate and the node goes out of the cache,
+for the other to be read. If it's read second, the node is there and is
+the other's: that's an error now, and the btree is flagged as having lost
+data. Its pointer is dropped without the triggers that free a node, which
+would free the other btree's.
+
+Taken from winbcachefs commit ae7ec541e9b1,
+patches/0012-btree-read-a-root-that-names-another-btree-s-is-lost.patch.
+---
+ fs/btree/read.rs    |  4 ++--
+ fs/init/recovery.rs | 13 +++++++++++--
+ src/wrappers/fs.rs  | 20 ++++++++++++++++++++
+ 3 files changed, 33 insertions(+), 4 deletions(-)
+
+diff --git a/fs/btree/read.rs b/fs/btree/read.rs
+index b01132b4d6db06fb468d0b8bd193aad0843012f8..deee4d45442fb07462f7b2d5ab34aa6594cc3584 100644
+--- a/fs/btree/read.rs
++++ b/fs/btree/read.rs
+@@ -1001,8 +1001,8 @@ impl Fs {
+         let mut n = b.unwrap_or_else(|e| panic!("allocating a btree root's node: {e}"));
+         n.locked().set_key(k);
+         n.set_id(id, level);
+-        let (b, held) = n.hash(self, BtreeNodeCacheState::CLEAN)
+-            .unwrap_or_else(|e| panic!("hashing a btree root's node: {e}")).into_held(self);
++        /* EEXIST: the key names another btree's root */
++        let (b, held) = n.hash(self, BtreeNodeCacheState::CLEAN)?.into_held(self);
+ 
+         let read = ReadInFlightNode::new(b, &held);
+ 
+diff --git a/fs/init/recovery.rs b/fs/init/recovery.rs
+index cf279d3a1430f25006a5b75bd9ddfde09716d842..f7a98e8cf27c82f212b8b4d1fc807d9d6d2b8f16 100644
+--- a/fs/init/recovery.rs
++++ b/fs/init/recovery.rs
+@@ -657,12 +657,21 @@ fn read_btree_roots(fs: &Fs) -> Result<(), BchError> {
+ 
+         let level = Level::new(level).expect("a root's level, checked by journal_entry_btree_root_validate()");
+         let read = fs.btree_root_read(Btree(i), key.as_ref(), level);
+-        fs.btree_id_root_set_error(i, read.err());
++        fs.btree_id_root_set_error(i, read.err().map(|_| Errcode::btree_node_read_error.into()));
+         if let Err(e) = read {
++            let another_btrees = e.matches(Errcode::EEXIST_btree_node_cache_insert);
++            if another_btrees {
++                btree_root_lost(fs, Btree(i));
++                /* nor is the node ours to free: */
++                fs.btree.cache.roots.lock().get_mut(i).expect("a root just read").alive = 0;
++            }
++
+             if mustfix_fsck_err!(fs, btree_root_read_error, "error reading btree root {}: {}", buf, e)? &&
+                btree_id_can_reconstruct(i) {
+                 fs.btree_id_root_set_error(i, None);
+-                fs.recovery.dropped.lock().push((Btree(i), u32::from(level) + 1, key))?;
++                if !another_btrees {
++                    fs.recovery.dropped.lock().push((Btree(i), u32::from(level) + 1, key))?;
++                }
+             }
+         }
+     }
+diff --git a/src/wrappers/fs.rs b/src/wrappers/fs.rs
+index bd145e7459f6c337e1528dce782196897d63f8f9..18611d986b472ba798b5b95f9b513d28a1b0c23b 100644
+--- a/src/wrappers/fs.rs
++++ b/src/wrappers/fs.rs
+@@ -485,4 +485,24 @@ mod tests {
+         assert!(!has_root(&fs, Btree::reflink));
+         assert_root_lost(&fs, Btree::dirents, "a fake root's seq");
+     }
++
++    /// A root that names another btree's node is lost, whichever of the two is
++    /// read first - and that btree keeps its root.
++    #[test]
++    fn root_of_another_btrees_node() {
++        let images = images("shared-node");
++        let mut dirents = Vec::new();
++        damage_newest(&mut images.0.clone(), |h, k| {
++            let root = is_root(h, Btree::dirents);
++            if root {
++                dirents = k.to_vec();
++            }
++            root
++        });
++        for btree in [Btree::inodes, Btree::alloc] {
++            for fs in open_root_damaged("shared-node", &images, btree, |_, k| k.copy_from_slice(&dirents)) {
++                assert_root_lost(&fs, btree, "dirents' node");
++            }
++        }
++    }
+ }
