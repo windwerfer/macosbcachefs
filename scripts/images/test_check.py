@@ -23,12 +23,30 @@ import check  # noqa: E402
 from bti import build, manifest, pack, rows  # noqa: E402  check.py has set the path
 
 ROWS = ["v1.40-plain", "names", "v1.37-empty", "casefold", "multi-2dev", "encrypted", "unclean", "snapshots", "symlinks",
-        "smoke-mixed", "future-minor-ok", "future-major", "damaged-dirent"]
+        "smoke-mixed", "trust", "future-minor-ok", "future-major", "damaged-dirent", "wrong-entries", "cut-off",
+        "cut-off-clean", "damaged-inodes"]
 SUPER = "".join("Field %d: value\n" % i for i in range(check.MIN_SUPER_LINES))
 UPSTREAM = "#!/bin/sh\ncat <<'END'\n%sDevice 0: the host's disk\nEND\n" % SUPER
 GHOST = "/mixed/ghost: no such inode\n"
 LOST = {"path": "lost+found", "kind": "d", "perm": 0o700, "size": 0, "mtime": "1.000000000", "sha256": "-", "target": ""}
 LIMIT = "20"
+SUBVOLUMES = {
+    "snapshots": "1 - 0 0 /\n2 ro,snapshot 1 1 /snaps/s1\n3 snapshot 1 1 /snaps/s2\n4 - 0 1 /vol\n"
+                 "5 ro,snapshot 4 4 /vol/x/nested-snap\n6 ro,snapshot 1 1 /snaps/s3\n",
+    "trust": "1 - 0 0 /\n2 - 0 1 /vols/a\n3 - 0 2 /vols/a/in-renamed\n4 ro,snapshot 2 1 /snaps/of-a\n"
+             "5 - 0 1 /vols/renamed\n6 deleted 0 0 (a remark)\n7 snapshot 0 1 /snaps/of-gone\n"
+             "8 ro,snapshot,deleted 6 0 (a remark)\n"}
+# The row trust with its damage, as a right answer has it. What `list` refuses, and what `cat` is asked there:
+REFUSED = ["names/to-file", "names/to-folder", "names/to-subvolume", "kinds/file-as-folder", "kinds/file-as-link",
+           "kinds/folder-as-file", "kinds/link-as-file", "links/a/lost", "text/gone", "text/longer"]
+REFUSED_CATS = ["names/to-file", "names/to-folder/inside.txt", "names/to-subvolume/empty", "kinds/file-as-folder",
+                "kinds/file-as-link", "kinds/folder-as-file/inside.txt", "links/a/lost"]
+CUT = ["cut/truncated.bin", "cut/inserted.bin", "cut/collapsed.bin"]
+# the name of what is saved, and whose data it has
+SAVED = [("names/to-file.incomplete", "names/good.txt"), ("kinds/file-as-folder.incomplete", "kinds/file-as-folder"),
+         ("kinds/file-as-link.incomplete", "kinds/file-as-link"), ("links/a/lost.incomplete", "links/a/lost"),
+         ("kinds/folder-as-file/inside.unverified.txt", "kinds/folder-as-file/inside.txt")]
+NODE = ["many/d06/f48.txt", "many/d06/f49.txt", "many/d07"] + ["many/d07/f%02d.txt" % i for i in range(50)]
 
 # (what is tried, row, the lie, the failure it must give). Together they try each comparison of check.py.
 LIES = [
@@ -81,6 +99,38 @@ LIES = [
     ("subvolumes: a line", "snapshots", {"command": "subvolumes", "out": ["ro,snapshot", "snapshot"]},
      "subvolumes: not those that were made: line 2"),
     ("subvolumes: exit code", "snapshots", {"command": "subvolumes", "code": 6}, "subvolumes: exit 6 instead of 0"),
+    ("subvolumes: a deleted one is not said to be so", "trust", {"command": "subvolumes", "out": ["^6 deleted", "6 -"]},
+     "subvolumes: not those that were made: line 6"),
+    ("subvolumes: a renamed one", "trust", {"command": "subvolumes", "out": ["in-renamed", "in"]}, "made: line 3"),
+    ("list of planned damage: success", "wrong-entries", {"command": "list", "code": 0}, "list: exit 0 instead of 6"),
+    ("list of planned damage: one is not named", "wrong-entries", {"command": "list", "err": "bcm: not read: /text/gone: x\n"},
+     "in expected.tsv: not read: names/to-folder"),
+    ("list of planned damage: a good one is named", "cut-off", {"command": "list", "err": "bcm: not read: /cut/good.bin: x\n"},
+     "wrong answer: cut-off: list: not read: cut/good.bin"),
+    ("list of planned damage: a good one is missing", "cut-off-clean",
+     {"command": "list", "out": [r"^[^\n]* cut/finished.bin\n", ""]}, "only in image: cut/finished.bin"),
+    ("list of planned damage: a damaged one is given", "cut-off",
+     {"command": "list", "out": [r"\Z", "f 0644 1 1.000000000 cut/inserted.bin\n"]},
+     "in expected.tsv: only in image: cut/inserted.bin"),
+    ("list of planned damage: a wrong entry is followed", "wrong-entries",
+     {"command": "list", "out": [r"\Z", "f 0644 1 1.000000000 names/to-file\n"]}, "only in bcm: names/to-file"),
+    ("list of a damaged node: silence", "damaged-inodes", {"command": "list", "err": "damaged"},
+     "list: the damaged btree is not named"),
+    ("list of a damaged node: another mode", "damaged-inodes",
+     {"command": "list", "out": [r"0755(?=[^\n]* many/d06$)", "0754"]}, "many/d06: perm image 0755, bcm 0754"),
+    ("cat of a wrong entry", "wrong-entries", {"command": "cat", "args": "names/to-file$", "code": 0, "out": [r"\Z", "x"]},
+     "cat: names/to-file: exit 0, other content"),
+    ("cat of a wrong entry, another code", "wrong-entries", {"command": "cat", "args": "names/to-file$", "code": 5},
+     "cat: names/to-file: exit 5, no output"),
+    ("cat of a file that was cut off: success", "cut-off", {"command": "cat", "args": "truncated", "code": 0},
+     "in expected.tsv: cut/truncated.bin: exit 6, right content"),
+    ("cat of a file that was cut off: content", "cut-off", {"command": "cat", "args": "truncated", "out": [r"\Z", "x"]},
+     "cut/truncated.bin: exit 6, other content"),
+    ("cat of a good file beside: code", "cut-off", {"command": "cat", "args": "many/", "code": 6}, ": exit 6, right content"),
+    ("cat of a good file beside: content", "damaged-inodes", {"command": "cat", "args": "many/d0[^67]", "out": [r"\Z", "x"]},
+     ": exit 0, other content"),
+    ("cat of a file in the damaged node: success", "damaged-inodes", {"command": "cat", "args": "many/d07", "code": 0},
+     ": exit 0, right content"),
     ("no passphrase", "encrypted", {"command": "list", "code": 0}, "passphrase: no passphrase: exit 0"),
     ("the passphrase is printed", "encrypted", {"command": "list", "err": rows.PASSPHRASE.decode()},
      "passphrase: no passphrase: it was printed"),
@@ -121,6 +171,39 @@ EXPORT_LIES = [
     ("an unclean image: content", "unclean", {"tree": "[open(os.path.join(d, 'd1', n), 'a').write('x') for n in "
                                                     "os.listdir(d + '/d1')]"}, "sha256 image"),
     ("a write to the image", "v1.40-plain", {"write": 1}, "image changed: v1.40-plain: export: v1.40-plain.img"),
+    ("planned damage: success", "wrong-entries", {"code": 0}, "export: exit 0 instead of 6"),
+    ("planned damage: a damaged file is there", "cut-off", {"tree": "open(d + '/cut/inserted.bin', 'w').close()"},
+     "in expected.tsv: missing cut/inserted.bin"),
+    ("planned damage: a wrong entry is followed", "wrong-entries",
+     {"tree": "open(d + '/names/to-folder/inside.txt', 'w').close()"}, "only in bcm: names/to-folder/inside.txt"),
+    ("planned damage: silence", "wrong-entries", {"err": "4 special files left out"}, "missing without a word: text/gone"),
+    ("a damaged node: a file of it is there", "damaged-inodes", {"tree": "open(d + '/many/d07/f03.txt', 'w').close()"},
+     "only in bcm: many/d07/f03.txt"),
+    ("a damaged node: a file of it is not named", "damaged-inodes", {"err": "inodes; 4 special files left out"},
+     "missing without a word: many/d06/f48.txt"),
+    ("a damaged node: a good file is missing", "damaged-inodes",
+     {"tree": "p = d + '/many/d05'; t = os.stat(p).st_mtime_ns; os.unlink(p + '/f00.txt'); os.utime(p, ns=(t, t))"},
+     "export: missing many/d05/f00.txt"),
+]
+RESCUE_LIES = [
+    ("a healthy image: exit code", "trust", {"code": 6}, "rescue: exit 6 instead of 0"),
+    ("a healthy image: a file is saved", "trust", {"tree": "open(d + '/x.incomplete', 'w').write('x')"},
+     "rescue: x.incomplete: other data"),
+    ("success", "cut-off", {"code": 0}, "rescue: exit 0 instead of 6"),
+    ("one is not saved", "wrong-entries", {"tree": "os.unlink(d + '/links/a/lost.incomplete')"},
+     "in expected.tsv: links/a/lost.incomplete: the data of links/a/lost"),
+    ("other data", "cut-off-clean", {"tree": "open(d + '/cut/inserted.bin.incomplete', 'a').write('x')"},
+     "rescue: cut/inserted.bin.incomplete: other data"),
+    ("the name of a good file", "cut-off", {"tree": "os.rename(d + '/cut/inserted.bin.incomplete', d + '/cut/inserted.bin')"},
+     "rescue: cut/inserted.bin: the data of cut/inserted.bin"),
+    ("silence", "cut-off", {"err": ""}, "saved without a word: cut/inserted.bin.incomplete"),
+    ("an empty folder", "cut-off", {"tree": "os.mkdir(d + '/names')"}, "rescue: an empty folder: names"),
+    ("a file of a damaged node is not saved", "damaged-inodes", {"tree": "os.unlink(d + '/many/d07/f03.unverified.txt')"},
+     "rescue: not saved: many/d07/f03.txt"),
+    ("a file of a damaged node has another's data", "damaged-inodes",
+     {"tree": "p = d + '/many/d07/f0%d.unverified.txt'; os.replace(p % 3, p % 4)"},
+     "rescue: many/d07/f04.unverified.txt: the data of many/d07/f03.txt"),
+    ("a write to the image", "trust", {"write": 1}, "image changed: trust: export: trust.img"),
 ]
 
 
@@ -197,6 +280,9 @@ class Test(unittest.TestCase):
                         shutil.copyfile(os.path.join(os.fsencode(tree), path), os.path.join(cls.state, "blobs", e["sha256"]))
                 shutil.rmtree(tree)
                 entry["manifest"] = name + "/manifest.tsv"
+            if name in rows.INODE_NODES:
+                cls.write(os.path.join(d, "damaged.tsv"), rows.node_text(name, [p.encode() for p in NODE]))
+                entry["damaged"] = name + "/damaged.tsv"
             secret = rows.passphrase(name)
             if secret:
                 with open(os.path.join(d, "passphrase"), "wb") as f:
@@ -223,20 +309,57 @@ class Test(unittest.TestCase):
             files = [e for e in entries if e["kind"] == "f"][:1000]
             files[-1] = dict(files[-1], size=0, sha256=check.hashlib.sha256(b"").hexdigest())
             entries = sorted([e for e in entries if e["kind"] == "d"] + files, key=lambda e: e["path"])
-        damaged = name in check.DAMAGED
+        planned = cls.planned(name, entries) if name in check.PLANNED else {}
+        entries = planned.pop("entries", entries)
+        damaged = name in check.DAMAGED or name in check.PLANNED
         refusal = check.REFUSED.get(name)
-        cls.write(os.path.join(cls.state, name + ".json"), json.dumps({
+        cls.write(os.path.join(cls.state, name + ".json"), json.dumps(dict({
             "entries": entries, "images": images, "super": SUPER, "secret": secret.decode(),
             "code": check.READ if damaged else 0,
             "says": GHOST if damaged else check.ACCEPTED[name].decode() + "\n" if name in check.ACCEPTED else "",
             "refusal": refusal and [refusal[0], refusal[1].decode()],
             "casefold": name == "casefold",
-            "subvolumes": "1 - 0 0 /\n" if name != "snapshots" else
-                          "1 - 0 0 /\n2 ro,snapshot 1 1 /snaps/s1\n3 snapshot 1 1 /snaps/s2\n4 - 0 1 /vol\n"
-                          "5 ro,snapshot 4 4 /vol/x/nested-snap\n6 ro,snapshot 1 1 /snaps/s3\n",
+            "subvolumes": SUBVOLUMES.get(name, "1 - 0 0 /\n"),
+            "cats": {}, "export": None, "rescue": [], "says_export": "", "saved": "",
             "listing": "".join("%s %04o %d %s %s%s\n" % (e["kind"], e["perm"], e["size"], e["mtime"], e["path"],
                                                          " -> " + e["target"] if e["kind"] == "l" else "") for e in entries),
-        }))
+        }, **planned)))
+
+    @staticmethod
+    def planned(name, entries):
+        """The answers for a row made from trust, whose listing would have these @entries without the damage."""
+        by = {e["path"]: e for e in entries}
+
+        def saved(names):
+            """The entries of (new name, the file with its data) @names, and the directories they need."""
+            heads = sorted({n[:i] for n, _ in names for i, c in enumerate(n) if c == "/"})
+            return [dict(LOST, path=h) for h in heads] + [dict(by[of], path=n) for n, of in names]
+
+        def lines(names, why):
+            return "".join("bcm: %s: /%s: %s\n" % (why, n, "damaged") for n in names)
+
+        if name == "wrong-entries":
+            gone = REFUSED + ["kinds/folder-as-file/inside.txt", "links/b/lost"]
+            left = [e for e in entries if e["path"] not in gone]
+            folders = [dict(LOST, path=p) for p in ("names/to-folder", "names/to-subvolume", "kinds/folder-as-file")]
+            says = lines(REFUSED, "not read")
+            return {"entries": left, "says": says, "export": left + folders, "rescue": saved(SAVED),
+                    "says_export": lines(["kinds/folder-as-file/inside.txt"], "not verified"),
+                    "saved": says + "".join("the rest is in %s\n" % os.path.basename(n) for n, _ in SAVED),
+                    "cats": dict({p: [6, None] for p in REFUSED_CATS}, **{"links/b/lost": [5, None]})}
+        if name == "damaged-inodes":
+            by["many/d07"]["perm"] = 0o754
+            files = [p for p in NODE if by[p]["kind"] == "f"]
+            names = [(p.replace(".txt", ".unverified.txt"), p) for p in files]
+            says = lines(files, "not verified") + "btrees: inodes\n"
+            return {"says": "btrees: inodes\n", "says_export": lines(files, "not verified"),
+                    "export": [e for e in entries if e["path"] not in files], "rescue": saved(names),
+                    "saved": says + "".join("the rest is in %s\n" % os.path.basename(n) for n, _ in names),
+                    "cats": {p: [6, by[p]["sha256"]] for p in files}}
+        left = [e for e in entries if e["path"] not in CUT]
+        return {"entries": left, "says": lines(CUT, "not read"), "rescue": saved([(p + ".incomplete", p) for p in CUT]),
+                "saved": lines(CUT, "not read") + "".join("in %s.incomplete\n" % os.path.basename(p) for p in CUT),
+                "cats": {p: [6, by[p]["sha256"]] for p in CUT}}
 
     def setUp(self):
         self.lie()
@@ -295,6 +418,19 @@ class Test(unittest.TestCase):
                 self.lie(dict(lie, command="export"))
                 self.assert_fails(failure, self.check_quickly("--row", row, "--export"))
                 self.assertEqual(self.check_quickly("--row", row)[0], 0, "export ran without --export")
+
+    def test_each_wrong_rescue_is_found(self):
+        for what, row, lie, failure in RESCUE_LIES:
+            with self.subTest(what):
+                self.lie(dict(lie, command="rescue"))
+                self.assert_fails(failure, self.check_quickly("--row", row, "--export"))
+
+    def test_names_of_what_cannot_be_verified(self):
+        """As saved_name() in crates/bcm/src/lost.rs gives them."""
+        for name, want in (("a/photo.jpg", "a/photo.unverified.jpg"), (".bashrc", ".bashrc.unverified"),
+                           ("d.x/file", "d.x/file.unverified"), ("x.tar.gz", "x.tar.unverified.gz"),
+                           ("end.", "end..unverified")):
+            self.assertEqual(check.unverified(name.encode()), want.encode())
 
     def test_hang(self):
         self.lie({"command": "subvolumes", "hang": 1})

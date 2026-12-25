@@ -27,10 +27,11 @@ them. A bundle holds answers only if every check passed when it was made; withou
 | Command | Check |
 |---|---|
 | `list -R` | each entry's kind, mode, size, time and link target; the whole text as on Linux |
-| `cat` | the hash of up to 40 files a row (5 if encrypted); a path that is not there; in the row `casefold`, other cases |
+| `cat` | the hash of up to 40 files a row (5 if encrypted, 10 of `trust`); a path that is not there; in the row `casefold`, other cases |
 | `subvolumes` | the text that follows from the generator's operations |
 | `show-super` | upstream's text, but for the part about the host's disk |
 | `export`, only with `--export` | everything it wrote, compared with the manifest: next section |
+| `export --rescue`, only with `--export` | the rows below: what it saved, under which name, with whose data |
 | refusals | exit code, message, and no output |
 | damaged rows | exit code 6, the damaged entry named, everything healthy still right |
 | encrypted | nothing without the right passphrase, which no message prints |
@@ -39,6 +40,23 @@ After **every run** of `bcm` each image file must have the SHA-256 it had before
 (`--limit`, 120 seconds), a pipe as its stdin, and may not write a file over 256 MiB. An exit code that `bcm` does not define
 is a crash. How often `bcm` was run for each command is recorded too: if a check is left out elsewhere, that
 fails. The number depends on the images, as the killed `format` leaves another number of files each time. Images are unpacked one row at a time and read in blocks.
+
+## Entries, inodes and data that do not agree
+
+The generator's profile `trust` proves the checks of `crates/bcm/src/trust.rs` and of a damaged btree node of the inodes
+on images. Its row `trust` is healthy: hard links, one with the name its inode remembered removed and one renamed, a pipe, a
+socket, device nodes, nested, renamed and deleted subvolumes, snapshots. Nothing of it may be refused or saved. The other rows
+are that image with one kind of damage:
+
+| Row | What is damaged |
+|---|---|
+| `wrong-entries` | entries that lead to another file, folder or subvolume; entries of another type than their inode; a lost name of a hard link; a symlink without its data, and one shorter than its inode says |
+| `cut-off`, `cut-off-clean` | files of which a truncate, an insert or a collapse was begun; without and with a clean shutdown. A fourth file, whose insert was finished, is right |
+| `damaged-inodes` | one bit in a btree node of the inodes: the mode of one folder. Everything with its inode in that node cannot be verified |
+
+There **every** difference from `trust` is a line of `scripts/images/expected.tsv`, by hand from the generator's ops: what
+`list -R` names and leaves out, what `cat` refuses, what `export` leaves out and `--rescue` saves. All else must be right, with
+exit code 6 for the whole image. Only what lies in the damaged node is taken from the bundle's `damaged.tsv`.
 
 ## Export
 
@@ -58,3 +76,4 @@ fails for that reason: use the default kind. Nothing of this has been seen on a 
 
 A row comes from `bcachefs-test-images`, never from here. If it must be refused, or is damaged, it needs a line in
 `REFUSED` or `DAMAGED` in `scripts/images/check.py`; then its lies in `scripts/images/test_check.py`.
+Damage of which every effect is known is better a row of `PLANNED`, with its lines in `scripts/images/expected.tsv`.

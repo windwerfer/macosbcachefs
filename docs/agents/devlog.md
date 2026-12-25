@@ -36,3 +36,5 @@ One short entry per finished piece of work, append-only, oldest first.
   symbols found on the way ([G19, G20](../gaps.md)). Not compiled or run yet.
 - 2026-12-25, goal 1: the futex test `turns_lose_no_wake` hung once on Linux: it read its word twice a round, and could wait on
   the last turn after it was taken. It reads once now; `build-linux.sh` and `test-reader.sh` limit each test program's time.
+- 2026-12-25, goal 2: test images with entries, inodes and data that do not agree ([test images](../test-images.md)), written in the
+  generator and in `scripts/images/`; checked with the stand-in for `bcm` only. They need a new pin in `TEST_IMAGES`.

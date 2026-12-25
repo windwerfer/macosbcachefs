@@ -20,7 +20,7 @@ Known shortfalls. Numbers are never reused; a closed gap keeps its line.
 | G14 | `bcm export` copies no extended attributes and does not say which files had some | open |
 | G15 | A wrong entry that leads to a file which remembers no name, because the one it remembered was removed, cannot be told from a right one: the image holds nothing against it | open |
 | G16 | A snapshot taken while a truncate, insert or collapse was running can hold the half-done state; the unfinished operation names only the subvolume it ran in, so the copy in the snapshot is not reported | open |
-| G17 | The checks of `trust.rs` have unit tests only; none has run on an image yet | open |
+| G17 | The checks of `trust.rs` have unit tests only; the [test images](test-images.md) for them are written, but were not made yet | open |
 | G18 | What APFS does with names that are not UTF-8, with two spellings of one letter and with long link targets is written in `scripts/images/expected.tsv` from documentation; the [test images](test-images.md) have not been checked on a Mac | closed 2026-12-25: checked on macOS 15 and 26, as written ([works](works.md)) |
 | G19 | The RCU stress test (`urcu_tests::stress`, ignored by default) has run on Linux only, not on Apple Silicon. Memory order is weaker there, and the ordinary tests would hardly notice a missing fence | open |
 | G20 | The passphrase prompt puts the terminal's echo back after Ctrl-C and Ctrl-\, but not when another signal ends the program there (`kill`, a hangup): only a handler for the whole process could | open |

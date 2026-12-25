@@ -24,10 +24,10 @@ def unescape(text):
     return re.sub(rb"\\x([0-9a-f]{2})", lambda m: bytes([int(m[1], 16)]), text.encode())
 
 
-def export(row, out):
-    """The entries as listed, made in @out; a pipe is only counted."""
+def export(entries, out):
+    """The @entries made in @out; a pipe is only counted."""
     pipes, dirs = 0, []
-    for e in [{"path": "", "kind": "d", "perm": 0o755, "mtime": "1.0"}] + row["entries"]:
+    for e in [{"path": "", "kind": "d", "perm": 0o755, "mtime": "1.0"}] + entries:
         path = os.path.join(os.fsencode(out), unescape(e["path"]))
         if e["kind"] == "d":
             os.makedirs(path)
@@ -43,7 +43,7 @@ def export(row, out):
             stamp(path, e)
     for path, e in reversed(dirs):
         stamp(path, e)
-    return "1 special file (a pipe, socket or device) left out\n" if pipes else ""
+    return "%d special file%s left out\n" % (pipes, "" if pipes == 1 else "s") if pipes else ""
 
 
 def stamp(path, e):
@@ -73,7 +73,15 @@ def answer(command, args, secret):
     if command == "subvolumes":
         return code, row["subvolumes"].encode(), says
     if command == "export":
-        return code, b"", says + export(row, args[0])
+        return code, b"", says + row["says_export"] + export(row["export"] or row["entries"], args[0])
+    if command == "rescue":
+        return code, b"", row["saved"] + export(row["rescue"], args[0])
+    if args[0] in row["cats"]:
+        code, sha = row["cats"][args[0]]
+        if not sha:
+            return code, b"", says
+        with open(os.path.join(STATE, "blobs", sha), "rb") as f:
+            return code, f.read(), says
     if row["code"] and args[0] in says:
         return code, b"", says
     for e in row["entries"]:
@@ -85,7 +93,9 @@ def answer(command, args, secret):
 
 
 def main():
-    command, args = sys.argv[1], [a for a in sys.argv[2:] if a != "-R"]
+    command, args = sys.argv[1], [a for a in sys.argv[2:] if a not in ("-R", "--rescue")]
+    if "--rescue" in sys.argv:
+        command = "rescue"
     first, last = args[0] if args else "", args[-1] if args else ""
     code, out, err = answer(command, list(args), sys.stdin.buffer.read())
     for lie in load("lies.json"):

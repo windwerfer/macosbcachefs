@@ -48,6 +48,8 @@ LISTED = ("kind", "perm", "size", "mtime", "target")  # what a listing says of a
 SYSTEM = "macos" if sys.platform == "darwin" else "linux"  # the WHEN of expected.tsv
 COMPOSED, DECOMPOSED = "\u00e9".encode(), "e\u0301".encode()  # two spellings of one letter
 SPECIAL = "pcbs"  # the kinds an export leaves out, and counts
+NOT_READ = re.compile(rb"^bcm: not read: /(.*?): ", re.M)
+DELETED = re.compile(rb"^(\d+ (?:\S+,)?deleted \d+ \d+) .*$", re.M)  # its path is only a remark
 SPECIAL_COUNT = re.compile(rb"\b(\d+) special files? ")
 
 # bcm's exit codes (crates/bcm-core/src/error.rs); any other is a crash
@@ -68,8 +70,13 @@ ACCEPTED = {"future-minor-ok": b"Version downgrade required"}
 # Damaged rows, and what cannot be read there: all else is given, that is named, and the exit code is READ
 DAMAGED = {"dangling-subvol": b"keep", "subvol-loop": b"vol/x/back", "drop-subvol": b"snaps",
            "damaged-dirent": b"mixed/ghost"}
+# Damaged rows of which every difference from the undamaged tree is a line of expected.tsv: the exit code is READ
+PLANNED = ("wrong-entries", "cut-off", "cut-off-clean", "damaged-inodes")
+IN_NODE = "damaged-inodes"  # there also: what has its inode in the damaged node (damaged.tsv) cannot be verified
+RESCUED = PLANNED + ("trust",)  # rows on which export --rescue is tried; trust is their undamaged tree
 
 CATS = 40  # files of a row read by cat, evenly spread: each opens the image again
+PLANNED_CATS = 10  # of trust, and of a PLANNED row besides those with a line in expected.tsv
 LOCKED_CATS = 5  # of an encrypted row, where each open derives the key again
 MIN_SUPER_LINES = 20  # a shorter show-super of upstream's is an error message
 MAX_HANGS = 3  # rows; after that the rest is not asked: each would wait for the limit again
@@ -244,11 +251,11 @@ def read_expected(path, system):
         for line in f:
             if line.startswith("#"):
                 continue
-            when, row, command, difference, reason = line.rstrip("\n").split("\t")
+            when, several, command, difference, reason = line.rstrip("\n").split("\t")
             if when not in ("any", "macos") or not reason:
                 raise ValueError("%s: not a line of it: %r" % (path, line))
             if when in ("any", system):
-                out[row, command, difference] = reason
+                out.update({(row, command, difference): reason for row in several.split(",")})
     return out
 
 
@@ -371,18 +378,44 @@ def spread(items, most):
 
 
 def subvolumes(ops):
-    """The output of `bcm subvolumes` after the generator's @ops: IDs are given in the order of creation."""
-    ids, lines = {"/": 1}, ["1 - 0 0 /"]
+    """The output of `bcm subvolumes` after the generator's @ops: IDs are given in the order of creation. A deleted one
+    keeps its line, here without a path; what was made from it counts as made from what that was made from."""
+    every = [{"path": "/", "flags": [], "from": 0, "in": 0}]
+    live = {"/": 1}  # path -> ID
     for op in ops.decode("ascii").splitlines():
         word = op.split(" ")
-        if word[0] not in ("subvol", "snapshot"):
-            continue
-        path, made_from = word[-1 if word[-1] != "ro" else -2], ids[word[1]] if word[0] == "snapshot" else 0
-        holder = max((p for p in ids if path.startswith(p.rstrip("/") + "/")), key=len)
-        flags = "-" if not made_from else "ro,snapshot" if word[-1] == "ro" else "snapshot"
-        lines.append("%d %s %d %d %s" % (len(ids) + 1, flags, made_from, ids[holder], path))
-        ids[path] = len(ids) + 1
-    return "".join(line + "\n" for line in lines).encode("ascii")
+        if word[0] in ("subvol", "snapshot"):
+            ro = ["ro"] if word[-1] == "ro" else []
+            path = word[-2] if ro else word[-1]
+            holder = max((p for p in live if path.startswith(p.rstrip("/") + "/")), key=len)
+            snap = word[0] == "snapshot"
+            every.append({"path": path, "flags": ro + ["snapshot"] * snap, "from": live[word[1]] if snap else 0,
+                         "in": live[holder]})
+            live[path] = len(every)
+        elif word[0] == "rename":
+            for path in [p for p in live if p == word[1] or p.startswith(word[1] + "/")]:
+                new = word[2] + path[len(word[1]):]
+                live[new] = live.pop(path)
+                every[live[new] - 1]["path"] = new
+        elif word[0] == "delete-subvol":
+            gone = live.pop(word[1])
+            for s in every:
+                if s["from"] == gone and "deleted" not in s["flags"]:
+                    s["from"] = every[gone - 1]["from"]
+            every[gone - 1].update(path=None, flags=every[gone - 1]["flags"] + ["deleted"])
+            every[gone - 1]["in"] = 0
+    return "".join("%d %s %d %d%s\n" % (n, ",".join(s["flags"]) or "-", s["from"], s["in"],
+                                        "" if s["path"] is None else " " + s["path"])
+                   for n, s in enumerate(every, 1)).encode("ascii")
+
+
+def unverified(path):
+    """The name that export --rescue gives a good file @path that cannot be verified."""
+    head, slash, name = path.rpartition(b"/")
+    stem, dot, ending = name.rpartition(b".")
+    if not stem.strip(b".") or not ending:
+        stem, dot, ending = name, b"", b""
+    return head + slash + stem + b".unverified" + dot + ending
 
 
 class Row:
@@ -397,7 +430,19 @@ class Row:
         self.answers = bundle.answers.setdefault(name, {})
         self.exports = export
         self.hashes = [image["sha256"] for image in self.entry["images"]]
+        self.in_node = self.same_node()
         self.listing = None  # what `list -R` gave, for the parts after it
+
+    def same_node(self):
+        """The paths whose inodes are in the damaged node."""
+        if self.name != IN_NODE:
+            return set()
+        lines = self.bundle.read(self.entry["damaged"]).splitlines()
+        return {unesc(line.split(b"\t")[0].decode("ascii")) for line in lines if not line.startswith(b"#")}
+
+    @property
+    def damaged(self):
+        return self.name in DAMAGED or self.name in PLANNED
 
     def ask(self, *args, images=None, secret=None, keep=True):
         """bcm's answer. After every run, also a crashed one, each image file must have the hash it had before."""
@@ -439,15 +484,17 @@ class Row:
             parts = [("refusal", self.refusal)] + ([("export", self.refused_export)] if self.exports else [])
         else:
             self.truth = self.bundle.truth(self.name)
-            if self.name in DAMAGED or any(f.startswith("fixture=") for f in self.flags):
+            if self.damaged or any(f.startswith("fixture=") for f in self.flags):
                 # changed after format, which touched directories: only Linux knows their times
                 self.truth = {p: dict(e, mtime=manifest.UNKNOWN) if e["kind"] == "d" else e
                               for p, e in self.truth.items()}
             parts = [("show-super", self.show_super), ("list", self.list), ("cat", self.cat)]
-            if self.name not in DAMAGED:
+            if not self.damaged:
                 parts.append(("subvolumes", self.subvolumes))
             if self.exports:
                 parts.append(("export", self.export))
+                if self.name in RESCUED:
+                    parts.append(("rescue", self.rescue))
             if "locked" in self.flags:
                 parts.append(("passphrase", self.locked))
             if len(self.images) > 1:
@@ -470,7 +517,7 @@ class Row:
         """That each command of the record was run as often as there: @runs, None for one that crashed."""
         want = self.linux("runs", runs)
         for command in sorted(set(want) | set(runs)):
-            if command == "export" and not (self.exports and command in want):
+            if command in ("export", "rescue") and not (self.exports and command in want):
                 continue  # switched off, here or there
             if runs.get(command, 0) not in (None, want.get(command, 0)):
                 self.differs("runs", "%s: %d runs of bcm, on Linux %d" % (command, runs.get(command, 0),
@@ -499,7 +546,7 @@ class Row:
         text = a.out
         if "empty" in self.flags:  # an old, empty filesystem gets its lost+found in memory, at each open
             text = re.sub(rb"^(d \d+ \d+ )\S+( lost\+found)$", rb"\1-\2", text, flags=re.M)
-        if not self.code("list", a, READ if self.name in DAMAGED else OK):
+        if not self.code("list", a, READ if self.damaged else OK):
             return
         want = self.linux("list", text.decode("latin-1")).encode("latin-1")
         if text != want:
@@ -518,6 +565,9 @@ class Row:
                 self.differs("list", "nothing listed")
             return
         self.same("list", *self.readable(got), LISTED)
+        if self.name in PLANNED:
+            for path in sorted(set(NOT_READ.findall(a.err))):
+                self.differs("list", "not read: " + path.decode())
         self.said("list", a.err)
 
     def readable(self, got):
@@ -533,6 +583,8 @@ class Row:
         """That bcm says what it must about the row."""
         if self.name in DAMAGED and not names(err, DAMAGED[self.name]):
             self.differs(command, "the damaged /%s is not named" % esc(DAMAGED[self.name]))
+        if self.name == IN_NODE and b"inodes" not in err:
+            self.differs(command, "the damaged btree is not named")
         if self.name in ACCEPTED and ACCEPTED[self.name] not in err:
             self.differs(command, "says nothing of: %s" % ACCEPTED[self.name].decode())
 
@@ -544,7 +596,11 @@ class Row:
             files = {p: s for p, s in files.items() if not below(p, DAMAGED[self.name])}
             if self.ask("cat", IMAGE, esc(DAMAGED[self.name]), keep=False).code == OK:
                 self.differs("cat", "exit 0 for the damaged entry")
-        for path in spread(sorted(files), LOCKED_CATS if self.secret else CATS):
+        most = LOCKED_CATS if self.secret else min(CATS, PLANNED_CATS) if self.name in RESCUED else CATS
+        if self.name in PLANNED:
+            self.planned_cats(files)
+            files = {}
+        for path in spread(sorted(files), most):
             self.cat_one(path, files[path])
             if "--casefold" in (self.entry["format_args"] or ()):  # found by its name in any case
                 name = path.decode()
@@ -553,6 +609,21 @@ class Row:
         a = self.ask("cat", IMAGE, "/no such/file", keep=False)
         if self.code("cat", a, NOT_FOUND) and a.size:
             self.differs("cat", "output for a file that is not there")
+
+    def planned_cats(self, files):
+        """The @files of a PLANNED row: each with a line in expected.tsv, and some of the others. One in the damaged
+        node is given, with the exit code READ; for the others there the engine may have met the node, or not."""
+        lines = [d for row, command, d in self.report.expected if (row, command) == (self.name, "cat")]
+        planned = {unesc(d.rsplit(": exit ", 1)[0]) for d in lines}
+        others = sorted(set(files) - planned - self.in_node)
+        asked = planned | set(spread(others, PLANNED_CATS)) | set(spread(sorted(self.in_node & set(files)), PLANNED_CATS))
+        for path in sorted(asked):
+            a = self.ask("cat", IMAGE, esc(path), keep=False)
+            right = a.sha256 == files.get(path)
+            codes = (READ,) if path in self.in_node else (OK, READ) if self.name == IN_NODE else (OK,)
+            if not right or a.code not in codes:
+                what = "right content" if right else "other content" if a.size else "no output"
+                self.differs("cat", "%s: exit %d, %s" % (esc(path), a.code, what), ": " + tail(a.err))
 
     def cat_one(self, path, want):
         a = self.ask("cat", IMAGE, esc(path), keep=False)
@@ -564,8 +635,9 @@ class Row:
     def subvolumes(self):
         a = self.ask("subvolumes", IMAGE)
         want = subvolumes(self.bundle.read(self.entry["ops"]) if self.entry["ops"] else b"")
-        if self.code("subvolumes", a, OK) and a.out != want:
-            self.differs("subvolumes", "not those that were made", first_difference(want, a.out))
+        got = DELETED.sub(rb"\1", a.out)
+        if self.code("subvolumes", a, OK) and got != want:
+            self.differs("subvolumes", "not those that were made", first_difference(want, got))
 
     def export(self):
         """What an export wrote, against the manifest (docs/test-images.md); only with --export."""
@@ -573,7 +645,7 @@ class Row:
             return self.differs("export", "not checked, as there is no listing to compare it with")
         out = os.path.join(self.directory, "export")
         a = self.ask("export", IMAGE, out)
-        self.code("export", a, READ if self.name in DAMAGED else OK)
+        self.code("export", a, READ if self.damaged else OK)
         try:
             got, lists = exported(out)
         finally:
@@ -584,13 +656,17 @@ class Row:
         else:
             truth, got = self.readable(got)
             truth = {p: dict(e, mtime=self.listing[p]["mtime"]) if p in self.listing else e for p, e in truth.items()}
+        for path in [p for p in self.in_node if truth[p]["kind"] != "d"]:  # left out, as nobody can verify them
+            del truth[path]
+            if not names(a.err + lists, path):
+                self.differs("export", "missing without a word: " + esc(path))
         truth = copied(truth)
         for path in sorted(p for p in truth if p not in got):
             if os.path.dirname(path) in truth and os.path.dirname(path) not in got:
                 continue  # its directory is missing, and said to be
             self.differs("export", "missing " + esc(path))
             if truth[path]["kind"] not in SPECIAL and not names(a.err + lists, path):
-                self.report.fail("wrong answer", self.name, "export", "missing without a word: " + esc(path))
+                self.differs("export", "missing without a word: " + esc(path))
         there = {p: e for p, e in truth.items() if p in got}
         self.same("export", there, got, manifest.FIELDS)
         special = sum(e["kind"] in SPECIAL for e in truth.values())
@@ -598,6 +674,35 @@ class Row:
         if counted != special:
             self.differs("export", "%d special files counted, not %d" % (counted, special))
         self.said("export", a.err + lists)
+
+    def rescue(self):
+        """What export --rescue saved into an empty folder: only what is not known to be good, each file under a name
+        that says so, and named. A line for each, with the file of the undamaged tree that has the same data."""
+        out = os.path.join(self.directory, "rescue")
+        a = self.ask("export", "--rescue", IMAGE, out)
+        self.code("rescue", a, READ if self.damaged else OK)
+        try:
+            got, lists = exported(out) if os.path.exists(out) else ({}, b"")
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+        data = {}
+        for path, e in sorted(self.truth.items()):
+            if e["kind"] in "fl":
+                data.setdefault((e["kind"], e["sha256"], e["target"]), path)
+        planned = {unverified(p): p for p in self.in_node if self.truth[p]["kind"] != "d"}
+        saved = {p: e for p, e in got.items() if e["kind"] != "d"}
+        for path in sorted(set(planned) - set(saved)):
+            self.differs("rescue", "not saved: " + esc(planned[path]))
+        for path, e in sorted(saved.items()):
+            of = data.get((e["kind"], e["sha256"], e["target"]))
+            if of is None or planned.get(path) != of:
+                self.differs("rescue", "%s: %s" % (esc(path), "other data" if of is None else "the data of " + esc(of)))
+            text = a.err + lists
+            if path.rpartition(b"/")[2] not in text or path in planned and not names(text, planned[path]):
+                self.differs("rescue", "saved without a word: " + esc(path))
+        for path in sorted(p for p, e in got.items() if e["kind"] == "d" and not any(below(q, p) for q in saved)):
+            self.differs("rescue", "an empty folder: " + esc(path))
+        self.said("rescue", a.err + lists)
 
     def locked(self):
         """Without the passphrase, or with a wrong one, nothing opens; no message holds the right one."""

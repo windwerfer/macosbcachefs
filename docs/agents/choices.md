@@ -2,6 +2,10 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: The damage for `trust.rs` is in four copies of one healthy image, many cases in one: each more image costs every
+  Mac a listing, two exports and some reads. The row's differences are lines of `expected.tsv`, not code.
+- 2026-12-25: A file whose length was being changed counts as damaged after a clean shutdown too: the key says that the change
+  is not finished, whatever the superblock says.
 - 2026-12-25: The test images are made in CI's Linux engine job, which has the engine built already, and the Macs check them
   with the `bcm` that `test-macos.sh` built. All rows run on every Mac until a run shows that the time matters.
 - 2026-12-25: What a Mac's volume does is written down by hand and tried, not found out and accepted: a wrong guess fails.
