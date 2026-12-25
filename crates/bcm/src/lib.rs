@@ -34,7 +34,7 @@ use host::System;
 use report::Report;
 use std::ffi::OsString;
 use std::io::Write;
-use walk::{Tree, below, kind, leaf, mode, of, resolve, shown, walk};
+use walk::{Tree, below, kind, leaf, mode, of, other_kind, resolve, shown, walk};
 
 const UPSTREAM: &str = include_str!("../../../UPSTREAM");
 
@@ -257,10 +257,10 @@ fn cat(
             }
             Ok(())
         }
-        k => Err(Error::new(
-            Class::Usage,
-            format!("{}: not a regular file (type {})", shown(path), k.letter()),
-        )),
+        k => {
+            let no = format!("not a regular file (type {})", k.letter());
+            Err(other_kind(img, path, inum, &no))
+        }
     }
 }
 
@@ -449,6 +449,22 @@ mod tests {
             let e = cat_to(img, &f, 9, &mut out).unwrap_err();
             assert_eq!((e.class, &out[..]), (Class::Read, &b"12"[..]));
             assert_eq!(e.msg, format!("/f: {index} ({what})"));
+        }
+    }
+
+    #[test]
+    fn a_wrong_kind_is_damage_only_if_nobody_can_verify_the_inode() {
+        let d = [b"d".to_vec()];
+        let img = || TestTree::new().dir("d").damaged();
+        for (img, class) in [
+            (img(), Class::Usage),
+            (img().unverified_by("d", "extents"), Class::Usage),
+            (img().unverified("d"), Class::Read),
+            (img().unverified_by("d", doubt::ALL), Class::Read),
+        ] {
+            let e = cat_to(&img, &d, 9, &mut Vec::new()).unwrap_err();
+            assert_eq!(e.class, class, "{e}");
+            assert!(e.msg.starts_with("/d: not a regular file (type d)"), "{e}");
         }
     }
 

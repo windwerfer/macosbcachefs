@@ -2,6 +2,8 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: "Not a directory" and "not a regular file" are exit code 6, not 2, if nobody can verify the very inode that says so,
+  as `list` asks. Damage elsewhere in the image leaves them 2: `cat` of a folder is a mistake, whatever data is lost.
 - 2026-12-25: The superblocks are read again once for an open, and what is needed of them is kept: a layout can claim 61 copies of
   32 MiB, and what is lost is asked for each file of an export.
 - 2026-12-25: `bcm list` names each entry whose inode nobody can verify, by what `export` asks too: the nodes that lead to the

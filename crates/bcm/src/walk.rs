@@ -167,6 +167,16 @@ pub fn resolve(img: &dyn Tree, path: &[Vec<u8>]) -> Result<(SubvolInum, InodeUnp
     Ok((way.inum, way.inode))
 }
 
+/// The error that @inum, at @path, is @no kind that the command can use: the user's
+/// mistake, or damage if nobody can verify the inode that says so.
+pub fn other_kind(img: &dyn Tree, path: &[Vec<u8>], inum: SubvolInum, no: &str) -> Error {
+    let what = format!("{}: {no}", shown(path));
+    match img.inode_evidence(inum).refused() {
+        Ok(()) => Error::new(Class::Usage, what),
+        Err(e) => Error::new(e.class, format!("{what}: {}", e.msg)),
+    }
+}
+
 pub fn kind(bi: &InodeUnpacked) -> Result<Kind> {
     Kind::from_mode(mode(bi)).ok_or_else(|| {
         Error::new(

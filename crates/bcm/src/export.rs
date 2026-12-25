@@ -9,7 +9,9 @@ use crate::out::{Out, free, gone, is_full, removed, written};
 use crate::plan::{Plan, Planned, TOP};
 use crate::report::Report;
 use crate::rescue::{Stepped, salvage};
-use crate::walk::{Tree, below, follow, host_shown, kind, mode, of, pieces, shown, walk};
+use crate::walk::{
+    Tree, below, follow, host_shown, kind, mode, of, other_kind, pieces, shown, walk,
+};
 use crate::{advice, host, within_limit};
 use bcm_core::error::{Class, Error, Result};
 use bcm_core::listing::{Kind, join};
@@ -132,10 +134,7 @@ fn planned(img: &dyn Tree, path: &[Vec<u8>], report: &mut Report<'_>) -> Result<
     let way = follow(img, path)?;
     let (top, top_u) = (way.inum, way.inode);
     if kind(&top_u).map_err(|e| of(path, e))? != Kind::Dir {
-        return Err(Error::new(
-            Class::Usage,
-            format!("{}: not a directory", shown(path)),
-        ));
+        return Err(other_kind(img, path, top, "not a directory"));
     }
     let mut plan = Plan::new((top, &top_u), img.memory());
     report.keep();
@@ -2583,6 +2582,16 @@ mod tests {
         let last = "bcm: Export finished, but nothing was copied: inode 1:";
         assert!(said.starts_with(last), "{said}");
         assert!(!to.0.exists());
+
+        // not a folder, or nobody can tell
+        for (index, want) in [("extents", 2), ("inodes", 6), (crate::doubt::ALL, 6)] {
+            let img = TestTree::new().file("f", b"1").unverified_by("f", index);
+            let (code, said) =
+                ended(|report| export(&img, &System, &[b"f".to_vec()], &to.0, WHOLE, report));
+            assert_eq!(code, want, "{index}: {said}");
+            assert!(said.contains("/f: not a directory"), "{said}");
+            assert_eq!(said.contains("nothing was copied: "), want == 6, "{said}");
+        }
 
         // on a sound image it is only a wrong path
         let img = TestTree::new();
