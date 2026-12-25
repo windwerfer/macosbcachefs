@@ -73,3 +73,5 @@ One short entry per finished piece of work, append-only, oldest first.
   check ran; the checks did not run with this state of `bcm` yet.
 - 2026-12-25, goal 2: a second review of the journal's evidence, by reading, found nothing that keeps it from `main`; its smaller points are
   [G54 and G55](../gaps.md). At 4676a8d all 239 tests passed on Linux, and both Mac targets compiled (cloud job 23).
+- 2026-12-26, goal 2: `hostile-images` with the journal's evidence merged into `main` after a run on both kinds of Mac and 1536 randomly damaged copies
+  without a failure ([works](../works.md)).
