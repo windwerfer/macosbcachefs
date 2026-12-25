@@ -6,7 +6,7 @@ use crate::doubt::{Doubt, Evidence};
 use crate::host::{Host, Id, System};
 use crate::out::Out;
 use crate::trust::{self, CutOff};
-use crate::walk::{File as Inode, Listed, Tree};
+use crate::walk::{File as Inode, Listed, MAX_MEMORY, Tree};
 use bcachefs_kernel::posix::inode::InodeUnpacked;
 use bcachefs_kernel::posix::mode::umode_t;
 use bcachefs_kernel::snapshots::subvolume::SubvolInum;
@@ -68,6 +68,7 @@ pub struct TestTree {
     reads: Cell<u64>,
     /// What cuts() says, if not the truth.
     cuts: Option<Vec<u64>>,
+    memory: u64,
 }
 
 impl TestTree {
@@ -84,6 +85,7 @@ impl TestTree {
             wrong: HashSet::new(),
             reads: Cell::new(0),
             cuts: None,
+            memory: MAX_MEMORY,
         }
     }
 
@@ -217,6 +219,12 @@ impl TestTree {
     /// cuts() says @cuts of every file.
     pub fn cut_at(mut self, cuts: &[u64]) -> Self {
         self.cuts = Some(cuts.to_vec());
+        self
+    }
+
+    /// Only @bytes may be held of what is in it.
+    pub fn memory(mut self, bytes: u64) -> Self {
+        self.memory = bytes;
         self
     }
 
@@ -456,6 +464,10 @@ impl Tree for TestTree {
     fn readlink(&self, inum: SubvolInum, bi: &InodeUnpacked) -> Result<Vec<u8>> {
         unless(self.node(inum)?.fails, "reading file data")?;
         trust::link(self, (inum, bi))
+    }
+
+    fn memory(&self) -> u64 {
+        self.memory
     }
 
     fn time(&self, _: u64) -> (i64, u32) {

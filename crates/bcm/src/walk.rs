@@ -83,6 +83,11 @@ pub trait Tree {
     /// A symlink's target: all of it, or an error.
     fn readlink(&self, inum: SubvolInum, bi: &InodeUnpacked) -> Result<Vec<u8>>;
 
+    /// The most that may be held in memory of what is in it, in bytes.
+    fn memory(&self) -> u64 {
+        MAX_MEMORY
+    }
+
     /// Seconds and nanoseconds of @t, an inode time in the filesystem's units.
     fn time(&self, t: u64) -> (i64, u32);
 }
@@ -173,10 +178,12 @@ pub fn of(path: &[Vec<u8>], e: Error) -> Error {
 }
 
 /// An entry walk() came to.
-#[derive(Clone)]
 pub struct Entry {
     /// From the directory the walk started from.
     pub path: Vec<u8>,
+    /// The number of the directory it is in. walk() counts what it gives to @visit
+    /// from 1; the directory it started from is 0.
+    pub above: usize,
     pub inum: SubvolInum,
     pub inode: InodeUnpacked,
     pub kind: Kind,
@@ -186,8 +193,57 @@ pub struct Entry {
     pub entry: Evidence,
 }
 
+impl Entry {
+    /// Its last name.
+    pub fn name(&self) -> &[u8] {
+        let last = self.path.rsplit(|&b| b == b'/').next();
+        last.unwrap_or(&self.path)
+    }
+}
+
+/// The most that may be held in memory of a tree, in bytes: some millions of
+/// entries. An image can say that it has any number.
+pub const MAX_MEMORY: u64 = 4 << 30;
+
+/// What may still be held of a tree in memory.
+pub struct Memory {
+    left: u64,
+    max: u64,
+}
+
+impl Memory {
+    pub fn new(max: u64) -> Self {
+        Memory { left: max, max }
+    }
+
+    pub fn take(&mut self, bytes: usize) -> Result<()> {
+        let left = self.left.checked_sub(bytes as u64);
+        self.left = left.ok_or_else(|| {
+            Error::new(
+                Class::TooBig,
+                format!(
+                    "more files and folders than bcm holds in memory, for which it takes at most \
+                     {} MiB: take the directories in it one at a time",
+                    self.max >> 20
+                ),
+            )
+        })?;
+        Ok(())
+    }
+
+    fn give(&mut self, bytes: usize) {
+        self.left = self.left.saturating_add(bytes as u64).min(self.max);
+    }
+}
+
 /// The entry @e, at @path, of directory @dir.
-fn child(img: &dyn Tree, (dir, dir_u): File<'_>, e: &Listed, path: Vec<u8>) -> Result<Entry> {
+fn child(
+    img: &dyn Tree,
+    (dir, dir_u): File<'_>,
+    above: usize,
+    e: &Listed,
+    path: Vec<u8>,
+) -> Result<Entry> {
     // @path would be that of something else
     if e.name.is_empty() || e.name.contains(&b'/') {
         let why = "its name is empty or has a `/` in it: the image is damaged";
@@ -199,6 +255,7 @@ fn child(img: &dyn Tree, (dir, dir_u): File<'_>, e: &Listed, path: Vec<u8>) -> R
     let inode = img.inode(inum)?;
     Ok(Entry {
         path,
+        above,
         inum,
         kind: kind(&inode)?,
         listed: e.kind,
@@ -211,15 +268,65 @@ fn child(img: &dyn Tree, (dir, dir_u): File<'_>, e: &Listed, path: Vec<u8>) -> R
 /// set it: Linux takes paths of 4096 at a time, a tree can be deeper.
 const MAX_PATH: usize = 32_767;
 
+/// A directory that walk() has still to enter.
+struct Pending {
+    path: Vec<u8>,
+    nth: usize,
+    inum: SubvolInum,
+    inode: InodeUnpacked,
+}
+
+impl Pending {
+    fn size(&self) -> usize {
+        size_of::<Self>() + self.path.len()
+    }
+}
+
+/// The directories of a walk.
+struct Folders {
+    /// Those entered, or on the stack.
+    seen: HashSet<(u32, u64)>,
+    stack: Vec<Pending>,
+    /// Those with something against their entries.
+    later: VecDeque<Pending>,
+    memory: Memory,
+}
+
+impl Folders {
+    /// About what one of @seen takes, in bytes.
+    const SEEN: usize = 32;
+
+    /// Whether the directory @inum is met for the first time.
+    fn is_new(&mut self, inum: SubvolInum) -> Result<bool> {
+        if !self.seen.insert((inum.subvol, inum.inum)) {
+            return Ok(false);
+        }
+        self.memory.take(Self::SEEN).map(|()| true)
+    }
+
+    fn next(&mut self) -> Result<Option<Pending>> {
+        if let Some(dir) = self.stack.pop() {
+            self.memory.give(dir.size());
+            return Ok(Some(dir));
+        }
+        while let Some(dir) = self.later.pop_front() {
+            self.memory.give(dir.size());
+            if self.is_new(dir.inum)? {
+                return Ok(Some(dir));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// Every entry below the directory @top, at path @at, given to @visit: depth
 /// first in byte order. One that cannot be read, or that @visit cannot, is
 /// noted in @report and the walk goes on; but there is none without @top. Each
 /// directory is entered once: one reached twice is damage, not a reason to loop.
 /// One with something against its entry, which is for @visit to say, is entered
 /// last, and only if no other entry led to it.
-/// The paths of deep ones would take memory by the square of the depth, so the
-/// walk ends at MAX_PATH. The paths of the entries that could not be
-/// read are given back.
+/// The paths of deep ones would take memory by the square of the depth, so none is
+/// entered past MAX_PATH; and what waits to be entered has a limit too.
 pub fn walk(
     img: &dyn Tree,
     at: &[Vec<u8>],
@@ -227,75 +334,72 @@ pub fn walk(
     recursive: bool,
     report: &mut Report<'_>,
     visit: &mut dyn FnMut(&Entry) -> Result<()>,
-) -> Result<Vec<Vec<u8>>> {
-    let mut unread = Vec::new();
-    let mut seen = HashSet::from([(top.0.subvol, top.0.inum)]);
-    let mut stack = vec![(Vec::new(), top.0, top.1)];
-    let mut later = VecDeque::new();
-    while let Some((dir_path, dir, dir_u)) = stack.pop().or_else(|| next(&mut later, &mut seen)) {
-        let (entries, read) = img.readdir(dir, &dir_u);
-        if dir_path.is_empty() && entries.is_empty() {
-            return read.map(|()| unread).map_err(|e| of(at, e));
+) -> Result<()> {
+    let mut folders = Folders {
+        seen: HashSet::from([(top.0.subvol, top.0.inum)]),
+        stack: Vec::new(),
+        later: VecDeque::new(),
+        memory: Memory::new(img.memory() / 4),
+    };
+    let mut nth = 0;
+    let mut next = Some(Pending {
+        path: Vec::new(),
+        nth,
+        inum: top.0,
+        inode: top.1,
+    });
+    while let Some(dir) = next {
+        let (entries, read) = img.readdir(dir.inum, &dir.inode);
+        if dir.path.is_empty() && entries.is_empty() {
+            return read.map_err(|e| of(at, e));
         }
-        report.past_unread(&below(at, &dir_path), read, true)?;
+        report.past_unread(&below(at, &dir.path), read, true)?;
         let mut subdirs = Vec::new();
         for listed in entries {
-            let path = join(&dir_path, &listed.name);
+            let path = join(&dir.path, &listed.name);
             let shown = below(at, &path);
             let mut folder = false;
-            let visited = child(img, (dir, &dir_u), &listed, path).and_then(|e| {
+            let found = child(img, (dir.inum, &dir.inode), dir.nth, &listed, path);
+            let visited = found.and_then(|e| {
                 folder = e.kind == Kind::Dir;
-                if recursive && e.kind == Kind::Dir && e.path.len() > MAX_PATH {
+                if recursive && folder && e.path.len() > MAX_PATH {
                     return Err(Error::new(
                         Class::Read,
                         "a directory whose path is too long; \
                          neither it nor what is in it is given",
                     ));
                 }
+                nth += 1;
                 visit(&e)?;
-                if !recursive || e.kind != Kind::Dir {
+                if !recursive || !folder {
                     return Ok(());
                 }
-                if e.entry.verdict().is_some() {
-                    later.push_back(e);
-                    return Ok(());
+                let doubted = e.entry.verdict().is_some();
+                if !doubted && !folders.is_new(e.inum)? {
+                    return Err(Error::new(
+                        Class::Read,
+                        "a directory reached twice: the image is damaged",
+                    ));
                 }
-                enter(&mut seen, &e)?;
-                subdirs.push((e.path, e.inum, e.inode));
+                let sub = Pending {
+                    path: e.path,
+                    nth,
+                    inum: e.inum,
+                    inode: e.inode,
+                };
+                folders.memory.take(sub.size())?;
+                match doubted {
+                    true => folders.later.push_back(sub),
+                    false => subdirs.push(sub),
+                }
                 Ok(())
             });
-            if visited.is_err() {
-                unread.push(join(&dir_path, &listed.name));
-            }
             report.past_unread(&shown, visited, folder)?;
         }
-        stack.extend(subdirs.into_iter().rev());
+        folders.stack.extend(subdirs.into_iter().rev());
+        next = folders.next()?;
     }
-    Ok(unread)
-}
-
-/// The next of the directories left for @later that is not @seen yet.
-fn next(
-    later: &mut VecDeque<Entry>,
-    seen: &mut HashSet<(u32, u64)>,
-) -> Option<(Vec<u8>, SubvolInum, InodeUnpacked)> {
-    while let Some(e) = later.pop_front() {
-        if enter(seen, &e).is_ok() {
-            return Some((e.path, e.inum, e.inode));
-        }
-    }
-    None
-}
-
-/// Refuses the directory @e if it is one of those @seen.
-fn enter(seen: &mut HashSet<(u32, u64)>, e: &Entry) -> Result<()> {
-    match seen.insert((e.inum.subvol, e.inum.inum)) {
-        true => Ok(()),
-        false => Err(Error::new(
-            Class::Read,
-            "a directory reached twice: the image is damaged",
-        )),
-    }
+    Ok(())
 }
 
 /// The path from the root of @rel, below the directory @at, whole and escaped.

@@ -2,6 +2,9 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: `bcm export` holds each entry with its own name and the number of its directory, not with its path, and at most 4 GiB
+  of them: a deep or invented tree must not take all memory of a Mac, and a real one of some millions of files still goes
+  through ([G23](../gaps.md)). The names beside a file are read from the image again when they are needed.
 - 2026-12-25: All of `bcm`'s stderr goes through a pipe and a thread of its own that escapes control characters: the engine writes
   its log straight to stderr, with names as the image has them, and has no place to step in without a patch. A panic is let out
   first; what is still in the pipe when a signal kills `bcm` is lost.

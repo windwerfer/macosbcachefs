@@ -13,6 +13,7 @@ mod host;
 mod lost;
 mod origin;
 mod out;
+mod plan;
 mod report;
 mod rescue;
 pub mod stderr;
@@ -180,7 +181,6 @@ fn list(
         let line = entry(img, e.path.clone(), e.inum, &e.inode)?.line();
         write_out(out, format!("{line}\n").as_bytes())
     })
-    .map(drop)
 }
 
 /// What to do about what a limit refuses, @sizes of an image that is @damaged or
@@ -299,6 +299,23 @@ mod tests {
         assert_eq!(named[1], "bcm: not read: /bad: reading a directory: EIO");
         assert_eq!(named[2], "bcm: not read: /d/l: reading file data: EIO");
         assert!(named[3].starts_with("bcm: not read, in all: 3."));
+    }
+
+    #[test]
+    fn a_listing_ends_at_the_limit_of_its_memory() {
+        let mut img = TestTree::new();
+        for n in 0..50 {
+            img = img.dir(&format!("d{n:02}"));
+        }
+        let (code, paths, said) = listed(&img.memory(4 << 20));
+        assert_eq!((code, paths.len()), (0, 50), "{said}");
+        let mut img = TestTree::new();
+        for n in 0..50 {
+            img = img.dir(&format!("d{n:02}"));
+        }
+        let (code, _, said) = listed(&img.memory(4000));
+        assert_eq!(code, 8, "{said}");
+        assert!(said.contains("more files and folders than bcm holds in memory"));
     }
 
     #[test]

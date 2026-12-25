@@ -6,15 +6,15 @@ use crate::ending::Good;
 use crate::host::{Dirs, Host, Id, Spot, id_of, refuses_name, set_link_time, set_mode, set_time};
 use crate::lost::{Lost, saved_name};
 use crate::out::{Out, free, gone, is_full, removed, written};
+use crate::plan::{Plan, Planned, TOP};
 use crate::report::Report;
 use crate::rescue::{Stepped, salvage};
-use crate::walk::{
-    Entry, Listed, Tree, below, follow, host_shown, kind, mode, of, pieces, shown, walk,
-};
+use crate::walk::{Tree, below, follow, host_shown, kind, mode, of, pieces, shown, walk};
 use crate::{advice, host, within_limit};
 use bcm_core::error::{Class, Error, Result};
 use bcm_core::listing::{Kind, join};
 use bcm_core::names::{escape, shorten};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
@@ -22,6 +22,7 @@ use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// How to export.
 #[derive(Clone, Copy)]
@@ -71,27 +72,26 @@ pub fn export(
             format!("{}: not a directory", shown(path)),
         ));
     }
-    let mut plan = Vec::new();
+    let mut plan = Plan::new((top, &top_u), img.memory());
     report.keep();
-    let unread = walk(img, path, (top, top_u), true, report, &mut |e| {
-        plan.push(e.clone());
-        Ok(())
+    let planned = walk(img, path, (top, top_u), true, report, &mut |e| plan.add(e));
+    planned.map_err(|e| match e.class {
+        Class::TooBig => of(path, Error::new(e.class, e.msg + "; nothing was written")),
+        _ => e,
     })?;
-    let all = plan.iter().map(|e| &e.path).chain(&unread);
-    let names = all.map(|p| folded(p)).collect();
     let damaged = report.any_unread() || img.damaged();
     if damaged && how.good() {
-        plan.retain(|e| {
-            let fits = e.kind != Kind::File || e.inode.bi_size <= max_output;
-            if !fits {
-                let why = past_limit(e.inode.bi_size, max_output, max_output);
-                report.too_large(&below(path, &e.path), why);
-            }
-            fits
-        });
+        let large = |e: &&Planned| e.kind == Kind::File && e.inode.bi_size > max_output;
+        let large: Vec<_> = plan.entries().filter(large).map(|e| e.nth).collect();
+        for nth in large {
+            let why = past_limit(plan.get(nth).inode.bi_size, max_output, max_output);
+            report.too_large(&below(path, &plan.path(nth)), why);
+            plan.leave_out(nth);
+        }
     }
+    plan.count();
     let total = plan
-        .iter()
+        .entries()
         .filter(|e| e.kind == Kind::File && how.good())
         .fold(0u64, |sum, e| sum.saturating_add(e.inode.bi_size));
     let advice = advice(
@@ -101,7 +101,6 @@ pub fn export(
     within_limit(&shown(path), total, max_output, &advice)?;
 
     let open = Dirs::below(dir).map_err(|e| host(host_shown(dir), &e))?;
-    let doubted = doubted_above(img, path, report);
     let mut export = Export {
         img,
         target,
@@ -109,9 +108,9 @@ pub fn export(
         dir,
         how,
         open,
-        names,
-        doubted,
-        inside: inside(&plan),
+        plan: &plan,
+        names: RefCell::default(),
+        doubted: doubted_above(img, path, report),
         folders: HashMap::new(),
         ours: HashMap::new(),
         made: Vec::new(),
@@ -119,34 +118,22 @@ pub fn export(
         room: max_output,
     };
     let mut stopped = None;
-    let links = plan.iter().filter(|e| e.kind == Kind::Symlink);
-    let mut in_order = plan.iter().filter(|e| e.kind != Kind::Symlink).chain(links);
+    let links = plan.entries().filter(|e| e.kind == Kind::Symlink);
+    let mut in_order = plan
+        .entries()
+        .filter(|e| e.kind != Kind::Symlink)
+        .chain(links);
     let done = in_order.try_for_each(|e| {
         let done = export.entry(e, report);
         if done.is_err() {
-            stopped = Some(below(path, &e.path));
+            stopped = Some(export.shown(e));
         }
         done
     });
     export.finish_folders(report);
     let files = export.files;
-    report.ended(files, how.rescue, stopped, |text| {
-        // also those that could not be read: @text names them as not there
-        let (entries, _) = img.readdir(top, &top_u);
-        export.write_list(&entries, text)
-    });
+    report.ended(files, how.rescue, stopped, |text| export.write_list(text));
     done
-}
-
-/// How many entries of @plan are below each of its directories, which come before
-/// what is in them.
-fn inside(plan: &[Entry]) -> HashMap<&[u8], u64> {
-    let mut inside: HashMap<&[u8], u64> = HashMap::new();
-    for e in plan.iter().rev() {
-        let below = inside.get(&*e.path).copied().unwrap_or(0);
-        *inside.entry(parent(&e.path)).or_insert(0) += 1 + below;
-    }
-    inside
 }
 
 /// Why a file of @size bytes is left out, with @room left of the limit @max.
@@ -159,7 +146,7 @@ fn past_limit(size: u64, room: u64, max: u64) -> String {
 
 /// The directory @path, as the first of an Export's @doubted, if the image
 /// cannot be trusted on where it is or what it holds.
-fn doubted_above(img: &dyn Tree, path: &[Vec<u8>], report: &mut Report<'_>) -> HashSet<Vec<u8>> {
+fn doubted_above(img: &dyn Tree, path: &[Vec<u8>], report: &mut Report<'_>) -> HashSet<usize> {
     let bad = |n: usize| {
         follow(img, &path[..n])
             .is_ok_and(|way| way.entries.verdict().is_some() || img.doubtful_names(way.inum))
@@ -168,7 +155,7 @@ fn doubted_above(img: &dyn Tree, path: &[Vec<u8>], report: &mut Report<'_>) -> H
         return HashSet::new();
     }
     report.unread_folder(&shown(path), DOUBTFUL_NAMES);
-    HashSet::from([Vec::new()])
+    HashSet::from([TOP])
 }
 
 const DOUBTFUL_NAMES: &str =
@@ -176,21 +163,10 @@ const DOUBTFUL_NAMES: &str =
 
 const MAY_BE_WRONG: &str = "the mode and the time of this folder may be wrong";
 
-/// The directory that holds @path.
-fn parent(path: &[u8]) -> &[u8] {
-    let end = path.iter().rposition(|&b| b == b'/');
-    &path[..end.unwrap_or(0)]
-}
-
-/// The last name of @path.
-fn last(path: &[u8]) -> &[u8] {
-    path.rsplit(|&b| b == b'/').next().unwrap_or(path)
-}
-
-/// @path with small letters: near enough to how a Mac compares names to choose one
+/// @name with small letters: near enough to how a Mac compares names to choose one
 /// that no entry of the image will want.
-fn folded(path: &[u8]) -> String {
-    String::from_utf8_lossy(path).to_lowercase()
+fn folded(name: &[u8]) -> String {
+    String::from_utf8_lossy(name).to_lowercase()
 }
 
 /// Whether every other file would meet @e too, or, for a file that is there
@@ -229,7 +205,7 @@ enum Failed<'a> {
     /// It is whole, but under the name of a part, this one.
     Unnamed(io::Error, PathBuf),
     /// This directory above it could not be made.
-    Folder(&'a Entry, Box<Failed<'a>>),
+    Folder(&'a Planned, Box<Failed<'a>>),
     /// A directory above it was left out, and that is said.
     Above,
 }
@@ -253,18 +229,19 @@ struct Export<'a> {
     dir: &'a Path,
     how: How,
     open: Dirs,
-    /// Every path found in the image, folded(), exported or not.
-    names: HashSet<String>,
-    /// The directories whose names cannot be trusted, and all below them.
-    doubted: HashSet<Vec<u8>>,
-    /// How many entries are below each directory.
-    inside: HashMap<&'a [u8], u64>,
+    plan: &'a Plan,
+    /// Every name that the image has in the directory last asked for, folded(),
+    /// exported or not.
+    names: RefCell<Option<(usize, Rc<HashSet<String>>)>>,
+    /// The directories whose names cannot be trusted, and all below them; these and
+    /// those that follow by their numbers in the plan.
+    doubted: HashSet<usize>,
     /// The directories met so far.
-    folders: HashMap<&'a [u8], (Folder, &'a Entry)>,
+    folders: HashMap<usize, Folder>,
     /// What this export made, and the directories it writes into.
-    ours: HashMap<Id, &'a [u8]>,
+    ours: HashMap<Id, usize>,
     /// The directories it made, each after the one it is in.
-    made: Vec<&'a Entry>,
+    made: Vec<usize>,
     files: Good,
     /// What may still be written, if only files that are not good are saved.
     room: u64,
@@ -272,14 +249,14 @@ struct Export<'a> {
 
 impl<'a> Export<'a> {
     /// @e exported, skipped, or noted in @report; an error ends the export.
-    fn entry(&mut self, e: &'a Entry, report: &mut Report<'_>) -> Result<()> {
+    fn entry(&mut self, e: &'a Planned, report: &mut Report<'_>) -> Result<()> {
         if e.kind == Kind::Dir {
             self.names_of(e, report);
         }
         let done = match e.kind {
-            _ if self.folder(parent(&e.path)) == Folder::Gone => {
+            _ if self.folder(e.above) == Folder::Gone => {
                 if e.kind == Kind::Dir {
-                    self.folders.insert(&e.path, (Folder::Gone, e));
+                    self.folders.insert(e.nth, Folder::Gone);
                 }
                 Ok(())
             }
@@ -299,16 +276,16 @@ impl<'a> Export<'a> {
     }
 
     /// What was @found of @e, which is copied, said if there is anything to say.
-    fn note(&mut self, e: &Entry, found: Evidence, report: &mut Report<'_>) {
+    fn note(&mut self, e: &Planned, found: Evidence, report: &mut Report<'_>) {
         if let Some(why) = found.noted {
             self.files.noted += 1;
-            report.noted(&below(self.at, &e.path), why);
+            report.noted(&self.shown(e), why);
         }
     }
 
     /// Why @e was not exported, noted; an error if that ends the export.
-    fn failed(&mut self, e: &Entry, why: Failed<'_>, report: &mut Report<'_>) -> Result<()> {
-        let path = below(self.at, &e.path);
+    fn failed(&mut self, e: &Planned, why: Failed<'_>, report: &mut Report<'_>) -> Result<()> {
+        let path = self.shown(e);
         match why {
             Failed::Above => {}
             Failed::Folder(dir, why) => return self.failed(dir, *why, report),
@@ -329,7 +306,7 @@ impl<'a> Export<'a> {
                 ),
             ),
             Failed::Host(why) => {
-                let mut said = host(host_shown(&self.path(&e.path)), &why);
+                let mut said = host(host_shown(&self.path(&self.plan.path(e.nth))), &why);
                 if ends_the_export(&why) {
                     if why.kind() == io::ErrorKind::AlreadyExists {
                         said.msg += "; nothing is overwritten, so export into an empty folder";
@@ -346,10 +323,15 @@ impl<'a> Export<'a> {
         Ok(())
     }
 
+    /// The path of @e in the image, whole.
+    fn shown(&self, e: &Planned) -> String {
+        below(self.at, &self.plan.path(e.nth))
+    }
+
     /// What goes with @e if that is left out.
-    fn with_all_in(&self, e: &Entry) -> String {
-        match self.inside.get(&*e.path) {
-            Some(n) if e.kind == Kind::Dir => {
+    fn with_all_in(&self, e: &Planned) -> String {
+        match e.inside {
+            n if n != 0 && e.kind == Kind::Dir => {
                 format!("; what is in it, {n} in all, is left out too")
             }
             _ => String::new(),
@@ -361,20 +343,26 @@ impl<'a> Export<'a> {
         self.dir.join(OsStr::from_bytes(path))
     }
 
-    /// Where @path is to be made: the directory it is in is there.
-    fn spot(&mut self, path: &[u8]) -> io::Result<Spot> {
+    /// Where @e is to be made: the directory it is in is there.
+    fn spot(&mut self, e: &Planned) -> io::Result<Spot> {
+        self.spot_in(&self.plan.path(e.above), &e.name)
+    }
+
+    /// Where @name is to be made in the directory at @above.
+    fn spot_in(&mut self, above: &[u8], name: &[u8]) -> io::Result<Spot> {
         Ok(Spot {
-            dir: self.open.open(self.target, parent(path))?,
-            name: last(path).to_vec(),
-            path: self.path(path),
+            dir: self.open.open(self.target, above)?,
+            name: name.to_vec(),
+            path: self.path(&join(above, name)),
         })
     }
 
-    /// What became of the directory @path. One never met is none of the image's.
-    fn folder(&self, path: &[u8]) -> Folder {
-        match self.folders.get(path) {
-            Some((folder, _)) => *folder,
-            None if path.is_empty() => Folder::There,
+    /// What became of the directory with this number. One never met is none of the
+    /// image's.
+    fn folder(&self, nth: usize) -> Folder {
+        match self.folders.get(&nth) {
+            Some(folder) => *folder,
+            None if nth == TOP => Folder::There,
             None => Folder::Gone,
         }
     }
@@ -387,32 +375,32 @@ impl<'a> Export<'a> {
         if e.kind() == io::ErrorKind::AlreadyExists {
             let there = self.target.id(spot.dir.as_fd(), &spot.name).ok();
             if let Some(first) = there.and_then(|id| self.ours.get(&id)) {
-                return self.same_name(first);
+                return self.same_name(*first);
             }
         }
         Failed::Host(e)
     }
 
-    fn same_name(&self, first: &[u8]) -> Failed<'a> {
-        let first = shorten(below(self.at, first));
+    fn same_name(&self, first: usize) -> Failed<'a> {
+        let first = shorten(self.shown(self.plan.get(first)));
         Failed::Name(format!("in the target this is the same name as {first}"))
     }
 
     /// The directory @e made. If only what a file needs is made, it is looked for:
     /// an export before can have made it.
-    fn directory(&mut self, e: &'a Entry) -> Done<'a, ()> {
+    fn directory(&mut self, e: &'a Planned) -> Done<'a, ()> {
         let folder = match self.how.good() {
             true => self.make(e).map(|()| Folder::There),
-            false if self.folder(parent(&e.path)) == Folder::Absent => Ok(Folder::Absent),
+            false if self.folder(e.above) == Folder::Absent => Ok(Folder::Absent),
             false => self.look_for(e),
         };
         let now = *folder.as_ref().unwrap_or(&Folder::Gone);
-        self.folders.insert(&e.path, (now, e));
+        self.folders.insert(e.nth, now);
         folder.map(drop)
     }
 
-    fn look_for(&mut self, e: &'a Entry) -> Done<'a, Folder> {
-        let spot = self.spot(&e.path).map_err(Failed::Host)?;
+    fn look_for(&mut self, e: &'a Planned) -> Done<'a, Folder> {
+        let spot = self.spot(e).map_err(Failed::Host)?;
         match self.target.id(spot.dir.as_fd(), &spot.name) {
             Ok(id) => self.enter(e, id).map(|()| Folder::There),
             Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(Folder::Absent),
@@ -421,18 +409,18 @@ impl<'a> Export<'a> {
     }
 
     /// The directory with this @id is @e's, unless it is another's.
-    fn enter(&mut self, e: &'a Entry, id: Id) -> Done<'a, ()> {
+    fn enter(&mut self, e: &'a Planned, id: Id) -> Done<'a, ()> {
         match self.ours.get(&id) {
-            Some(first) => Err(self.same_name(first)),
+            Some(first) => Err(self.same_name(*first)),
             None => {
-                self.ours.insert(id, &e.path);
+                self.ours.insert(id, e.nth);
                 Ok(())
             }
         }
     }
 
-    fn make(&mut self, e: &'a Entry) -> Done<'a, ()> {
-        let spot = self.spot(&e.path).map_err(Failed::Host)?;
+    fn make(&mut self, e: &'a Planned) -> Done<'a, ()> {
+        let spot = self.spot(e).map_err(Failed::Host)?;
         let there = |e: &io::Error| e.kind() == io::ErrorKind::AlreadyExists;
         let new = match self.target.make_dir(spot.dir.as_fd(), &spot.name) {
             Ok(()) => true,
@@ -440,26 +428,29 @@ impl<'a> Export<'a> {
             Err(why) => return Err(self.refused(&spot, why)),
         };
         if new {
-            self.made.push(e);
+            self.made.push(e.nth);
         }
         let id = self.target.id(spot.dir.as_fd(), &spot.name);
         let id = id.map_err(Failed::Host)?;
         if new {
             // whatever had this id before is gone: some file systems use one again
-            self.ours.insert(id, &e.path);
+            self.ours.insert(id, e.nth);
             return Ok(());
         }
         self.enter(e, id)
     }
 
-    /// The directory @path made, and those above it, as far as they are not there.
-    fn need(&mut self, mut path: &'a [u8]) -> Done<'a, ()> {
+    /// The directory with this number made, and those above it, as far as they are not
+    /// there.
+    fn need(&mut self, mut nth: usize) -> Done<'a, ()> {
+        let plan = self.plan;
         let mut absent = Vec::new();
-        while let Some(&(Folder::Absent, e)) = self.folders.get(path) {
+        while self.folder(nth) == Folder::Absent {
+            let e = plan.get(nth);
             absent.push(e);
-            path = parent(path);
+            nth = e.above;
         }
-        if self.folder(path) == Folder::Gone {
+        if self.folder(nth) == Folder::Gone {
             return Err(Failed::Above);
         }
         for e in absent.into_iter().rev() {
@@ -468,7 +459,7 @@ impl<'a> Export<'a> {
                 Ok(()) => Folder::There,
                 Err(_) => Folder::Gone,
             };
-            self.folders.insert(&e.path, (now, e));
+            self.folders.insert(e.nth, now);
             made.map_err(|why| Failed::Folder(e, Box::new(why)))?;
         }
         Ok(())
@@ -479,11 +470,12 @@ impl<'a> Export<'a> {
     /// with something against its entry stays the user's alone: its inode may be
     /// that of another.
     fn finish_folders(&mut self, report: &mut Report<'_>) {
-        for e in std::mem::take(&mut self.made).into_iter().rev() {
+        for nth in std::mem::take(&mut self.made).into_iter().rev() {
+            let e = self.plan.get(nth);
             if e.entry.verdict().is_some() {
                 continue;
             }
-            match self.open.open(self.target, &e.path) {
+            match self.open.open(self.target, &self.plan.path(nth)) {
                 Ok(dir) => self.attributes(e, &*dir, report),
                 Err(why) => self.no_attribute(e, "mode and time", &why, report),
             }
@@ -491,12 +483,12 @@ impl<'a> Export<'a> {
     }
 
     /// What is neither a file, a directory nor a link.
-    fn special(&mut self, e: &Entry, report: &mut Report<'_>) {
+    fn special(&mut self, e: &Planned, report: &mut Report<'_>) {
         // it can be a file, if its inode is damaged or another's; not if its
         // directory says the same of it
         let mut lost = self.lost();
         let sure = e.listed == Some(e.kind) && e.entry.verdict().is_none();
-        let path = below(self.at, &e.path);
+        let path = self.shown(e);
         if let Some(verdict) = self.suspect(e, &mut lost).filter(|_| !sure) {
             report.bad_file(&path, verdict, false, lost.skipped());
         } else if self.how.good() {
@@ -507,7 +499,7 @@ impl<'a> Export<'a> {
     /// The link @e, to whatever it leads to. One that is not known to be good is
     /// like such a file; but what is known to be damaged leads nowhere, so it is
     /// never saved.
-    fn link(&mut self, e: &'a Entry, report: &mut Report<'_>) -> Done<'a, ()> {
+    fn link(&mut self, e: &'a Planned, report: &mut Report<'_>) -> Done<'a, ()> {
         let read = self.img.readlink(e.inum, &e.inode);
         let mut lost = self.lost();
         self.suspect(e, &mut lost);
@@ -526,7 +518,7 @@ impl<'a> Export<'a> {
             }
             Some(_) => return Err(bad(&lost, |why| why)),
         }
-        let spot = self.spot(&e.path).map_err(Failed::Host)?;
+        let spot = self.spot(e).map_err(Failed::Host)?;
         match self.target.link(&to, spot.dir.as_fd(), &spot.name) {
             Err(why) if refuses_name(&why) => Err(Failed::Name(format!(
                 "the target does not take this name, or not a link to a path of {} bytes: {why}",
@@ -546,13 +538,13 @@ impl<'a> Export<'a> {
     /// @lost says; what to report.
     fn save_link(
         &mut self,
-        e: &'a Entry,
+        e: &'a Planned,
         to: &[u8],
         lost: &Lost,
         report: &mut Report<'_>,
     ) -> Failed<'a> {
-        let spot = match self.need(parent(&e.path)) {
-            Ok(()) => self.spot(&e.path),
+        let spot = match self.need(e.above) {
+            Ok(()) => self.spot(e),
             Err(why) => return why,
         };
         let spot = match spot {
@@ -579,10 +571,10 @@ impl<'a> Export<'a> {
         }
     }
 
-    fn link_made(&mut self, e: &'a Entry, spot: &Spot, report: &mut Report<'_>) {
+    fn link_made(&mut self, e: &'a Planned, spot: &Spot, report: &mut Report<'_>) {
         let dir = spot.dir.as_fd();
         if let Ok(id) = self.target.id(dir, &spot.name) {
-            self.ours.insert(id, &e.path);
+            self.ours.insert(id, e.nth);
         }
         let time = self.img.time(e.inode.bi_mtime);
         if let Err(why) = set_link_time(dir, &spot.name, time) {
@@ -591,9 +583,9 @@ impl<'a> Export<'a> {
     }
 
     /// Whether the names in directory @e can be trusted, for what is below it.
-    fn names_of(&mut self, e: &Entry, report: &mut Report<'_>) {
-        let path = below(self.at, &e.path);
-        let above = self.doubted.contains(parent(&e.path));
+    fn names_of(&mut self, e: &Planned, report: &mut Report<'_>) {
+        let path = self.shown(e);
+        let above = self.doubted.contains(&e.above);
         let evidence = self.img.evidence((e.inum, &e.inode));
         // a file's inode can say that it is a directory: an empty one then
         let file = || evidence.of_the_inode() && self.img.readdir(e.inum, &e.inode).0.is_empty();
@@ -612,7 +604,7 @@ impl<'a> Export<'a> {
                 return;
             }
         }
-        self.doubted.insert(e.path.clone());
+        self.doubted.insert(e.nth);
     }
 
     /// For what there is against a file.
@@ -624,10 +616,10 @@ impl<'a> Export<'a> {
     }
 
     /// Whether something but its reads is against @e; what to @lost.
-    fn suspect(&self, e: &Entry, lost: &mut Lost) -> Option<Verdict> {
+    fn suspect(&self, e: &Planned, lost: &mut Lost) -> Option<Verdict> {
         let file = self.img.evidence((e.inum, &e.inode));
         lost.evidence = file.and(e.entry.clone());
-        if self.doubted.contains(parent(&e.path)) {
+        if self.doubted.contains(&e.above) {
             lost.evidence.index.get_or_insert("names".into());
         }
         lost.verdict()
@@ -636,7 +628,7 @@ impl<'a> Export<'a> {
     /// The file @e. It has a name that says it is a part until it is whole, and keeps
     /// that if bcm is killed, or if something is missing and what there is was asked
     /// for. Otherwise nothing is left of it. Gives what was found of a whole one.
-    fn file(&mut self, e: &'a Entry, report: &mut Report<'_>) -> Done<'a, Evidence> {
+    fn file(&mut self, e: &'a Planned, report: &mut Report<'_>) -> Done<'a, Evidence> {
         if !self.how.good() {
             if !self.to_rescue(e) {
                 return Err(Failed::LeftOut);
@@ -646,24 +638,24 @@ impl<'a> Export<'a> {
                 let why = past_limit(size, self.room, self.how.max_output);
                 return Err(Failed::TooLarge(why));
             }
-            self.need(parent(&e.path))?;
+            self.need(e.above)?;
         }
-        let to = self.spot(&e.path).map_err(Failed::Host)?;
+        let to = self.spot(e).map_err(Failed::Host)?;
         let part = self.part_file(e, &to)?;
         self.in_pieces(e, &to, part, report)
     }
 
     /// @f, all of it written, is what is made of @e.
-    fn file_made(&mut self, e: &'a Entry, f: &File, report: &mut Report<'_>) {
+    fn file_made(&mut self, e: &'a Planned, f: &File, report: &mut Report<'_>) {
         if let Ok(id) = id_of(f) {
-            self.ours.insert(id, &e.path);
+            self.ours.insert(id, e.nth);
         }
         self.attributes(e, f, report);
     }
 
     /// Whether @e is not known to be good. Read only if nothing else says so, and
     /// only where it has data: its size may be any.
-    fn to_rescue(&self, e: &Entry) -> bool {
+    fn to_rescue(&self, e: &Planned) -> bool {
         let suspect = || self.suspect(e, &mut self.lost()).is_some();
         let (file, size) = ((e.inum, &e.inode), e.inode.bi_size);
         let unreadable = || {
@@ -684,7 +676,7 @@ impl<'a> Export<'a> {
     /// The file @e to @part, which gets the name @to if nothing is missing.
     fn in_pieces(
         &mut self,
-        e: &'a Entry,
+        e: &'a Planned,
         to: &Spot,
         Part { place, out, tagged }: Part,
         report: &mut Report<'_>,
@@ -745,7 +737,13 @@ impl<'a> Export<'a> {
 
     /// @e to @out, up to the first place that cannot be read, or with @rescue
     /// all that can be; what is wrong with it to @lost.
-    fn copy(&self, e: &Entry, rescue: bool, lost: &mut Lost, out: &mut dyn Out) -> io::Result<()> {
+    fn copy(
+        &self,
+        e: &Planned,
+        rescue: bool,
+        lost: &mut Lost,
+        out: &mut dyn Out,
+    ) -> io::Result<()> {
         let file = (e.inum, &e.inode);
         let mut stepped = Stepped::default();
         for range in pieces(e.inode.bi_size, self.img.piece()) {
@@ -771,7 +769,7 @@ impl<'a> Export<'a> {
 
     /// The mode and the time of @e, which @made is. Without them it is whole all the
     /// same: it is said.
-    fn attributes(&self, e: &Entry, made: impl AsFd, report: &mut Report<'_>) {
+    fn attributes(&self, e: &Planned, made: impl AsFd, report: &mut Report<'_>) {
         if let Err(why) = set_mode(&made, mode(&e.inode)) {
             self.no_attribute(e, "mode", &why, report);
         }
@@ -780,22 +778,22 @@ impl<'a> Export<'a> {
         }
     }
 
-    fn no_attribute(&self, e: &Entry, what: &str, why: &io::Error, report: &mut Report<'_>) {
+    fn no_attribute(&self, e: &Planned, what: &str, why: &io::Error, report: &mut Report<'_>) {
         report.unwritten(
-            &below(self.at, &e.path),
+            &self.shown(e),
             format_args!("exported, but its {what} could not be set: {why}"),
         );
     }
 
     /// The names beside @to for what is saved of @e, but for those that an entry
     /// of the image has.
-    fn places(&self, e: &Entry, to: &Spot, verdict: Verdict) -> impl Iterator<Item = Place> {
+    fn places(&self, e: &Planned, to: &Spot, verdict: Verdict) -> impl Iterator<Item = Place> {
         // what is not UTF-8 is given as list prints it: a Mac takes no other
         let name = match std::str::from_utf8(&to.name) {
             Ok(name) => name.to_owned(),
             Err(_) => escape(&to.name),
         };
-        let above = parent(&e.path);
+        let names = self.names_in(e.above);
         (1..=MAX_FREE_NAMES).filter_map(move |n| {
             let this = saved_name(&name, verdict, n);
             let shown = host_shown(Path::new(&this));
@@ -806,35 +804,39 @@ impl<'a> Export<'a> {
                     format!("{shown} ({first} is taken)")
                 }
             };
-            let spot = self.beside(above, to, this)?;
+            let spot = beside(&names, to, this)?;
             Some(Place { spot, told })
         })
     }
 
     /// The names beside @to for a part of @e where the target takes no longer ones.
-    fn short_places(&self, e: &Entry, to: &Spot) -> impl Iterator<Item = Place> {
-        let above = parent(&e.path);
+    fn short_places(&self, e: &Planned, to: &Spot) -> impl Iterator<Item = Place> {
+        let names = self.names_in(e.above);
         (1..=MAX_FREE_NAMES).filter_map(move |n| {
             let told = format!("bcm-{n}.tmp");
-            let spot = self.beside(above, to, told.clone())?;
+            let spot = beside(&names, to, told.clone())?;
             Some(Place { spot, told })
         })
     }
 
-    /// The name @name beside @to, in the directory @above, if no entry of the image
-    /// has it there.
-    fn beside(&self, above: &[u8], to: &Spot, name: String) -> Option<Spot> {
-        let path = join(above, name.as_bytes());
-        (!self.names.contains(&folded(&path))).then(|| Spot {
-            dir: to.dir.clone(),
-            name: name.into_bytes(),
-            path: self.path(&path),
-        })
+    /// The names that the image has in the directory with this number, folded().
+    fn names_in(&self, nth: usize) -> Rc<HashSet<String>> {
+        if let Some((of, names)) = &*self.names.borrow()
+            && *of == nth
+        {
+            return names.clone();
+        }
+        let dir = self.plan.get(nth);
+        // also of a directory that cannot be read to its end: what was found in it
+        let (entries, _) = self.img.readdir(dir.inum, &dir.inode);
+        let names: Rc<HashSet<_>> = Rc::new(entries.iter().map(|e| folded(&e.name)).collect());
+        self.names.replace(Some((nth, names.clone())));
+        names
     }
 
     /// The name of the file @e, all of it written to @part, once it has the one for
     /// @verdict. If that cannot be given it keeps the one it has.
-    fn unverified(&self, e: &Entry, to: &Spot, part: Place, verdict: Verdict) -> String {
+    fn unverified(&self, e: &Planned, to: &Spot, part: Place, verdict: Verdict) -> String {
         if verdict == Verdict::Damaged {
             return part.told;
         }
@@ -851,7 +853,7 @@ impl<'a> Export<'a> {
 
     /// A new file for the parts of @e beside @to, under a name no entry of the
     /// image has. An error if @to is taken, before all of @e is read for nothing.
-    fn part_file(&self, e: &Entry, to: &Spot) -> Done<'a, Part> {
+    fn part_file(&self, e: &Planned, to: &Spot) -> Done<'a, Part> {
         // the good file of an export before does no harm: @to is not made
         if self.how.good() {
             free(self.target, to).map_err(|e| self.refused(to, e))?;
@@ -881,10 +883,11 @@ impl<'a> Export<'a> {
         Err(io::ErrorKind::AlreadyExists.into())
     }
 
-    /// @text in a new file in the target, under a name that none of @entries has,
-    /// those the image has there; a file that is there is left alone. The name.
-    fn write_list(&mut self, entries: &[Listed], text: &str) -> Result<String> {
-        let names: HashSet<_> = entries.iter().map(|e| folded(&e.name)).collect();
+    /// @text in a new file in the target, under a name that the image does not have
+    /// there, also for what is not exported; a file that is there is left alone. The
+    /// name.
+    fn write_list(&mut self, text: &str) -> Result<String> {
+        let names = self.names_in(TOP);
         for n in 1..=MAX_FREE_NAMES {
             let name = match n {
                 1 => "bcm-skipped.txt".into(),
@@ -895,7 +898,7 @@ impl<'a> Export<'a> {
             }
             let path = self.path(name.as_bytes());
             let said = |e| host(host_shown(&path), &e);
-            let spot = self.spot(name.as_bytes()).map_err(said)?;
+            let spot = self.spot_in(b"", name.as_bytes()).map_err(said)?;
             let out = match self.target.create(spot.dir.as_fd(), &spot.name) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 out => out.map_err(said)?,
@@ -917,6 +920,15 @@ impl<'a> Export<'a> {
     }
 }
 
+/// The name @name beside @to, if it is none of @names, those that the image has there.
+fn beside(names: &HashSet<String>, to: &Spot, name: String) -> Option<Spot> {
+    (!names.contains(&folded(name.as_bytes()))).then(|| Spot {
+        dir: to.dir.clone(),
+        path: to.path.with_file_name(&name),
+        name: name.into_bytes(),
+    })
+}
+
 /// Nothing of a file is exported; @say adds to why.
 fn bad<'a>(lost: &Lost, say: impl FnOnce(String) -> String) -> Failed<'a> {
     // only what has a verdict comes here
@@ -935,7 +947,6 @@ mod tests {
     use crate::host::System;
     use crate::test_tree::{AppleLike, Making, PIECE, Scratch, TestTree, disk_with};
     use rustix::io::Errno;
-    use std::cell::RefCell;
     use std::os::fd::BorrowedFd;
     use std::os::unix::fs::{MetadataExt, symlink};
     use std::time::{Duration, UNIX_EPOCH};
@@ -1237,6 +1248,29 @@ mod tests {
             );
             assert!(said.contains(&line), "{said}");
         }
+    }
+
+    #[test]
+    fn a_tree_that_takes_too_much_memory_writes_nothing() {
+        let tree = || {
+            let mut img = TestTree::new();
+            for n in 0..50 {
+                img = img.file(&format!("f{n:02}"), b"1");
+            }
+            img
+        };
+        let to = Scratch::new("memory");
+        let (code, said) = exported(&tree().memory(10_000), &to);
+        assert_eq!(code, 8, "{said}");
+        assert!(said.starts_with("bcm: /: more files and folders than bcm holds in memory"));
+        assert!(
+            said.contains("one at a time; nothing was written"),
+            "{said}"
+        );
+        assert!(!to.0.exists());
+
+        let (code, said) = exported(&tree().memory(1 << 20), &to);
+        assert_eq!((code, to.holds().len()), (0, 50), "{said}");
     }
 
     #[test]
