@@ -64,6 +64,24 @@ fn no_source_may_get_an_old_inode() {
     none_mentions(&OLD_INODE);
 }
 
+/// The two options without which fs/ writes to an image it opens.
+#[test]
+fn every_image_is_opened_without_changes() {
+    let engine = include_str!("../src/engine.rs");
+    let (_, options) = engine.split_once("\nfn read_only_opts() ").unwrap();
+    let (options, _) = options.split_once("\n}\n").unwrap();
+    let set: Vec<_> = options.lines().map(str::trim).collect();
+    for option in ["o.set_nochanges(true);", "o.set_read_only(true);"] {
+        assert!(set.contains(&option), "{option}");
+    }
+    // and no other options are ever made
+    let made: usize = SOURCES
+        .iter()
+        .map(|(_, text)| text.matches("OptsGiven::default()").count())
+        .sum();
+    assert_eq!(made, 1);
+}
+
 /// Every source file is one SOURCES checks; read from the tree, so only where
 /// the tree is the host's.
 #[cfg(not(windows))]
