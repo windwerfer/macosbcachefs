@@ -56,3 +56,5 @@ One short entry per finished piece of work, append-only, oldest first.
   is no "not found", an export that could read nothing has last words, `list` names what it cannot verify, and `export` a folder
   with a wrong entry below a doubted one ([choices](choices.md), [G37](../gaps.md)). `hostile.py` follows. Only the tests of the
   image check ran; the reader is not compiled yet.
+- 2026-12-25, goals 1 and 2: the fixes for damaged images and the RCU's own tests passed on macOS 15 Intel and 26 Apple Silicon
+  ([works](../works.md)); goal 1's gates are met.
