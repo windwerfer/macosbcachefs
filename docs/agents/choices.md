@@ -2,6 +2,11 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: The test images are made in CI's Linux engine job, which has the engine built already, and the Macs check them
+  with the `bcm` that `test-macos.sh` built. All rows run on every Mac until a run shows that the time matters.
+- 2026-12-25: What a Mac's volume does is written down by hand and tried, not found out and accepted: a wrong guess fails.
+- 2026-12-25: `bcm version` gets its commit from the build scripts (`name_commit` in `scripts/lib.sh`). There is no
+  `build.rs` that asks git: a build by hand says "commit unknown", which is true enough.
 - 2026-12-25: A folder whose own inode lies in a damaged node gets its mode and time all the same, and is named as not
   verified: leaving them out would also lose those of many sound folders.
 - 2026-12-25: An entry and its inode that disagree on the kind are damage like a wrong entry, by the rule of the engine's

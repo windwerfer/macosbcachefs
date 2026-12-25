@@ -15,10 +15,13 @@ Push a new `test/` branch before the same commits go to a `cloud/` branch: a new
 already counts as one that changes no file, and nothing starts (seen 2026-12-24).
 
 - the quick checks (`scripts/check-all.sh`);
-- the engine on Linux with upstream's tests (`scripts/build-linux.sh`);
+- the engine on Linux with upstream's tests (`scripts/build-linux.sh`); the same job makes the
+  [test images](../test-images.md) once (`scripts/images/bundle.sh small --export`) and hands them on, kept for a day;
 - the reader's unit tests on Linux, and the reader compiled for both Macs (`scripts/test-reader.sh`);
 - the engine's and the reader's tests on macOS 15 and 26, Apple Silicon and Intel each, linked with Apple's linker
-  (`scripts/test-macos.sh`). These are the only machines with Apple Silicon we have.
+  (`scripts/test-macos.sh`), then the `bcm` built there on the test images (`scripts/images/check.sh BUNDLE --export`). These
+  are the only machines with Apple Silicon we have. They wait for the Linux job. Without images a Mac job fails, but its own
+  tests have run by then.
 
 A macOS test program that takes longer than its limit is stopped. The log then names the test and, where `sample`
 works, shows the stacks of its threads. A failed test is a failed job: record it, do not rerun it until it passes.

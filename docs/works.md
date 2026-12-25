@@ -62,6 +62,7 @@ In the Linux dev container, Python 3.13.5:
 - **`scripts/images/test-check.sh`:** exit 0, 11 tests. A stand-in for `bcm` that tells the truth passes on 13 rows, with
   and without `--export`; each of 41 wrong answers and 17 wrong exports is found and named, and so are a hang, an
   output without end, and bundles that are damaged, incomplete or of another generator.
+  Later the same day 15 tests, exit 0: also a check left out, and each wrong guess about a Mac's volume.
 - **`check.py check-bundle` on the 22 rows of the small bundle:** exit 0, 384 runs, every image unchanged after each. The
   images were made by `winbcachefs`'s `bcachefs` and read by its reader `bcw`, built at our pin 66f0d49, so this shows that
   the check agrees with a right reader, and nothing about `bcm`. That reader's export fails it on the six readable rows

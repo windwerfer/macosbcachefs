@@ -10,6 +10,12 @@ inputs:
   workspace:
     description: The folder with the Cargo.lock that the job builds by
     default: bcachefs-tools
+  packages:
+    description: The files that list the Ubuntu packages to install
+    default: scripts/apt-packages.txt
+  second-target-dir:
+    description: Another such folder, of a job that builds crates/ besides the engine; it is cached too
+    default: ''
 
 runs:
   using: composite
@@ -17,9 +23,12 @@ runs:
     - name: Install packages
       if: runner.os == 'Linux'
       shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
       run: |
         sudo apt-get update
-        xargs -a scripts/apt-packages.txt sudo apt-get install -y --no-install-recommends
+        # shellcheck disable=SC2086 # several files
+        cat $PACKAGES | xargs sudo apt-get install -y --no-install-recommends
     # git am needs a committer; nothing made here leaves the runner.
     - name: Apply the patches on the pinned upstream
       shell: bash
@@ -43,4 +52,8 @@ runs:
     # rust-cache joins the folder to the workspace's path, even an absolute one; more ".." than needed end at /.
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        workspaces: ${{ inputs.workspace }} -> ../../../../../../../../../../var/tmp/macbcachefs/${{ inputs.target-dir }}
+        workspaces: |
+          ${{ inputs.workspace }} -> ../../../../../../../../../../var/tmp/macbcachefs/${{ inputs.target-dir }}
+          ${{ inputs.second-target-dir && format('crates -> ../../../../../../../../../../var/tmp/macbcachefs/{0}', inputs.second-target-dir) || '' }}
+        # The pinned tools of lint.sh, and the libblkid that scripts/images/libblkid.sh builds
+        cache-directories: /var/tmp/macbcachefs/toolchain
