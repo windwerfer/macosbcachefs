@@ -17,12 +17,12 @@ Goals as checkable gates, in order. A goal is met when its gate ran and passed a
   ([G2](docs/gaps.md)).
 
 ## 2. Command-line reader on image files
-- [ ] Show the superblock, list, read one file, export a tree.
+- [x] Show the superblock, list, read one file, export a tree.
 - [ ] On a Mac: every image of the `bcachefs-test-images` profile we use (chosen at the start of this goal) gives the same result as on
   Linux, and the image is unchanged afterwards.
 - [ ] Damaged and future-version images give an error: no panic, no hang.
 - [ ] The same on Apple Silicon, in GitHub's hosted CI, once the repository is public.
-- [ ] A separate code-quality and safety review of goals 1 and 2; its findings are settled.
+- [x] A separate code-quality and safety review of goals 1 and 2; its findings are settled.
 
 ## 3. How to mount: a comparison
 - [ ] Two small experiments, measured and written down: a local read-only NFS server that macOS mounts

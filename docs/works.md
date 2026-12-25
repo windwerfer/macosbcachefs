@@ -3,6 +3,15 @@
 Only what ran, with command, machine and date.
 
 
+## The reader after its review, on real Macs (2026-12-25)
+
+GitHub's computers, `ci.yml` run 51732435204 at 6759e12, **macOS 15.8.3 on Intel and macOS 26.7.3 on Apple Silicon**, debug
+builds, the same on both:
+
+- **`scripts/test-macos.sh`**: exit 0; errno 5, futex 8, engine library 171, `bcm` 170, `read_only` 4, `stderr` 1, `bcm-core` 22.
+- **`scripts/images/check.sh`** with export: exit 0, 22 rows, 409 runs of `bcm`; wrong answers 0, crashes 0, hangs 0, changed
+  images 0.
+
 ## The reader after its review, on Linux (2026-12-25)
 
 A cloud computer, Ubuntu 24.04, 4 processors, at d9d40db:
