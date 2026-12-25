@@ -3,6 +3,16 @@
 Only what ran, with command, machine and date.
 
 
+## The RCU under stress on Apple Silicon (2026-12-25)
+
+GitHub's computer, macOS 26.7.3, arm64, release build, `stress.yml` run 51782408692, the engine as at 947bc8c,
+`scripts/test-macos.sh --stress`:
+
+- **Without the memory fence** the test failed after 1.27 s: "a reader found a retired object". So it can see the mistake.
+- **As it is** it passed, 800 s.
+
+**Not proved:** the RCU's ordinary tests on a Mac.
+
 ## All test images, debug and release build, on Linux (2026-12-25)
 
 A cloud computer, Ubuntu 24.04, 4 processors, at b20c1fa:
