@@ -9,7 +9,7 @@ and bundles. Image files only: no device, mount, loop device or root.
 | Where | Command | What it does |
 |---|---|---|
 | Linux | `scripts/images/bundle.sh small` | builds the engine's `bcachefs`, `bcm` and the generator's fixture; makes the images, packs them, checks `bcm`, records its answers. The bundle is `/var/tmp/macbcachefs/images-small/bundle` |
-| Linux, before a release | `scripts/images/bundle.sh full` | also old versions, lz4, gzip, large folders, many snapshots |
+| Linux, and for each push to `main` | `scripts/images/bundle.sh full` | also old versions, lz4, gzip, large folders, many snapshots |
 | a Mac, or Linux | `scripts/images/check.sh BUNDLE` | builds `bcm` and compares it with the bundle; runs no other bcachefs program. `--row ROW` takes one row |
 | a Mac, or Linux | `scripts/images/check.sh BUNDLE --hostile` | the same `bcm` on damaged copies of the images: [below](#damaged-copies) |
 | Linux | `scripts/images/test-check.sh` | the tests of the check itself, with a stand-in for `bcm` |

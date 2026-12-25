@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Barth <windwerfer@gmail.com>
+Date: Wed, 23 Dec 2026 16:06:59 +0100
+Subject: [PATCH] journal/read: a torn flush doesn't say what isn't needed
+
+Entries are dropped as the journal is read, up to the largest last_seq of
+the flushes found so far, one with a bad checksum included. The newest
+has a bad one after a crash in the middle of its write: newest_flush()
+goes back to the flush before it, but what that one needs, or that one
+itself, was already dropped if the torn one's last_seq is higher. The
+full read that's then tried again drops the same. The mount then failed
+with entries missing, or no journal entries found, though the journal had
+all it needs.
+
+Take last_seq only from an entry with a good checksum. Less is dropped
+while reading, never more: what's before the last_seq of the flush that's
+chosen still is once it's chosen. Of an entry with a good copy and a bad
+one on two devices, the good copy counts, in either order. A journal with
+no bad checksum is read as before; one with no good flush is kept whole.
+
+The test tears the newest flush of an unclean filesystem, and opens it.
+
+Taken from androidbcachefs commit 15cf53a37f69,
+patches/0021-journal-read-a-torn-flush-doesn-t-say-what-isn-t-nee.patch.
+
+Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
+---
+ fs/journal/read.rs |  6 +++++-
+ src/wrappers/fs.rs | 22 ++++++++++++++++++++++
+ 2 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/fs/journal/read.rs b/fs/journal/read.rs
+index 97ff08620ccf734d87c9c3f86918a234c33fc535..b87d7e48527bddbeeb85296663ad1920dee1a286 100644
+--- a/fs/journal/read.rs
++++ b/fs/journal/read.rs
+@@ -379,7 +379,11 @@ impl ReadState<'_> {
+     fn entry_add(&mut self, fs: &Fs, ca: &Dev, entry_ptr: JournalPtr, j: &mut Jset<Unvalidated>)
+         -> Result<(), BchError>
+     {
+-        let mut last_seq = if !j.no_flush() { j.last_seq.get() } else { 0 };
++        /*
++         * A torn flush isn't what we replay up to: the flush before it is, and
++         * that one may need entries that the torn one doesn't.
++         */
++        let mut last_seq = if entry_ptr.csum_good && !j.no_flush() { j.last_seq.get() } else { 0 };
+         let seq = j.seq.get();
+         let read_entire_journal = fs.opts.read_entire_journal.get();
+ 
+diff --git a/src/wrappers/fs.rs b/src/wrappers/fs.rs
+index 2a2c30b4d8f7e1b0094073e6883a4378667547b3..0cee20e3a3880a2b968d5c6d63b8812a2e8ed1a1 100644
+--- a/src/wrappers/fs.rs
++++ b/src/wrappers/fs.rs
+@@ -449,6 +449,28 @@ mod tests {
+         assert!(fs.btree_lost_data(Btree::accounting));
+     }
+ 
++    /// The newest flush half written, by a writer with nothing before it left to
++    /// replay: the flush before it is what's replayed, and still there.
++    #[test]
++    fn journal_newest_flush_torn() {
++        let mut image = unclean_image("torn-flush");
++        let flush = |at: &Range<usize>| !Jset::<Unvalidated>::from_bytes(&image[at.clone()]).unwrap().no_flush();
++        let newest = jsets(&image).into_iter().rfind(flush).unwrap();
++
++        let j = &mut image[newest];
++        let h = Jset::<Unvalidated>::from_bytes_mut(j).unwrap();
++        h.last_seq = h.seq;
++        checksum(j);
++        let half = j.len() / 2;
++        j[half..].fill(0);
++
++        // errors aren't ignored, so that a missing entry fails the open
++        let file = TempFile::new("torn-flush-open");
++        std::fs::write(&file.0, &image).unwrap();
++        let fs = Fs::open(std::slice::from_ref(&file.0), OptsGiven { errors: None, ..preset::READ_OFFLINE }).unwrap();
++        assert!((0..=u8::MAX.into()).all(|b| !fs.btree_lost_data(Btree(b))));
++    }
++
+     /// Of a root whose entry is damaged so that there's no key left, the btree
+     /// lost data: it's not a btree that never had one.
+     #[test]

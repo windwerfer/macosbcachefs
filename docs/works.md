@@ -3,6 +3,40 @@
 Only what ran, with command, machine and date.
 
 
+## The RCU under stress on Apple Silicon (2026-12-25)
+
+GitHub's computer, macOS 26.7.3, arm64, release build, `stress.yml` run 51782408692, the engine as at 947bc8c,
+`scripts/test-macos.sh --stress`:
+
+- **Without the memory fence** the test failed after 1.27 s: "a reader found a retired object". So it can see the mistake.
+- **As it is** it passed, 800 s.
+
+**Not proved:** the RCU's ordinary tests on a Mac.
+
+## All test images, debug and release build, on Linux (2026-12-25)
+
+A cloud computer, Ubuntu 24.04, 4 processors, at b20c1fa:
+
+- **`scripts/images/bundle.sh full --export`**: exit 0 at the first run, 33 rows, 576 runs of `bcm`, no failure; 557 s, 241 s of
+  them for the check. The bundle has 57 MB. `scripts/images/check.sh` on it: exit 0, 210 s.
+- **A release build of `bcm`** on the same bundle: exit 0, the same results, 170 s. It has 8.5 MB, stripped 6.3 MB.
+- `bcm` used at most about 37 MiB (debug) and 24 MiB (release), read every 50 ms.
+
+## Damaged copies in bulk (2026-12-25): 24 of 1536 fail
+
+A cloud computer, Ubuntu 24.04, at aee9a11, all 23 readable rows of the full bundle, `scripts/images/check.sh --hostile` with
+`--wide --seeds 2`: 10556 runs of `bcm`, debug build 1406 s, release build 719 s, **exit 1 both times**, the same 24 variants. No
+hang, no changed image, at most 43 MiB of memory. Right 571, damage said 545, refused 396, failed 24, of four causes:
+
+- **A crash of the engine** in a debug build, `fs/alloc/buckets.rs:1032`, one variant: a first bucket past the last. `patches/0015`,
+  not in that commit, is for this; not run again yet.
+- **18 variants of the old empty images** (the crash is one of them): their superblock has no checksum, so `show-super` shows a
+  changed field as right.
+- **Exit code 5 instead of 6** from `cat`, two variants of `snapshots-deep`: "no such file", though the image is known to be damaged.
+- **A folder's time from another state, not named** by `export`, four variants of `unclean`; a5e1b63, later, names such folders.
+
+One variant of `encrypted-big-dir` was "damage said" in one run and "right" in the other; it could not be repeated.
+
 ## Damaged copies of the test images (2026-12-25)
 
 The Linux dev container, lowest priority, debug build at 08e8274, a bundle made there; `scripts/images/hostile.py` as first
@@ -163,6 +197,17 @@ In the Linux dev container, git 2.56.1, `scripts/import-reader.sh` in a scratch 
 - After `--name bcx` no `bcm` is left in `crates/`, rustfmt has no complaint, and the same merge works.
 
 **Not proved:** that a merged or renamed tree builds.
+
+## The fixes for damaged images (2026-12-25)
+
+In the Linux dev container, pin 66f0d49, `patches/0004` in its new form and `0015` to `0023`, taken from the siblings
+(origin in each patch):
+
+- **They apply:** 23 patches; a second `scripts/apply-patches.sh` says "already applied", and an export changes nothing.
+- **`scripts/build-linux.sh`** (2026-12-25, Rust 1.100.0): exit 0; errno 4, futex 8, engine library 169, `bcachefs` 69 (58
+  without these patches), documentation tests 7 passed. **`scripts/build-macos.sh`**: exit 0, compiled for both Macs.
+
+**Not proved:** these patches on a Mac, and the images of `scripts/images/` with them.
 
 ## The errno table (2026-12-24): built and run since, see above with the engine
 

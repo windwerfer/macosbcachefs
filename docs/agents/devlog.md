@@ -49,3 +49,6 @@ One short entry per finished piece of work, append-only, oldest first.
   ([test images](../test-images.md#damaged-copies)).
 - 2026-12-25, goal 2: with a damaged journal `bcm export` names each folder whose mode and time may be wrong, as it did with a damaged
   node of the inodes. Found by the damaged copies. Not compiled yet.
+- 2026-12-25, goal 1: the RCU stress test passed on Apple Silicon, and fails there without its fence ([works](../works.md)).
+- 2026-12-25, goal 1: nine fixes for damaged images from the sibling ports, `patches/0015` to `0023`, and `0004` in its newer
+  form; built and tested on Linux, not yet run on a Mac ([works](../works.md)).

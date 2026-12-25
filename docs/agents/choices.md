@@ -16,6 +16,8 @@ Engineering choices agents made on their own, dated, newest first, one or two li
   Mac a listing, two exports and some reads. The row's differences are lines of `expected.tsv`, not code.
 - 2026-12-25: A file whose length was being changed counts as damaged after a clean shutdown too: the key says that the change
   is not finished, whatever the superblock says.
+- 2026-12-25: The profile of goal 2 is all of `windi-full` with two more rows, `bundle.sh full`: `main` runs it on four Macs, a test
+  branch `small`. It costs half as much again as `small` ([works](../works.md)) and adds lz4, gzip, large folders and many snapshots.
 - 2026-12-25: A `.DS_Store` that is in the target does not end an export, as any other file does: Finder makes one as soon as the
   folder is opened. It stays, as it can hold the user's own comments, and the image's is named as left out, exit code 7.
 - 2026-12-25: `bcm export --rescue` alone looks for each good file in the target: one whose name the target does not take, or holds

@@ -30,7 +30,7 @@ with the origin recorded; after that the copies are ours and move on their own
 | Part | On macOS | Source |
 |---|---|---|
 | Most modules (alloc, bio, percpu, sched, workqueue, crypto, ...) | `os/linux_user`'s files by `#[path]`: `mod.rs` | winbcachefs patches 0001 and 0002, now ours |
-| Fixes in `fs/` for damaged input | same | winbcachefs patches 0004 and 0005, now ours as 0003 and 0004 |
+| Fixes in `fs/` for damaged input | same | winbcachefs patches 0004 to 0013, now ours as 0003, 0004 and 0015 to 0022; androidbcachefs patch 0021, now ours as 0023 |
 | RCU (upstream uses liburcu) | `urcu.rs`, `urcu_core.rs`: the Windows port's Rust RCU | patch 0008 |
 | What upstream's bindgen makes from C headers | `shim_bindings.rs`, by hand; `os/linux_user/shim/build.rs` copies it | patches 0007, 0008 |
 | lz4, zlib, zstd | `compress.rs`: the Windows port's Rust decompressors; compressing stays a loud stub | patch 0011 |
