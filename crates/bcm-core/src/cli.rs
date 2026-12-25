@@ -42,8 +42,9 @@ leads to it is damaged, so nobody can tell whether it is right; probably it is.
 the same dir; or both at once with --rescue --all. They never get their own
 names: a damaged file is NAME.incomplete, each part at its place, zeroes for what
 could not be read; one that cannot be verified is photo.unverified.jpg. The exit
-code stays 6. bcm repairs nothing: copy a dying disk with ddrescue first, then
-give bcm the copy.
+code stays 6. bcm repairs nothing. Copy a dying disk with ddrescue first, then
+give bcm the copy. Rescue your files before you repair a damaged disk or use it on
+a Linux computer: this can remove the signs of the damage. Repair only a copy.
 The file that export was writing when it was killed is NAME.incomplete too.
 
 Export gives files and directories their permissions and the time of their last

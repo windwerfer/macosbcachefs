@@ -555,8 +555,12 @@ impl Damage {
     }
 }
 
-const REPAIR: &str = "Keep the original image unchanged; to repair it, run `bcachefs fsck` \
-                      on a copy, on Linux.";
+/// What to do about damage, for somebody who is no programmer.
+const ADVICE: &str = "Rescue your files first: `bcm export` copies the good ones, `bcm export \
+                      --rescue` what can be saved of the others. Do not repair the disk before \
+                      that, or use it on a Linux computer: this can remove the signs of the \
+                      damage, and then nobody can tell which files are wrong. Keep the damaged \
+                      original as it is, and repair only a copy.";
 
 /// Two lines, so that with a command's own error it is three: what happened;
 /// what to do, and what an expert asks for.
@@ -574,14 +578,14 @@ impl fmt::Display for Damage {
             Cause::Marked => write!(
                 f,
                 "the image is marked as having lost data earlier: {MAY} The mark {STAYS}\n\
-                 bcm: {REPAIR}"
+                 bcm: {ADVICE}"
             )?,
             Cause::Damaged { marked } => {
                 write!(f, "the image is damaged: {MAY}")?;
                 if marked {
                     write!(f, " Its mark of data lost earlier {STAYS}")?;
                 }
-                write!(f, "\nbcm: {REPAIR}")?;
+                write!(f, "\nbcm: {ADVICE}")?;
             }
         }
         if self.found.any() {
@@ -815,10 +819,15 @@ mod tests {
             assert!(lines[1].ends_with(" (Damaged: btrees: inodes)"));
             lines
         };
-        let fsck = "`bcachefs fsck` on a copy, on Linux";
+        let advised = |line: &str| {
+            let at = |words: &str| line.find(words).unwrap();
+            assert!(line.starts_with("bcm: Rescue your files first: "));
+            assert!(at("`bcm export --rescue`") < at("Do not repair the disk before that"));
+            assert!(at("remove the signs of the damage") < at("repair only a copy."));
+        };
         let damaged = said(Cause::Damaged { marked: false });
         assert!(damaged[0].starts_with("the image is damaged: "));
-        assert!(damaged[1].contains("original image unchanged") && damaged[1].contains(fsck));
+        advised(&damaged[1]);
         assert!(!damaged[0].contains("mark"));
 
         let both = said(Cause::Damaged { marked: true });
@@ -828,11 +837,12 @@ mod tests {
         let marked = said(Cause::Marked);
         assert!(marked[0].contains("lost data earlier"));
         assert!(marked[0].ends_with("The mark stays until a repair."));
-        assert!(marked[1].contains(fsck));
+        advised(&marked[1]);
 
         let missing = said(Cause::DeviceMissing(1, 2));
         assert!(missing[0].contains("device of this filesystem is missing (1 of 2 found)"));
         assert!(missing[1].contains("all its image files"));
         assert!(!missing.concat().contains("the image is damaged"));
+        assert!(!missing.concat().contains("repair"));
     }
 }
