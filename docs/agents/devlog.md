@@ -64,3 +64,6 @@ One short entry per finished piece of work, append-only, oldest first.
 - 2026-12-25, goal 2: `bcm` says when a disk was not removed safely and when it was last plugged in, and ends with 6 if
   that is more than one flush back ([choices](choices.md), [pitfalls](../pitfalls.md), [G28](../gaps.md)); `hostile.py` checks
   it against the journal of the undamaged image. Only the tests of the image check ran; this state of `bcm` is not compiled yet.
+- 2026-12-25, goal 2: the points of a review of how `bcm` tells what a journal lost: it looks at every bucket, a failed read is no
+  silence, entries lost before the last use do not count, and missing numbers alone are the note ([choices](choices.md),
+  [pitfalls](../pitfalls.md), [G28, G52, G53](../gaps.md)). Only rustfmt ran on it; it is not compiled yet.

@@ -2,18 +2,27 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
-- 2026-12-25: After an open that replayed a journal, `bcm` reads the bucket of the newest entry and the next one again, to find a
-  flush that `fs/` did not see. An entry whose checksum is right once its magic is put back counts, and one with a wrong checksum
-  in the place of the next one. Other bits are not tried: what is left is in [G28](../gaps.md).
+- 2026-12-25: After an open that replayed a journal, `bcm` reads the first block of every bucket of the journal, one after another,
+  and whole only those that can hold something newer than what was replayed: a search by halves, as `fs/` has it, is what a
+  damaged bucket misleads. More than 1,048,576 buckets on one disk are not looked at, and the answer is exit code 6.
+- 2026-12-25: A bucket that cannot be read again is exit code 6 after a replay, as nobody can tell what was in it, and the search ends
+  there: each further error can take a dying disk many seconds. On a disk marked clean it is the note alone: the state that is
+  read is whole.
+- 2026-12-25: An entry whose checksum is right once its magic is put back counts as a flush, and so does one with a wrong checksum
+  where the next one should be, whatever its number: alone it is the note, with another lost flush exit code 6. Other bits are
+  not tried ([G28](../gaps.md)).
 - 2026-12-25: A journal that was not shut down cleanly gives a note and exit code 0 if `fs/` went back by one flush at most, and
-  exit code 6 if it was more or cannot be told: the owner wants a disk that was only not removed safely to be no error. One missing
-  number is at most one flush; a whole flush that was not read is damage, as it was written only after all before it. The
-  note gives the time of the last mount, of several disks the oldest: a computer writes what was saved much later, so no time
-  before the end is sure. No time if it is before 2015, in the future or later than the newest journal entry, by the clock
-  that wrote both. The files keep their own names.
+  exit code 6 if it was more or cannot be told: the owner wants a disk that was only not removed safely to be no error. Missing
+  numbers alone, however many, are the note, as the Windows project does it: most were never flushed. A whole flush that was not
+  read is damage, as it was written only after all before it. The note gives the time of the last mount, of several disks the
+  oldest, and none if they lie more than a minute apart: a computer writes what was saved much later, so no time before the end
+  is sure. No time if it is before 2015, in the future or later than the newest journal entry, by the clock that wrote both. The
+  files keep their own names.
 - 2026-12-25: The superblock says "clean" for some seconds after a mount, and `fs/` then does not read the journal. `bcm` looks in
-  the last journal bucket and the next one for an entry newer than the mark, and gives the same note. It does not compare the
-  time with that entry's: nothing has checked the entry.
+  the last journal bucket and the next one for an entry newer than the mark, and gives the same note. The entry must be whole and
+  not older than the last mount: an older one was lost in an earlier use ([G53](../gaps.md)).
+- 2026-12-25: The checksums of one bucket are calculated over twice its size at most: each block of a hostile one can begin an entry
+  that claims all the rest. A flush left over then counts as one that cannot be told; entries that were never flushed do not.
 - 2026-12-25: "Not a directory" and "not a regular file" are exit code 6, not 2, if nobody can verify the very inode that says so,
   as `list` asks. Damage elsewhere in the image leaves them 2: `cat` of a folder is a mistake, whatever data is lost.
 - 2026-12-25: The superblocks are read again once for an open, and what is needed of them is kept: a layout can claim 61 copies of

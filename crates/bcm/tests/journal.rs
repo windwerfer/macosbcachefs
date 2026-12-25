@@ -74,6 +74,14 @@ const MAGIC: usize = 16;
 const SEQ: usize = 24;
 const HEADER: usize = 56;
 
+/// In the superblock, in bytes: where its checksum begins to count, its flags with the bit of
+/// a clean shutdown, the journal's number at that, and the run of the journal's buckets.
+const SUMMED: usize = 16;
+const FLAGS: usize = 144;
+const CLEAN: u8 = 1 << 1;
+const CLEAN_SEQ: usize = 1232;
+const RUN: usize = 7496;
+
 /// The internal UUID's place in the superblock, and what makes the magic of its first half
 /// (fs/sb/io.rs).
 const UUID: usize = 40;
@@ -141,6 +149,15 @@ fn unflushed(damage: impl FnOnce(&mut [u8])) -> Vec<u8> {
     e
 }
 
+/// The flush @seq that makes d0, written at @time, in seconds.
+fn written(seq: u64, time: u64) -> Vec<u8> {
+    let mut keys = unpacked(NEWER_KEYS, NEWER_KEYS_LENGTH);
+    // an entry of one word, of the type datetime (JsetEntryType)
+    keys.extend([1, 0, 0, 0, 12, 0, 0, 0]);
+    keys.extend(time.to_le_bytes());
+    entry(seq, true, &keys)
+}
+
 fn whole(_: &mut [u8]) {}
 
 /// One bit of its keys is wrong.
@@ -154,10 +171,22 @@ fn without_magic(e: &mut [u8]) {
 
 /// An image with the first flush, and @entries at their places in the journal.
 fn image(name: &str, entries: &[(u64, Vec<u8>)]) -> Result<Image> {
+    image_with(name, |_| {}, entries)
+}
+
+/// The same with @change done to its superblock.
+fn image_with(
+    name: &str,
+    change: impl FnOnce(&mut [u8]),
+    entries: &[(u64, Vec<u8>)],
+) -> Result<Image> {
     let image = Image::named(&format!("journal-{name}"));
     let file = std::fs::File::create(&image.0)?;
     file.set_len(SIZE)?;
-    let superblock = unpacked(SUPERBLOCK, SUPERBLOCK_LENGTH);
+    let mut superblock = unpacked(SUPERBLOCK, SUPERBLOCK_LENGTH);
+    change(&mut superblock);
+    let sum = crc32c(&superblock[SUMMED..]);
+    superblock[..4].copy_from_slice(&sum.to_le_bytes());
     file.write_all_at(&superblock, SUPERBLOCK_AT)?;
     let first = entry(FIRST, true, &unpacked(KEYS, KEYS_LENGTH));
     file.write_all_at(&first, JOURNAL_AT)?;
@@ -181,7 +210,11 @@ const MOUNTED: u64 = 1_798_181_686;
 
 /// The state that is read of the image with @entries after the first flush.
 fn assert_state(name: &str, entries: &[(u64, Vec<u8>)], newest: bool, code: i32) -> Result<()> {
-    let (names, got, said) = listed(&image(name, entries)?)?;
+    assert_listed(name, &image(name, entries)?, newest, code)
+}
+
+fn assert_listed(name: &str, image: &Image, newest: bool, code: i32) -> Result<()> {
+    let (names, got, said) = listed(image)?;
     let want: &[_] = if newest {
         &["d0", "lost+found"]
     } else {
@@ -237,6 +270,10 @@ fn one_flush_back_is_a_note() {
             "header",
             vec![(SECOND_AT, newest(destroyed)), (BUCKET, unflushed(whole))],
         ),
+        // two numbers are missing
+        ("missing", vec![(BUCKET, entry(FIRST + 3, false, &[]))]),
+        // as an old header before new data
+        ("lowered", vec![(SECOND_AT, newest(lowered))]),
     ] {
         assert_state(name, &entries, false, 0).unwrap();
     }
@@ -246,35 +283,101 @@ fn destroyed(e: &mut [u8]) {
     e[..HEADER].fill(0xff);
 }
 
+/// Its number is that of an entry long gone.
+fn lowered(e: &mut [u8]) {
+    e[SEQ] ^= 8;
+}
+
+/// A second flush after the first one, with @damage done to it.
+fn later(damage: impl FnOnce(&mut [u8])) -> Vec<u8> {
+    let mut e = entry(FIRST + 2, true, &unpacked(NEWER_KEYS, NEWER_KEYS_LENGTH));
+    damage(&mut e);
+    e
+}
+
 #[test]
 fn r1_further_back_or_nobody_knows_how_far_is_an_error() {
-    let lowered = |e: &mut [u8]| e[SEQ] ^= 8;
-    let later = |seq, damage: fn(&mut [u8])| {
-        let mut e = entry(seq, true, &unpacked(NEWER_KEYS, NEWER_KEYS_LENGTH));
-        damage(&mut e);
-        e
-    };
     for (name, entries) in [
         (
             "two",
             vec![
                 (SECOND_AT, newest(without_magic)),
-                (THIRD_AT, later(FIRST + 2, flipped)),
+                (THIRD_AT, later(flipped)),
             ],
+        ),
+        (
+            "two-lowered",
+            vec![(SECOND_AT, newest(lowered)), (THIRD_AT, later(flipped))],
         ),
         // a whole one behind damage
         (
             "behind",
-            vec![
-                (SECOND_AT, newest(destroyed)),
-                (THIRD_AT, later(FIRST + 2, whole)),
-            ],
+            vec![(SECOND_AT, newest(destroyed)), (THIRD_AT, later(whole))],
         ),
-        // two numbers are missing
-        ("missing", vec![(BUCKET, entry(FIRST + 3, false, &[]))]),
-        ("lowered", vec![(SECOND_AT, newest(lowered))]),
     ] {
         assert_state(name, &entries, false, 6).unwrap();
+    }
+}
+
+/// `fs/` looks for the newest of more than 32 buckets by halves, and one without a header
+/// sends it the wrong way.
+#[test]
+fn whole_buckets_behind_a_blank_one_are_no_silent_loss() {
+    let ring = |sb: &mut [u8]| {
+        sb[RUN..RUN + 8].copy_from_slice(&(JOURNAL_AT / BUCKET).to_le_bytes());
+        sb[RUN + 8..RUN + 16].copy_from_slice(&64_u64.to_le_bytes());
+    };
+    for (last, blank, code) in [
+        (40, None, 0),
+        (40, Some(40), 0),
+        (41, Some(40), 6),
+        (45, Some(44), 6),
+        (50, Some(48), 6),
+    ] {
+        let entries: Vec<_> = (1..=last)
+            .filter(|&b| Some(b) != blank)
+            .map(|b| {
+                let e = match b == last {
+                    true => written(FIRST + b, MOUNTED),
+                    false => entry(FIRST + b, true, &[]),
+                };
+                (b * BUCKET, e)
+            })
+            .collect();
+        let name = format!("ring-{last}-{blank:?}");
+        let made = image_with(&name, ring, &entries).unwrap();
+        assert_listed(&name, &made, blank.is_none(), code).unwrap();
+    }
+}
+
+/// The disk is marked clean as of the first flush. Its btrees are not there, only in the
+/// journal, so it is damaged, but the note comes all the same.
+#[test]
+fn a_disk_used_after_it_was_marked_clean_is_noticed() {
+    let clean = |sb: &mut [u8]| {
+        sb[FLAGS] |= CLEAN;
+        sb[CLEAN_SEQ..CLEAN_SEQ + 8].copy_from_slice(&FIRST.to_le_bytes());
+    };
+    let mut torn = written(FIRST + 1, MOUNTED + 1);
+    flipped(&mut torn);
+    for (name, entries, noted) in [
+        ("clean", vec![], false),
+        (
+            "clean-used",
+            vec![(SECOND_AT, written(FIRST + 1, MOUNTED + 1))],
+            true,
+        ),
+        // the disk was mounted again since, and shut down
+        (
+            "clean-left",
+            vec![(SECOND_AT, written(FIRST + 1, MOUNTED - 1))],
+            false,
+        ),
+        ("clean-torn", vec![(SECOND_AT, torn)], false),
+    ] {
+        let (_, code, said) = listed(&image_with(name, clean, &entries).unwrap()).unwrap();
+        assert_eq!(code, Some(6), "{name}: {said}");
+        assert_eq!(said.contains(NOTE.trim_end()), noted, "{name}: {said}");
     }
 }
 
@@ -309,8 +412,7 @@ fn each_command_says_that_the_state_is_older() {
 
     let entries = [
         (SECOND_AT, newest(without_magic)),
-        (THIRD_AT, unflushed(whole)),
-        (BUCKET, entry(FIRST + 4, false, &[])),
+        (THIRD_AT, later(flipped)),
     ];
     let made = image("error", &entries).unwrap();
     let last = format!("bcm: Export finished, but {OLDER}: newer files or changes");
@@ -321,12 +423,8 @@ fn each_command_says_that_the_state_is_older() {
 fn the_time_of_the_last_mount_is_said_unless_the_journal_is_older() {
     let time = "Everything that was on it at 06:54 UTC";
     let vague = "The last changes may be lost; what was saved before them is not affected.";
-    for (name, written, text) in [("time", MOUNTED, time), ("older", MOUNTED - 1, vague)] {
-        let mut keys = unpacked(NEWER_KEYS, NEWER_KEYS_LENGTH);
-        // an entry of one word, of the type datetime (JsetEntryType)
-        keys.extend([1, 0, 0, 0, 12, 0, 0, 0]);
-        keys.extend(written.to_le_bytes());
-        let made = image(name, &[(SECOND_AT, entry(FIRST + 1, true, &keys))]).unwrap();
+    for (name, time_of, text) in [("time", MOUNTED, time), ("older", MOUNTED - 1, vague)] {
+        let made = image(name, &[(SECOND_AT, written(FIRST + 1, time_of))]).unwrap();
         let (names, code, said) = listed(&made).unwrap();
         assert_eq!(names, ["d0", "lost+found"], "{said}");
         assert_eq!(code, Some(0), "{said}");
