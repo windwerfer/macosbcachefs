@@ -2,6 +2,22 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: The first mount experiment is NFS version 3, not 4: its calls stand alone and are few, while 4 needs a state of open files
+  and locks. For its locks macOS can be told to keep them itself (`locallocks`).
+- 2026-12-25: It listens on a local socket only, never on TCP ([why](../architecture.md)). Apple's man page does not name that way, so
+  `scripts/mount-trial.sh` has to prove it on each macOS.
+- 2026-12-25: The server is our own code over std: a few procedures, answered one after the other, as the engine has one thread. The
+  crate looked at, `nfsserve` (BSD-3-Clause), brings tokio and other crates. Others were not compared closely.
+- 2026-12-25: It is a command of `bcm`, not a crate of its own: the rules for damage, the tree and its tests are private to that
+  crate. The part that needs no filesystem is in `bcm-core`, as for the other commands.
+- 2026-12-25: A mount trusts no more than `cat` does: a damaged file, or one that cannot be verified, fails when it is opened and at each
+  read, and the end of a folder that may have more is an I/O error. A name that may lead to the wrong file is listed and leads nowhere.
+- 2026-12-25: Files in the mount belong to its user, with the image's mode bits but no setuid, setgid or sticky; reading is allowed
+  whatever the bits say, as this user can read the image anyway.
+- 2026-12-25: Mount options: `soft` and `deadtimeout=60`, so that a server that is gone gives an error and not a hang; `actimeo=3600`, as
+  the image does not change; `rsize=1048576`, to be measured against the default. Not `nobrowse`: the image is to be seen in Finder.
+- 2026-12-25: `bcm mount` blocks SIGINT, SIGTERM and SIGHUP in all threads and waits for them in one, also for `bcm`'s stderr
+  thread: a thread that does not block them would let the first Ctrl-C end the process and leave a mount without a server.
 - 2026-12-25: The profile of goal 2 is all of `windi-full` with two more rows, `bundle.sh full`: `main` runs it on four Macs, a test
   branch `small`. It costs half as much again as `small` ([works](../works.md)) and adds lz4, gzip, large folders and many snapshots.
 - 2026-12-25: A `.DS_Store` that is in the target does not end an export, as any other file does: Finder makes one as soon as the

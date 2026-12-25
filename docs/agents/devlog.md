@@ -41,3 +41,5 @@ One short entry per finished piece of work, append-only, oldest first.
   advice to rescue before a repair ([choices](choices.md), [G21 to G25](../gaps.md)). Not compiled or run yet.
 - 2026-12-25, goal 2: the reader after its review ran on Linux and on macOS 15 Intel and 26 Apple Silicon, tests and images
   ([works](../works.md)); goal 2 goes to `main`. Open in its gates: the profile, flipped bits, a release build.
+- 2026-12-25, goal 3, first experiment: `bcm mount`, a read-only NFS server on a local socket for macOS's own client, with tests of the
+  protocol, `scripts/mount-trial.sh` and its workflow ([choices](choices.md), [G30 to G36](../gaps.md)). Not compiled or run yet.

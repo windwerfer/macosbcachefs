@@ -418,6 +418,37 @@ class Test(unittest.TestCase):
         with mock.patch.object(check.manifest, "manifest", return_value={b"l": entry}):
             self.assertEqual(check.exported(self.dir)[0][b"l"]["perm"], 0o777)
 
+    def test_a_mounted_tree(self):
+        """The generator's tree stands in for the mount."""
+        row, d = "v1.40-plain", os.path.join(self.dir, "mounted")
+        os.makedirs(d)
+        tree, _ = rows.generate(row, d)
+        with open(os.path.join(self.state, row + ".json"), encoding="utf-8") as f:
+            text = json.load(f)["listing"]
+        text = "".join(line for line in text.splitlines(True) if not line.endswith(" lost+found\n"))
+
+        def ask(*args):
+            stdin = types.SimpleNamespace(buffer=io.BytesIO(text.encode()))
+            with mock.patch.object(check.sys, "stdin", stdin):
+                return run("mounted", self.bundle, row, tree, *args)
+
+        for args in ((), ("--copy",)):
+            self.assertEqual(ask(*args)[0], 0, ask(*args)[1])
+        os.chmod(os.path.join(tree, "modes/readonly"), 0o644)
+        self.assert_fails("v1.40-plain: modes/readonly: perm bcm 0444, folder 0644", ask())
+        self.assertEqual(ask("--copy")[0], 0)
+        self.write(os.path.join(tree, "modes/readonly"), "rw\n", 0o444)
+        self.assert_fails("modes/readonly: sha256 bcm", ask("--copy"))
+        real = check.file_sha
+
+        def sha(path):
+            if path.endswith(b"readonly"):
+                raise OSError(check.errno.EIO, "damaged")
+            return real(path)
+
+        with mock.patch.object(check, "file_sha", sha):
+            self.assert_fails("modes/readonly: EIO, not readable", ask())
+
     def test_output_has_a_limit(self):
         self.lie({"command": "subvolumes", "out": [r"\Z", "x" * 4096]})
         with mock.patch.object(check, "MAX_FILE", 1024):
