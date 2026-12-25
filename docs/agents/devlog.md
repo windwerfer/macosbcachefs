@@ -44,3 +44,5 @@ One short entry per finished piece of work, append-only, oldest first.
 - 2026-12-25, goal 1: the RCU stress test passed on Apple Silicon, and fails there without its fence ([works](../works.md)).
 - 2026-12-25, goal 1: nine fixes for damaged images from the sibling ports, `patches/0015` to `0023`, and `0004` in its newer
   form; built and tested on Linux, not yet run on a Mac ([works](../works.md)).
+- 2026-12-25, goals 1 and 2: the fixes for damaged images and the RCU's own tests passed on macOS 15 Intel and 26 Apple Silicon
+  ([works](../works.md)); goal 1's gates are met.

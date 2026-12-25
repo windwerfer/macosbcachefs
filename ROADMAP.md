@@ -11,9 +11,9 @@ Goals as checkable gates, in order. A goal is met when its gate ran and passed a
   every check.
 
 ## 1. The engine builds for macOS
-- [ ] `os/macos_user` as a clean patch series. `cargo build` of `bcachefs-kernel` passes for
+- [x] `os/macos_user` as a clean patch series. `cargo build` of `bcachefs-kernel` passes for
   `aarch64-apple-darwin` and `x86_64-apple-darwin`, and the Linux build still passes.
-- [ ] Every macOS error number reaches the engine as the right Linux errno, with tests
+- [x] Every macOS error number reaches the engine as the right Linux errno, with tests
   ([G2](docs/gaps.md)).
 
 ## 2. Command-line reader on image files

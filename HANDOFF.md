@@ -3,28 +3,25 @@
 Current state only, at most 60 lines. History is in the [devlog](docs/agents/devlog.md).
 
 ## State
-- `main` on GitHub is b20c1fa: goals 0 and 1, and the reader `bcm` of goal 2. `ci.yml` run 51735336081 passed on four kinds of Mac,
-  `quality.yml` too; SonarCloud's gate is red for points in test scripts, which `hostile-images` settles.
-- `goal2` (2d6b72c, ahead of `main`): the RCU's own tests in the Mac's build, a guard for that, `test-macos.sh --stress`, all test
-  images for `main`. Compiled for both Macs, not run on one.
-- `hostile-images` (a5e1b63, holds `damaged-images`, and `goal2` but for its last commit): the images with chosen damage (27 rows
-  passed), `check.sh --hostile` for random damage, the points of SonarCloud. Needs the generator's commit on GitHub.
-- `nfs-trial` (db0147e, on `goal2`): the first experiment of goal 3, `bcm mount` over NFS. Never compiled.
-- `rcu-both`, not for `main`: the stress test on one Apple Silicon Mac, first without a fence. It is pushed as `stress/rcu-both`; the
-  runs before it found no free computer.
-- What a worker compiles runs on the cloud computer: push its branch as `cloud/NAME` (a `test/` branch first), give the job.
+- `main`: goal 1 is met; the reader `bcm` of goal 2 with the siblings' fixes for damaged images (`patches/0015` to `0023`), which
+  passed on two kinds of Mac. A push of it to GitHub runs all test images on four.
+- `bcachefs-test-images` is public at 9b1699b with the rows of damaged images; `hostile-images` pins it.
+- `hostile-images`: the damaged images, `check.sh --hostile` for random damage, the points of SonarCloud. The bulk run failed on 24 of
+  1536 copies (its `docs/works.md`); the engine's fixes cured 5, a worker settles the other causes. Cloud job 17 checks b825f81.
+- `nfs-trial`: `bcm mount` over NFS **works on macOS 15.8.3 Intel** (`mount-trial.yml` run 51811210557): seven trees, six right; ends
+  cleanly; writes and another user refused. A worker settles link targets over 1023 bytes, which macOS cuts without an error, the test of
+  the socket, and looks at the speed of small files.
+- `fskit-trial` (36d96d3, not pushed): research for FSKit, `docs/mount-fskit.md` there. A module of our own needs a paid Apple account;
+  our reader behind macFUSE's module would show roughly what FSKit costs.
+- `rcu-both` is a counter-test, not for `main`.
 
 ## Exact next step
-1. Read the cloud's reports: job 15 (random damage in bulk at aee9a11; four failures in the row `unclean` so far: check first
-   whether the state read there is a newer one than the recorded truth, with right contents), then job 16 (`nfs-trial` and
-   `hostile-images` compiled).
-2. Read the run of `stress/rcu-both` and close G19, or push it again if no computer was free.
-3. `goal2` as `test/goal2` on two Macs once, then `main`; look at the first run with all test images.
-4. The generator's commit to GitHub (ask the owner), the pin in `TEST_IMAGES`, then `hostile-images` into `main`.
-5. `nfs-trial`: fix what the compiler says, then once as `mount/nfs` on one Mac. After it the FSKit experiment.
+1. Look at `ci.yml` and `quality.yml` for `main`.
+2. `hostile-images`: take the worker's commits, run `test-reader.sh`, `lint.sh`, `bundle.sh full --export` and the bulk run in the cloud,
+   a separate review, then once as `test/hostile-images`, then `main`.
+3. `nfs-trial`: the same, the trial again as `mount/nfs`, once also on Apple Silicon.
+4. FSKit: step 1 of `docs/mount-fskit.md`, if the owner allows macFUSE there. Then the comparison for the owner.
 
 ## Open questions to the owner
-1. The program's name: `bcm`, as proposed?
-2. May the new damaged images go to the public `bcachefs-test-images`?
-3. Needed only for tests on the owner's own Macs: the exact macOS version, and access over SSH.
-4. May the mount trial use `sudo` on GitHub's Mac, to try the refusal of another user (G36 on `nfs-trial`)?
+1. May the FSKit experiment install macFUSE on GitHub's throwaway Mac? Recommended: yes, for the experiment only.
+2. Needed only for tests on the owner's own Macs: the exact macOS version, and access over SSH.
