@@ -27,4 +27,10 @@ jobs:
       - uses: ./.github/actions/engine
         with:
           target-dir: target-macos
-      - run: /bin/bash scripts/test-macos.sh --stress
+      # Counter-test, never for main: rcu_read_lock() without its fence. The test has to notice.
+      - run: |
+          f=bcachefs-tools/os/macos_user/urcu_core.rs
+          [[ "$(sed -n 70p "$f")" = *"fence(SeqCst);" ]]
+          sed -i '' 70d "$f"
+          git -C bcachefs-tools diff
+          ! /bin/bash scripts/test-macos.sh --stress
