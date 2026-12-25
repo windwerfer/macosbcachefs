@@ -11,6 +11,8 @@ pub struct Good {
     pub links: u64,
     /// Those of them with data that has no checksum.
     pub unchecked: u64,
+    /// Those of them that were named in a note.
+    pub noted: u64,
     pub left_out: u64,
 }
 
@@ -99,6 +101,14 @@ impl Ending {
                 self.good.unchecked,
                 "file has no checksum, so damage in it cannot be noticed.",
                 "files have no checksums, so damage in them cannot be noticed.",
+            );
+        }
+        if self.good.noted != 0 {
+            text += "\n  ";
+            text += &count(
+                self.good.noted,
+                "copied file has a note, see above",
+                "copied files have a note, see above",
             );
         }
         let disk_missing = matches!(state, State::DiskMissing(..));
@@ -410,7 +420,7 @@ mod tests {
                 copied: 7,
                 links: 0,
                 unchecked: 2,
-                left_out: 0,
+                ..Good::default()
             },
             ..Ending::default()
         };

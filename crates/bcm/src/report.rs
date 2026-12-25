@@ -41,6 +41,7 @@ pub struct Report<'a> {
     /// Files past the output limit.
     too_large: u64,
     unsupported: u64,
+    noted: u64,
     /// What is named, for a command that ends with a list.
     kept: Option<Kept>,
     /// How an export ended, for its last words.
@@ -78,6 +79,14 @@ struct Named {
 }
 
 impl Named {
+    fn new(what: &'static str, path: &str, why: impl Display) -> Self {
+        Named {
+            what,
+            path: path.to_owned(),
+            why: why.to_string(),
+        }
+    }
+
     fn bytes(&self) -> usize {
         size_of::<Named>() + self.path.len() + self.why.len()
     }
@@ -156,6 +165,7 @@ impl<'a> Report<'a> {
             names: 0,
             too_large: 0,
             unsupported: 0,
+            noted: 0,
             kept: None,
             ending: None,
         }
@@ -232,19 +242,29 @@ impl<'a> Report<'a> {
         self.name("not supported", self.unsupported, path, why, UNSUPPORTED);
     }
 
+    /// The file @path of the image was read whole, but @why it does not fit together:
+    /// no error.
+    pub fn noted(&mut self, path: &str, why: impl Display) {
+        self.noted += 1;
+        let why = format!("{why}; all of it could be read, and nothing else is known to be wrong");
+        self.first_ones(self.noted, &Named::new("note", path, why));
+    }
+
     fn name(&mut self, what: &'static str, nth: u64, path: &str, why: impl Display, group: usize) {
-        let named = Named {
-            what,
-            path: path.to_owned(),
-            why: why.to_string(),
-        };
-        if nth <= MAX_NAMED {
-            self.say_named(&named);
-        } else if nth == MAX_NAMED + 1 {
-            self.say(format_args!("{what}: more, only counted from here on"));
-        }
+        let named = Named::new(what, path, why);
+        self.first_ones(nth, &named);
         if let Some(kept) = &mut self.kept {
             kept.add(group, named);
+        }
+    }
+
+    /// @named, the @nth of its kind, said if it is one of the first.
+    fn first_ones(&mut self, nth: u64, named: &Named) {
+        if nth <= MAX_NAMED {
+            self.say_named(named);
+        } else if nth == MAX_NAMED + 1 {
+            let what = named.what;
+            self.say(format_args!("{what}: more, only counted from here on"));
         }
     }
 
@@ -398,6 +418,7 @@ mod tests {
         copied: 3,
         links: 0,
         unchecked: 0,
+        noted: 0,
         left_out: 0,
     };
 

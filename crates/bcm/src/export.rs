@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 //! `export`: the tree below a directory of the image, written to the host.
 
-use crate::doubt::Verdict;
+use crate::doubt::{Evidence, Verdict};
 use crate::ending::Good;
 use crate::host::{Dirs, Host, Id, Spot, id_of, refuses_name, set_link_time, set_mode, set_time};
 use crate::lost::{Lost, saved_name};
@@ -284,9 +284,10 @@ impl<'a> Export<'a> {
                 Ok(())
             }
             Kind::Dir => self.directory(e),
-            Kind::File => self.file(e, report).map(|unchecked| {
+            Kind::File => self.file(e, report).map(|found| {
                 self.files.copied += 1;
-                self.files.unchecked += u64::from(unchecked);
+                self.files.unchecked += u64::from(found.unchecked);
+                self.note(e, found, report);
             }),
             Kind::Symlink => self.link(e, report),
             _ => {
@@ -295,6 +296,14 @@ impl<'a> Export<'a> {
             }
         };
         done.or_else(|why| self.failed(e, why, report))
+    }
+
+    /// What was @found of @e, which is copied, said if there is anything to say.
+    fn note(&mut self, e: &Entry, found: Evidence, report: &mut Report<'_>) {
+        if let Some(why) = found.noted {
+            self.files.noted += 1;
+            report.noted(&below(self.at, &e.path), why);
+        }
     }
 
     /// Why @e was not exported, noted; an error if that ends the export.
@@ -527,6 +536,7 @@ impl<'a> Export<'a> {
             Ok(()) => {
                 self.files.links += 1;
                 self.link_made(e, &spot, report);
+                self.note(e, lost.evidence, report);
                 Ok(())
             }
         }
@@ -625,8 +635,8 @@ impl<'a> Export<'a> {
 
     /// The file @e. It has a name that says it is a part until it is whole, and keeps
     /// that if bcm is killed, or if something is missing and what there is was asked
-    /// for. Otherwise nothing is left of it. Whether it has data without a checksum.
-    fn file(&mut self, e: &'a Entry, report: &mut Report<'_>) -> Done<'a, bool> {
+    /// for. Otherwise nothing is left of it. Gives what was found of a whole one.
+    fn file(&mut self, e: &'a Entry, report: &mut Report<'_>) -> Done<'a, Evidence> {
         if !self.how.good() {
             if !self.to_rescue(e) {
                 return Err(Failed::LeftOut);
@@ -678,7 +688,7 @@ impl<'a> Export<'a> {
         to: &Spot,
         Part { place, out, tagged }: Part,
         report: &mut Report<'_>,
-    ) -> Done<'a, bool> {
+    ) -> Done<'a, Evidence> {
         let (size, at) = (e.inode.bi_size, &place.spot);
         let rescue = self.how.rescue && tagged;
         let unnamed = self.how.rescue && !tagged;
@@ -727,7 +737,7 @@ impl<'a> Export<'a> {
             return Err(Failed::Bad(verdict, true, lost.kept(size, &told)));
         }
         match self.target.rename(to.dir.as_fd(), &at.name, &to.name) {
-            Ok(()) => Ok(lost.evidence.unchecked),
+            Ok(()) => Ok(lost.evidence),
             Err(why) if refuses_name(&why) => Err(self.refused(to, removed(self.target, at, why))),
             Err(why) => Err(Failed::Unnamed(why, place.spot.path)),
         }
@@ -1201,6 +1211,7 @@ mod tests {
         ] {
             let whole = data(len);
             let img = TestTree::new()
+                .damaged()
                 .file_bad("f", &whole, 512, bad)
                 .doubtful("f", gone)
                 .file("g", &whole);
@@ -1228,6 +1239,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_wrong_count_alone_is_a_note_that_names_the_file() {
+        let img = TestTree::new()
+            .file("a", b"1")
+            .doubtful("a", 512)
+            .symlink("l", b"a")
+            .doubtful("l", 0)
+            .file("z", b"2");
+        let to = Scratch::new("noted");
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 0, "{said}");
+        assert_eq!(to.holds(), ["a", "l -> a", "z"]);
+        let lines = lines(&said);
+        assert!(lines[0].starts_with("note: /a: its extents are wrong; "));
+        assert!(lines[1].starts_with("note: /l: its extents are wrong; "));
+        assert_eq!(
+            lines[2..],
+            [
+                "Export finished. 2 files copied.",
+                "  1 link copied",
+                "  2 copied files have a note, see above",
+            ]
+        );
+        // one that is good is none to rescue
+        let only = How {
+            all: false,
+            ..RESCUE
+        };
+        let to = Scratch::new("noted-rescue");
+        let (code, said) = ended(|report| export(&img, &System, &[], &to.0, only, report));
+        assert_eq!((code, to.holds().len()), (0, 0), "{said}");
+    }
+
     /// A new file whose length cannot be set, if it is a part of any but `z`.
     fn no_room_at_the_end(at: BorrowedFd<'_>, name: &[u8]) -> io::Result<Box<dyn Out>> {
         struct Full(Box<dyn Out>);
@@ -1250,6 +1294,7 @@ mod tests {
     #[test]
     fn a_damaged_file_with_a_size_the_disk_has_no_room_for_does_not_end_the_export() {
         let img = TestTree::new()
+            .damaged()
             .file_cut("a", &data(3 * PIECE), 0)
             .file_cut("b", &data(3 * PIECE), PIECE)
             .file("c", &data(3 * PIECE))
@@ -1344,6 +1389,7 @@ mod tests {
     fn r1_a_file_that_its_damaged_inode_makes_something_else_is_named() {
         let to = Scratch::new("kind");
         let img = TestTree::new()
+            .damaged()
             .bad_symlink("a")
             .doubtful("a", 0)
             .listed_as("a", Kind::File)
@@ -2460,6 +2506,7 @@ mod tests {
     #[test]
     fn r1_r2_a_link_that_is_not_known_to_be_good_is_not_written_as_one() {
         let img = TestTree::new()
+            .damaged()
             .symlink("a", b"good")
             .bad_symlink("b")
             .symlink("c", b"wrong")
@@ -2484,6 +2531,7 @@ mod tests {
     #[test]
     fn r1_a_link_with_a_lost_target_or_a_wrong_entry_is_never_written() {
         let img = TestTree::new()
+            .damaged()
             .symlink("counted", b"to")
             .doubtful("counted", 512)
             .symlink("cut", b"to\0\0")

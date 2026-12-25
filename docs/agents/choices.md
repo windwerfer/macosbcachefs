@@ -2,6 +2,9 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: A file whose count of data does not match its extents, on an image with no other sign of damage, is copied with a
+  note that names it, exit code 0: on such an image the count alone can be wrong, and an error would call good files bad
+  ([G22](../gaps.md)). `cat` says the same. On an image known to be damaged the file counts as damaged, as before.
 - 2026-12-25: `bcm export` closes every file with a checked `close()` before it gets its name: a share on a network tells
   there that it is full. For files over 1 MiB it also waits with a plain `fsync()`, not `sync_all()`, which on macOS empties
   the disk's own cache too (`F_FULLFSYNC`). Small files are not waited for: that costs a trip to the disk for each

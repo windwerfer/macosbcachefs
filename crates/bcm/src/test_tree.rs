@@ -163,7 +163,8 @@ impl TestTree {
         self
     }
 
-    /// The extents of @path show that it is damaged, up to @missing bytes gone.
+    /// The extents of @path do not fit its inode. On an image that is damaged() it is
+    /// damaged then, up to @missing bytes gone.
     pub fn doubtful(mut self, path: &str, missing: u64) -> Self {
         let file = self.find(path);
         self.nodes.get_mut(&file).unwrap().doubt = Some(missing);
@@ -410,13 +411,14 @@ impl Tree for TestTree {
 
     fn evidence(&self, file: Inode<'_>) -> Evidence {
         let node = &self.nodes[&file.0.inum];
+        let doubt = node.doubt.map(|missing| Doubt {
+            why: "its extents are wrong".into(),
+            missing,
+        });
         Evidence {
-            damage: node.doubt.map(|missing| Doubt {
-                why: "its extents are wrong".into(),
-                missing,
-            }),
             index: node.unverified.then(|| "inodes".into()),
             unchecked: node.unchecked,
+            ..Evidence::of_the_extents(doubt, self.damaged)
         }
         .and(self.cut_off(file.0))
     }

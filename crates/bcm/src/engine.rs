@@ -648,8 +648,6 @@ impl Tree for Image {
         }
     }
 
-    /// What its extents show counts only on an image that is known to be damaged:
-    /// on another a count can be wrong with all data there.
     fn evidence(&self, (inum, bi): File<'_>) -> Evidence {
         let mut keys = vec![
             (
@@ -661,7 +659,7 @@ impl Tree for Image {
                 spos(inum.inum, 0, 0)..=spos(inum.inum, u64::MAX, u32::MAX),
             ),
         ];
-        let (damage, unchecked) = self.extents(inum, bi, &mut keys);
+        let (doubt, unchecked) = self.extents(inum, bi, &mut keys);
         let index = if self.watch.untied(self.fs()) {
             Some("all of it".to_owned())
         } else {
@@ -669,9 +667,9 @@ impl Tree for Image {
             keys.iter().find(bad).map(|k| k.0.to_string())
         };
         let extents = Evidence {
-            damage: damage.filter(|_| self.damaged()),
             index,
             unchecked,
+            ..Evidence::of_the_extents(doubt, self.damaged())
         };
         extents.and(self.cut_off(inum))
     }

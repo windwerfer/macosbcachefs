@@ -32,7 +32,7 @@ use host::System;
 use report::Report;
 use std::ffi::OsString;
 use std::io::Write;
-use walk::{Tree, kind, leaf, mode, of, resolve, shown, walk};
+use walk::{Tree, below, kind, leaf, mode, of, resolve, shown, walk};
 
 const UPSTREAM: &str = include_str!("../../../UPSTREAM");
 
@@ -99,7 +99,9 @@ fn dispatch(c: Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> 
             source,
             path,
             max_output,
-        } => reading(&source, err, |img, _| cat(img, &path, max_output, out)),
+        } => reading(&source, err, |img, report| {
+            cat(img, &path, max_output, out, report)
+        }),
         Command::Export {
             source,
             dir,
@@ -206,17 +208,27 @@ fn within_limit(what: &str, bytes: u64, max: u64, advice: &str) -> Result<()> {
     ))
 }
 
-fn cat(img: &dyn Tree, path: &[Vec<u8>], max_output: u64, out: &mut dyn Write) -> Result<()> {
+fn cat(
+    img: &dyn Tree,
+    path: &[Vec<u8>],
+    max_output: u64,
+    out: &mut dyn Write,
+    report: &mut Report<'_>,
+) -> Result<()> {
     let (inum, bi) = resolve(img, path)?;
     match kind(&bi).map_err(|e| of(path, e))? {
         Kind::File => {
             let advice = advice(img.damaged(), "this size may be wrong; if it looks right");
             within_limit(&shown(path), bi.bi_size, max_output, &advice)?;
             img.read_file((inum, &bi), &mut |d| write_out(out, d))?;
-            match img.evidence((inum, &bi)).damage {
-                Some(doubt) => Err(of(path, Error::new(Class::Read, doubt.why))),
-                None => Ok(()),
+            let evidence = img.evidence((inum, &bi));
+            if let Some(doubt) = evidence.damage {
+                return Err(of(path, Error::new(Class::Read, doubt.why)));
             }
+            if let Some(why) = evidence.noted {
+                report.noted(&below(path, b""), why);
+            }
+            Ok(())
         }
         k => Err(Error::new(
             Class::Usage,
@@ -240,6 +252,22 @@ fn ended(command: impl FnOnce(&mut Report<'_>) -> Result<()>) -> (i32, String) {
 mod tests {
     use super::*;
     use test_tree::TestTree;
+
+    /// cat() of @path of @img to @out, what it notes left out.
+    fn cat_to(
+        img: &TestTree,
+        path: &[Vec<u8>],
+        max_output: u64,
+        out: &mut dyn Write,
+    ) -> Result<()> {
+        cat(
+            img,
+            path,
+            max_output,
+            out,
+            &mut Report::new(&mut Vec::new()),
+        )
+    }
 
     /// @img listed whole: the exit code, stdout's last columns, and stderr.
     fn listed(img: &TestTree) -> (i32, Vec<String>, String) {
@@ -308,7 +336,7 @@ mod tests {
         assert!(said.contains("bcm: not read: /h: its inode names another place"));
 
         let path = |p: &str| p.split('/').map(|c| c.into()).collect::<Vec<Vec<u8>>>();
-        let cat = |p| cat(&img, &path(p), 9, &mut Vec::new());
+        let cat = |p| cat_to(&img, &path(p), 9, &mut Vec::new());
         assert_eq!(cat("a/b/f"), Ok(()));
         // also what is below it, or is not there
         for wrong in ["h", "again/f", "again/none", "h/none"] {
@@ -333,7 +361,7 @@ mod tests {
         assert!(said.contains("bcm: not read: /f: its directory and its inode disagree"));
         for path in [&[b"f".to_vec()][..], &[b"d".to_vec(), b"f".to_vec()]] {
             let mut out = Vec::new();
-            let e = cat(&img, path, 9, &mut out).unwrap_err();
+            let e = cat_to(&img, path, 9, &mut out).unwrap_err();
             assert_eq!((e.class, out.len()), (Class::Read, 0), "{}", e.msg);
         }
     }
@@ -349,14 +377,34 @@ mod tests {
         assert!(said.contains("bcm: not read: /f: a change of its length was cut off"));
 
         let mut out = Vec::new();
-        let e = cat(&img, &[b"f".to_vec()], 9, &mut out).unwrap_err();
+        let e = cat_to(&img, &[b"f".to_vec()], 9, &mut out).unwrap_err();
         assert_eq!((e.class, &out[..]), (Class::Read, &b"12"[..]));
-        assert_eq!(cat(&img, &[b"g".to_vec()], 9, &mut out), Ok(()));
+        assert_eq!(cat_to(&img, &[b"g".to_vec()], 9, &mut out), Ok(()));
+    }
+
+    #[test]
+    fn a_wrong_count_alone_is_a_note_that_names_the_file() {
+        let img = TestTree::new()
+            .dir("d")
+            .file("d/f", b"12")
+            .doubtful("d/f", 512);
+        let path = [b"d".to_vec(), b"f".to_vec()];
+        let mut out = Vec::new();
+        let (code, said) = ended(|report| cat(&img, &path, 9, &mut out, report));
+        assert_eq!((code, &out[..]), (0, &b"12"[..]), "{said}");
+        assert!(said.starts_with("bcm: note: /d/f: its extents are wrong; "));
+        assert_eq!(said.lines().count(), 1, "{said}");
+
+        let img = img.damaged();
+        let (code, said) = ended(|report| cat(&img, &path, 9, &mut Vec::new(), report));
+        assert_eq!(code, 6);
+        assert_eq!(said, "bcm: /d/f: its extents are wrong\n");
     }
 
     #[test]
     fn a_link_whose_target_is_lost_is_not_listed_as_right() {
         let img = TestTree::new()
+            .damaged()
             .symlink("counted", b"to")
             .doubtful("counted", 512)
             .symlink("empty", b"")
@@ -439,7 +487,7 @@ mod tests {
     #[test]
     fn output_over_the_limit_is_refused() {
         let img = TestTree::new().file("f", b"12345678901");
-        let cat = |img: &TestTree, max| cat(img, &[b"f".to_vec()], max, &mut Vec::new());
+        let cat = |img: &TestTree, max| cat_to(img, &[b"f".to_vec()], max, &mut Vec::new());
         assert_eq!(cat(&img, 11), Ok(()));
         let e = cat(&img, 10).unwrap_err();
         assert_eq!(e.class, Class::TooBig);

@@ -25,3 +25,4 @@ Known shortfalls. Numbers are never reused; a closed gap keeps its line.
 | G19 | The RCU stress test (`urcu_tests::stress`, ignored by default) has run on Linux only, not on Apple Silicon. Memory order is weaker there, and the ordinary tests would hardly notice a missing fence | open |
 | G20 | The passphrase prompt puts the terminal's echo back after Ctrl-C and Ctrl-\, but not when another signal ends the program there (`kill`, a hangup): only a handler for the whole process could | open |
 | G21 | A file of at most 1 MiB that a local disk takes into memory and then fails to store is not noticed by `bcm export`, which waits for the disk only with larger ones ([choice](agents/choices.md)) | open |
+| G22 | A file whose extents hold less than its inode counts is copied under its own name if nothing else says that the image is damaged: a note names it, exit code 0. Whether data is lost, which reads as zeroes, or only the count is wrong cannot be told | open |
