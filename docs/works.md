@@ -3,6 +3,16 @@
 Only what ran, with command, machine and date.
 
 
+## Real images on a Mac (2026-12-25)
+
+GitHub's computer, `ci.yml` run 51692872543 at 2e8e135, **macOS 15.8.3, Intel**, debug build:
+
+- **`scripts/images/check.sh`** with export, on the images made on Linux in the same run: exit 0, 22 rows, 409 runs of `bcm`;
+  wrong answers 0, crashes 0, hangs 0, changed images 0.
+- **`scripts/test-macos.sh`**: exit 0; errno 5, futex 8, engine library 171, `bcm` 150, `read_only` 2, `bcm-core` 21.
+- **Its APFS volume:** a name that is not UTF-8 is refused with EILSEQ, a link target of 4095 bytes with ENAMETOOLONG;
+  `README` and `Readme` are one name, and so are the composed and the decomposed spelling of a letter.
+
 ## The reader's tests, with the macOS writer, on real Macs (2026-12-25)
 
 GitHub's computers, `ci.yml` run 51689201194 at 5cfd4e8, debug builds linked with Apple's linker, `scripts/test-macos.sh`:
@@ -10,8 +20,6 @@ GitHub's computers, `ci.yml` run 51689201194 at 5cfd4e8, debug builds linked wit
 - **macOS 15.8.3, Intel, and macOS 26.7.3, Apple Silicon:** exit 0 on both; errno 5, futex 8, engine library 158, `bcm`
   150, `read_only` 2, `bcm-core` 21 passed, none failed or ignored. The tests of the writer wrote to the Macs' own disks.
 - The same run on Linux: `scripts/build-linux.sh`, `scripts/test-reader.sh` and `scripts/check-all.sh` passed.
-
-**Not proved:** a bcachefs image on a Mac.
 
 ## The reader on real images (2026-12-25)
 
