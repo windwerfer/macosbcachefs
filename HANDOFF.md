@@ -4,9 +4,10 @@ Current state only, at most 60 lines. History is in the [devlog](docs/agents/dev
 
 ## State
 - **Open fault on `main`, first priority:** one changed bit in the journal of a disk that was not shut down cleanly can make `bcm export`
-  end with exit 0 and "0 files copied" (row `unclean`, flip-22-block602; since `patches/0023`). It must be exit 6, whenever a damaged or torn flush was passed over,
-  with words that newer files can be missing. Branch `journal-loss` (/var/tmp/macbcachefs/journal/wt), from `hostile-images` at 1bade7a:
-  a worker was cut off; its last commit is unfinished work, not compiled, documents missing. No release or advice to use `bcm` before it is fixed.
+  end with exit 0 and "0 files copied" (row `unclean`, flip-22-block602). No release or advice to use `bcm` before it is settled.
+- `journal-loss` (580f603, on `hostile-images`): `bcm` ends with exit 6 whenever a damaged or torn flush was passed over. **Not to be merged
+  before the owner has decided:** their rule of 2026-12-23 for all three systems says that a disk not removed safely gets a note and
+  exit 0. Cloud job 21 tests the branch and looks up whether the engine went back one flush or several, and whether that state was empty.
 - `main`: goal 1 is met; the reader `bcm` of goal 2 with the siblings' fixes for damaged images (`patches/0015` to `0023`), which
   passed on two kinds of Mac. A push of it to GitHub runs all test images on four.
 - `bcachefs-test-images` is public at 9b1699b with the rows of damaged images; `hostile-images` pins it.
@@ -22,15 +23,15 @@ Current state only, at most 60 lines. History is in the [devlog](docs/agents/dev
 - `rcu-both` is a counter-test, not for `main`.
 
 ## Exact next step
-1. `journal-loss`: a fresh worker looks through the unfinished commit and finishes it (tests, `hostile.py`, documents; also: does `--rescue`
-   reach the newer state still in the btrees, and do the sibling readers have the fault?). Merge 074c73b into it, compile in the cloud,
-   a separate review, then merge it into `hostile-images`.
-2. Read run 51820993055 (what cp, ditto, tar and find say about the damaged entry, the NFS calls, the speed), then decide G46 of `nfs-trial`. Read
-   the cloud's report on job 20: the 17 superblock and the `cat` variants should be gone, the four of `unclean` should fail until 1. is done.
+1. Cloud job 21 (`journal-loss`, all of `hostile-images` in it), then the owner's decision on the exit code, a separate review, the merge into
+   `hostile-images`.
+2. `nfs-trial`: the second run on a Mac passed (51820993055). A worker shows damaged entries as stand-ins that fail when opened (G46 there);
+   then the cloud, then `mount/nfs` again.
 3. `hostile-images` once as `test/hostile-images` on two Macs, then `main`. `main`'s run shows whether the full bundle passes on Apple Silicon:
    for 23d1055 GitHub had no such computer free.
 4. FSKit: step 1 of `docs/mount-fskit.md`, if the owner allows macFUSE there. Then the comparison for the owner.
 
 ## Open questions to the owner
-1. May the FSKit experiment install macFUSE on GitHub's throwaway Mac? Recommended: yes, for the experiment only.
-2. Needed only for tests on the owner's own Macs: the exact macOS version, and access over SSH.
+1. A disk whose newest journal flush is torn or damaged: note and exit 0, as decided on 2026-12-23, or exit 6?
+2. May the FSKit experiment install macFUSE on GitHub's throwaway Mac? Recommended: yes, for the experiment only.
+3. Needed only for tests on the owner's own Macs: the exact macOS version, and access over SSH.
