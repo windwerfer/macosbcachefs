@@ -2,6 +2,10 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: `bcm mount` shows an entry that damage keeps from being looked up as a file without rights and with size 0, whose opening and reading
+  fails with an I/O error, instead of refusing its look-up: `ls`, `find` and `cp -R` leave a refused one out without a word, and damage
+  must not look like success. The price is made-up attributes for that entry; a name that is not in the image stays "not found" ([G46](../gaps.md)).
+- 2026-12-25: `bcm mount` asks for `rsize` 256 KiB instead of 1 MiB: small files were read faster, a large one about as fast ([works](../works.md)).
 - 2026-12-25: A symlink that macOS's NFS client would cut is refused with `NFS3ERR_NAMETOOLONG`, not with an I/O error, as nothing is damaged;
   APFS says the same of such a target. RFC 1813 does not list it for READLINK, but the client hands the number on. `bcm` ends
   with exit code 7, as an export that leaves such a link out.

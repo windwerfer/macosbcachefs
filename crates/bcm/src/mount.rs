@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 /// instead of waiting for ever. `locallocks`: the server has no locks. `actimeo`: the
 /// image does not change, so what was once asked stays right.
 const OPTIONS: &str = "vers=3,proto=ticotsord,ro,soft,intr,locallocks,nosuid,nodev,\
-                       retrycnt=0,deadtimeout=60,actimeo=3600,rsize=1048576";
+                       retrycnt=0,deadtimeout=60,actimeo=3600,rsize=262144";
 
 /// The kernel uses one connection, and mount_nfs and umount short ones.
 const MAX_CONNECTIONS: usize = 8;

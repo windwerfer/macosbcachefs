@@ -2,6 +2,30 @@
 
 Only what ran, with command, machine and date.
 
+## `bcm mount` on a Mac, the second run (2026-12-25)
+
+GitHub's computer, `mount-trial.yml` run 51820993055 at d013fdb, **macOS 15.8.3 on Intel**, `scripts/mount-trial.sh`: exit 0. What
+the first run (below) proved holds; new:
+
+- **A link target over 1023 bytes** is an error, and `cp -R` and `ditto` end with exit 1 and name the link.
+- **Another user** does not reach the socket: EACCES. Its owner does.
+- **A damaged entry of a folder is lost in silence by some programs:** `ls`, `ls -la`, `ls -f`, `find` and `cp -R` ended with exit 0 and
+  did not name it. `ditto` and `tar` ended with exit 1 and named it.
+- **The server killed:** with an access every few seconds macOS unmounted by itself within 67 s.
+
+| Seconds, optimized build | `bcm list -R` | `bcm export` | names, `ls -f` | `ls -l` | all read, `tar` | all copied, `ditto` | `tar`, rsize 32 KiB | 256 KiB |
+|---|---|---|---|---|---|---|---|---|
+| 5000 files of a few bytes | 0.153 | 4.263 | 0.223 | 1.245 | 9.778 | 11.977 | 5.654 | 5.978 |
+
+| Seconds, optimized build | `bcm cat` | `bcm export` | `cat` | `ditto` | `cat`, rsize 32 KiB | 256 KiB | 1 MiB |
+|---|---|---|---|---|---|---|---|
+| One file of 256 MiB | 0.297 | 2.017 | 0.622 | 0.839 | 1.356 | 0.484 | 0.359 |
+
+Reading all 5000 files costs one LOOKUP, one ACCESS and one READ for each; `bcm` used 3.1 to 3.6 s of processor time for it. Each time
+was taken once.
+
+**Not proved:** macOS 26 and Apple Silicon, Finder by hand.
+
 ## `bcm mount` on a Mac for the first time (2026-12-25)
 
 GitHub's computer, `mount-trial.yml` run 51811210557 at dac8b4b, **macOS 15.8.3 on Intel**, debug build,

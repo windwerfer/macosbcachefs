@@ -357,7 +357,7 @@ speed_by_hand() {
   serve "$IMAGE" || return 0
   command=$(grep -m 1 '^/sbin/mount_nfs ' "$LOG")
   command=${command%\'FOLDER\'}\'$AT\'
-  if within 60 /bin/bash -c "${command/rsize=1048576/rsize=$size}"; then
+  if within 60 /bin/bash -c "${command/rsize=262144/rsize=$size}"; then
     measured "$what" "$@"
     within 60 umount "$AT" || fail "umount: exit code $?"
     ended "a mount by hand ends it ($what)" 30
