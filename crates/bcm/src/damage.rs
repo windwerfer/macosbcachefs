@@ -5,10 +5,12 @@
 //! state is read here, so that no command ends well with an answer that may be
 //! wrong.
 
-use bcachefs_kernel::format::{Btree, JsetEntryType, SbFieldExt};
+use crate::journal::{Journal, Older};
+use crate::left::LastUse;
+use bcachefs_kernel::format::{Btree, CsumType, JsetEntryType, Sb, SbFieldExt};
 use bcachefs_kernel::fs::{Fs, FsFlag};
+use bcachefs_kernel::init::dev::SbHandle;
 use bcachefs_kernel::journal::read::entry_type;
-use bcachefs_kernel::journal::seq_blacklist_format::SbFieldJournalSeqBlacklist;
 use bcachefs_kernel::opts::OptsGiven;
 use bcachefs_kernel::os::rcu;
 use bcachefs_kernel::sb::io::read_super_silent;
@@ -17,7 +19,6 @@ use bcachefs_kernel::sb::members_format::MemberErrorType;
 use std::cell::Cell;
 use std::ffi::CString;
 use std::fmt;
-use std::ops::Range;
 use std::sync::atomic::Ordering::Relaxed;
 
 /// The btrees a superblock's lost data bits can name. A journal key's or a
@@ -78,58 +79,89 @@ fn matters(btree: Btree, devices: u32, clean: bool) -> bool {
     }
 }
 
+/// Whether losing keys of @btree can hide a name, or make a path lead elsewhere:
+/// all but what only the data of files is found by. One this version doesn't know
+/// can.
+fn leads_to_names(btree: Btree) -> bool {
+    !matches!(
+        btree,
+        Btree::extents
+            | Btree::reflink
+            | Btree::stripes
+            | Btree::alloc
+            | Btree::bucket_gens
+            | Btree::logged_ops
+    )
+}
+
 /// @btree's bit in a set of them; one past the last bit has the last, which
 /// is no known btree's.
 fn bit(btree: Btree) -> u64 {
     1 << btree.0.min(BTREES - 1)
 }
 
-/// What replaying the journal in memory went by.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Journal {
-    /// Entries replayed whose checksum is wrong: their keys may be too.
-    unverified: usize,
-    /// An entry newer than all that are replayed was left out for its checksum,
-    /// or isn't there at all, and the state before it is what is read. A write
-    /// cut off by a power cut looks the same.
-    torn: bool,
+/// A device, and the superblock taken of it.
+type Newest<'a> = (&'a CString, SbHandle);
+
+/// Those of @devs that can be read. This reads every copy that the layout claims, up
+/// to 61 of 32 MiB each: once for an open, not for each file.
+fn newest<'a>(devs: &'a [CString], opts: &OptsGiven) -> Vec<Newest<'a>> {
+    devs.iter()
+        .filter_map(|d| Some((d, read_super_silent(d, &mut opts.clone()).ok()?)))
+        .collect()
 }
 
-impl Journal {
-    /// Of @entries, each as (seq, whether it is replayed, whether its checksum
-    /// is right). One not replayed changes no answer, unless it is newer than
-    /// all that are. @unused gives the numbers no entry was ever written with.
-    fn new(entries: &[(u64, bool, bool)], unused: impl FnOnce() -> Vec<Range<u64>>) -> Self {
-        let newest = entries.iter().filter(|e| e.1).map(|e| e.0).max();
-        let above: Vec<_> = entries.iter().filter(|e| Some(e.0) > newest).collect();
-        Journal {
-            unverified: entries.iter().filter(|e| e.1 && !e.2).count(),
-            torn: above.iter().any(|e| !e.2)
-                || newest.is_some_and(|n| gap(n, above.iter().map(|e| e.0).collect(), unused)),
+/// What the superblocks without a checksum are worth. Of those with one, `fs/` refuses
+/// a damaged copy itself.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Superblocks {
+    /// There is one.
+    unchecked: bool,
+    /// Two copies of one, equally new, do not say the same.
+    differ: bool,
+}
+
+impl Superblocks {
+    /// Of the @newest of each device, whose other copies are read with @opts.
+    fn new(newest: &[Newest<'_>], opts: &OptsGiven) -> Self {
+        let mut found = Superblocks::default();
+        for (dev, newest) in newest {
+            if newest.sb().csum_type() == CsumType::none {
+                found.unchecked = true;
+                found.differ |= copies_differ(dev, opts, newest);
+            }
         }
+        found
     }
 }
 
-/// Whether an entry between @newest and the last of @above is missing: one
-/// whose header is damaged is taken for empty space, and nothing is kept of it.
-fn gap(newest: u64, above: Vec<u64>, unused: impl FnOnce() -> Vec<Range<u64>>) -> bool {
-    let missing = |mut known: Vec<Range<u64>>| {
-        known.sort_by_key(|r| r.start);
-        let mut next = newest.saturating_add(1);
-        for r in known {
-            if r.start > next {
-                break;
-            }
-            next = next.max(r.end);
-        }
-        above.iter().any(|&seq| seq > next)
-    };
-    let found = || above.iter().map(|&seq| seq..seq.saturating_add(1));
-    missing(found().collect()) && missing(found().chain(unused()).collect())
+/// Whether a copy of @newest, the superblock taken of @dev, has the same sequence
+/// number and other contents: each write raises the number and writes all copies. One
+/// that cannot be read is passed over, as the open does. The first copy has a fixed
+/// place, whatever the layout in @newest says.
+fn copies_differ(dev: &CString, opts: &OptsGiven, newest: &SbHandle) -> bool {
+    let layout = &newest.sb().layout;
+    let copies = layout.sb_offset.iter().take(layout.nr_superblocks.into());
+    let first = u64::from(Sb::SECTOR);
+    let others = copies.map(|at| at.get()).filter(|&at| at != first);
+    std::iter::once(first).chain(others).any(|at| {
+        let mut opts = *opts;
+        opts.set_sb(at);
+        read_super_silent(dev, &mut opts).is_ok_and(|mut copy| {
+            let same_age = copy.sb().seq.get() == newest.sb().seq.get();
+            // these two are each copy's own
+            copy.sb_mut().offset = newest.sb().offset;
+            copy.sb_mut().csum = newest.sb().csum;
+            same_age && copy.sb_bytes() != newest.sb_bytes()
+        })
+    })
 }
 
 /// Follows what one open filesystem loses.
 pub struct Watch {
+    superblocks: Superblocks,
+    /// The btrees that lost data before this open, a bit each.
+    marked: u64,
     /// Opening the filesystem repaired something no btree's loss explains.
     repaired: bool,
     journal: Journal,
@@ -165,14 +197,18 @@ impl Watch {
         // may have lost entries besides; a clean filesystem's isn't read
         let explained = fs.flags.get(FsFlag::clean_recovery)
             && (0..BTREES).any(|b| fs.btree_lost_data(Btree(b)));
+        let newest = newest(devs, opts);
+        let on_disk: Vec<_> = newest.iter().map(|(_, h)| h.sb()).collect();
         let watch = Watch {
+            superblocks: Superblocks::new(&newest, opts),
+            marked: marked(&newest),
             repaired: fs.flags.get(FsFlag::errors_fixed) && !explained,
-            journal: journal(fs, devs, opts),
+            journal: Journal::of(fs, &on_disk),
             rootless: rootless(fs),
             unverified: Cell::new(0),
             checksums: Cell::new(checksum_errors(fs)),
             extents_gone: Cell::new(false),
-            failed_before: failed_before(fs, devs, opts),
+            failed_before: failed_before(fs, &newest),
         };
         watch.look(fs);
         watch
@@ -204,9 +240,26 @@ impl Watch {
         self.rootless & bit(btree) != 0
     }
 
-    /// Whether the newest changes were left out, as after a power cut.
-    pub fn torn(&self) -> bool {
-        self.journal.torn
+    /// How the last computer that wrote to the filesystem left it.
+    pub fn last_use(&self) -> LastUse {
+        self.journal.last_use()
+    }
+
+    /// Whether a superblock has no checksum: what it says may be wrong.
+    pub fn unchecked_superblock(&self) -> bool {
+        self.superblocks.unchecked
+    }
+
+    /// What is wrong with the superblocks alone, for a filesystem that was not started,
+    /// of which so many of so many @devices were @given.
+    pub fn superblock_damage(&self, (given, devices): (usize, usize)) -> Option<Damage> {
+        self.superblocks.differ.then(|| Damage {
+            cause: cause(given, devices, false, true),
+            found: Found {
+                superblock: true,
+                ..Found::default()
+            },
+        })
     }
 
     fn look(&self, fs: &Fs) {
@@ -227,9 +280,9 @@ impl Watch {
     }
 
     /// Whether something is lost that cannot be tied to single files, so that
-    /// none can be trusted: a btree that all depend on or without its root, or
-    /// what the journal replayed. Data marked as lost before this open is not
-    /// that: every node in use may be good.
+    /// none can be trusted: a btree that all depend on or without its root, what
+    /// the journal replayed, or the superblock. Data marked as lost before this open is not
+    /// that: every node in use may be good. Nor is an older state: it is whole.
     pub fn untied(&self, fs: &Fs) -> bool {
         let of_all = |b: Btree| {
             let root = self.root_is_gone(b) && NEVER_EMPTY.contains(&b);
@@ -238,6 +291,7 @@ impl Watch {
             root || extents || node || fs.btree.cache.roots.error(b.0).is_some()
         };
         self.repaired
+            || self.superblocks.differ
             || self.journal.unverified != 0
             || fs.flags.get(FsFlag::topology_error)
             || (0..BTREES)
@@ -245,15 +299,10 @@ impl Watch {
                 .any(|b| matters_to(fs, b) && of_all(b))
     }
 
-    /// What is lost so far, if it can matter to what was read from @devs; if
-    /// something could not be read (@unread), that may be a missing device.
-    pub fn damage(
-        &self,
-        fs: &Fs,
-        devs: &[CString],
-        opts: &OptsGiven,
-        unread: bool,
-    ) -> Option<Damage> {
+    /// What is lost so far, if it can matter to what was read; if something could not
+    /// be read (@unread), that may be a missing device. It is asked for each file of an
+    /// export, so it reads no device.
+    pub fn damage(&self, fs: &Fs, unread: bool) -> Option<Damage> {
         self.look(fs);
         let lost_now = |b: Btree| self.noted(b) || fs.btree.cache.roots.error(b.0).is_some();
         let (given, devices) = devices_given(fs);
@@ -262,26 +311,33 @@ impl Watch {
             .filter(|&b| matters_to(fs, b) && (fs.btree_lost_data(b) || lost_now(b)))
             .collect();
         let found = Found {
+            superblock: self.superblocks.differ,
             repaired: self.repaired,
             journal: self.journal.unverified,
+            older: self.journal.older,
             failed_reads: failed_since(&self.failed_before, &failed_reads(fs)),
             other: [FsFlag::error, FsFlag::topology_error, FsFlag::emergency_ro]
                 .into_iter()
                 .any(|f| fs.flags.get(f)),
             btrees: lost.iter().map(|b| b.to_string()).collect(),
+            names: lost.iter().any(|&b| leads_to_names(b)),
         };
         if !found.any() {
             return nothing_lost(given, devices, unread);
         }
-        let marked = marked(devs, opts);
-        let earlier = |b: &Btree| marked & bit(*b) != 0;
-        let new = found.repaired
+        let earlier = |b: &Btree| self.marked & bit(*b) != 0;
+        let new = found.superblock
+            || found.repaired
             || found.journal != 0
             || found.failed_reads != 0
             || found.other
             || lost.iter().any(|b| !earlier(b) || lost_now(*b));
+        let marked = lost.iter().any(earlier);
         Some(Damage {
-            cause: cause(given, devices, lost.iter().any(earlier), new),
+            cause: match given >= devices && !marked && !new {
+                true => Cause::Older,
+                false => cause(given, devices, marked, new),
+            },
             found,
         })
     }
@@ -303,16 +359,13 @@ fn failed_reads(fs: &Fs) -> Vec<Failed> {
         .collect()
 }
 
-/// The failed reads of each device of @fs that the newest superblock on @devs
+/// The failed reads of each device of @fs that the newest superblock of @newest
 /// counts: the open itself reads, and counts on in memory only. If none can be
 /// read again, those until now.
-fn failed_before(fs: &Fs, devs: &[CString], opts: &OptsGiven) -> Vec<Failed> {
-    let newest = devs
-        .iter()
-        .filter_map(|d| read_super_silent(d, &mut opts.clone()).ok())
-        .max_by_key(|h| h.sb().seq.get());
+fn failed_before(fs: &Fs, newest: &[Newest<'_>]) -> Vec<Failed> {
+    let newest = newest.iter().max_by_key(|(_, h)| h.sb().seq.get());
     let on_disk = |dev| {
-        let member = sb_member(newest.as_ref()?.sb(), dev)?;
+        let member = sb_member(newest?.1.sb(), dev)?;
         Some(member.errors[MemberErrorType::read].get())
     };
     failed_reads(fs)
@@ -326,43 +379,14 @@ pub fn devices_given(fs: &Fs) -> (usize, usize) {
     (fs.online_members().count(), fs.members().count())
 }
 
-/// The btrees the superblocks on @devs say lost data before this open, which
-/// changes only the copy in memory; a bit each.
-fn marked(devs: &[CString], opts: &OptsGiven) -> u64 {
-    devs.iter()
-        .filter_map(|d| read_super_silent(d, &mut opts.clone()).ok())
-        .filter_map(|h| h.sb().field::<SbFieldExt>().map(|e| e.btrees_lost_data()))
+/// The btrees the superblocks say lost data before this open, which changes only the
+/// copy in memory; a bit each.
+fn marked(newest: &[Newest<'_>]) -> u64 {
+    newest
+        .iter()
+        .filter_map(|(_, h)| h.sb().field::<SbFieldExt>().map(|e| e.btrees_lost_data()))
         .flat_map(|lost| (0..BTREES).filter(move |&b| lost.has(Btree(b))))
         .fold(0, |bits, b| bits | 1 << b)
-}
-
-/// The journal's part of @fs, just opened from @devs: a clean filesystem's
-/// isn't read.
-fn journal(fs: &Fs, devs: &[CString], opts: &OptsGiven) -> Journal {
-    let Some(keys) = fs.journal_keys_get() else {
-        return Journal::default();
-    };
-    let entries: Vec<_> = keys
-        .value()
-        .all_replays()
-        .map(|(i, j)| (j.seq.get(), !i.ignored(), i.csum_good))
-        .collect();
-    Journal::new(&entries, || skipped(devs, opts))
-}
-
-/// The journal sequence numbers the superblocks on @devs say an earlier
-/// recovery skipped. The open adds its own, in memory: not those.
-fn skipped(devs: &[CString], opts: &OptsGiven) -> Vec<Range<u64>> {
-    let mut skipped = Vec::new();
-    for h in devs
-        .iter()
-        .filter_map(|d| read_super_silent(d, &mut opts.clone()).ok())
-    {
-        if let Some(f) = h.sb().field::<SbFieldJournalSeqBlacklist>() {
-            skipped.extend(f.start.iter().map(|r| r.start.get()..r.end.get()));
-        }
-    }
-    skipped
 }
 
 fn checksum_errors(fs: &Fs) -> i64 {
@@ -405,36 +429,60 @@ fn gone(made_up: u64, keys: u64, nodes: u64) -> u64 {
 /// What was found, for the line that names it.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Found {
+    /// The copies of a superblock without a checksum do not say the same.
+    superblock: bool,
     /// The open repaired something no btree's loss explains.
     repaired: bool,
     /// Journal entries replayed with a wrong checksum.
     journal: usize,
+    /// The state that is read is not the newest.
+    older: Option<Older>,
     /// Reads of a device that failed, though another copy may have been good.
     failed_reads: u64,
     /// `fs/` met an inconsistency.
     other: bool,
     /// The btrees that lost data.
     btrees: Vec<String>,
+    /// A name can be lost by that of the btrees.
+    names: bool,
 }
 
 impl Found {
     fn any(&self) -> bool {
-        self.repaired
+        self.superblock
+            || self.repaired
             || self.journal != 0
+            || self.older.is_some()
             || self.failed_reads != 0
             || self.other
             || !self.btrees.is_empty()
+    }
+
+    /// Whether it can be why a name is not found.
+    fn hides_names(&self) -> bool {
+        self.names
+            || self.superblock
+            || self.repaired
+            || self.journal != 0
+            || self.older.is_some()
+            || self.other
     }
 }
 
 impl fmt::Display for Found {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut parts = Vec::new();
+        if self.superblock {
+            parts.push("the superblock: its copies differ".to_owned());
+        }
         if self.repaired {
             parts.push("the journal or a btree root, see above".to_owned());
         }
         if self.journal != 0 {
             parts.push(format!("journal entries: {}", self.journal));
+        }
+        if let Some(older) = self.older {
+            parts.push(older.to_string());
         }
         if self.failed_reads != 0 {
             parts.push(format!("failed reads of a disk: {}", self.failed_reads));
@@ -458,6 +506,8 @@ enum Cause {
     Marked,
     /// Damage met now; whether some was noted on the image before.
     Damaged { marked: bool },
+    /// Nothing but that the newest changes were left out.
+    Older,
 }
 
 /// Without all its devices a filesystem looks damaged: whether it is shows
@@ -548,6 +598,21 @@ impl Damage {
         }
     }
 
+    /// Whether an older state than the newest is read.
+    pub fn older(&self) -> bool {
+        self.found.older.is_some()
+    }
+
+    /// What to say of a path that leads nowhere, for want of a name or as it goes on
+    /// after a file, if this can be why.
+    pub fn hides_names(&self) -> Option<&'static str> {
+        self.found.hides_names().then_some(match self.cause {
+            Cause::DeviceMissing(..) => "the missing disk may be why",
+            Cause::Older => "it may be among the newest changes, which are left out",
+            _ => "the damage may be why",
+        })
+    }
+
     #[cfg(test)]
     pub fn of_a_missing_device() -> Self {
         Damage {
@@ -557,16 +622,40 @@ impl Damage {
     }
 
     #[cfg(test)]
+    pub fn of_an_older_state() -> Self {
+        Damage {
+            cause: Cause::Older,
+            found: Found {
+                older: Some(Older::new(4, 8)),
+                ..Found::default()
+            },
+        }
+    }
+
+    #[cfg(test)]
     pub fn of_btrees(btrees: &[&str]) -> Self {
         Damage {
             cause: Cause::Damaged { marked: false },
             found: Found {
                 btrees: btrees.iter().map(|&b| b.to_owned()).collect(),
+                names: (0..BTREES)
+                    .map(Btree)
+                    .any(|b| leads_to_names(b) && btrees.contains(&b.to_string().as_str())),
                 ..Found::default()
             },
         }
     }
 }
+
+/// What an older state is, in the words that scripts/images/hostile.py looks for.
+pub const OLDER: &str = "this is an older state of the image";
+
+/// What to do about an older state and nothing else. A computer that mounts it writable goes on
+/// from there, and drops what is left out for good (fs/journal/seq_blacklist.rs).
+const ADVICE_OLDER: &str = "Export the files first, and see whether something is missing. Until \
+                            you know, keep the original as it is, and do not use the disk on a \
+                            Linux computer: that goes on from this older state. `--rescue` \
+                            cannot bring back what was left out.";
 
 /// What to do about damage, for somebody who is no programmer.
 const ADVICE: &str = "Rescue your files first: `bcm export` copies the good ones, `bcm export \
@@ -576,12 +665,21 @@ const ADVICE: &str = "Rescue your files first: `bcm export` copies the good ones
                       original as it is, and repair only a copy.";
 
 /// Two lines, so that with a command's own error it is three: what happened;
-/// what to do, and what an expert asks for.
+/// what to do, and what an expert asks for. Before them a line on an older state, if there is
+/// more than that.
 impl fmt::Display for Damage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const MAY: &str = "files may be missing or wrong. What was read is still there.";
         const STAYS: &str = "stays until a repair.";
+        if self.older() {
+            write!(
+                f,
+                "{OLDER}: the newest changes in it are damaged, or a power cut stopped them, and \
+                 are left out. Newer files or changes can be missing.\nbcm: "
+            )?;
+        }
         match self.cause {
+            Cause::Older => return write!(f, "{ADVICE_OLDER} ({})", self.found),
             Cause::DeviceMissing(given, devices) => write!(
                 f,
                 "{}: {MAY}\nbcm: {}",
@@ -636,6 +734,75 @@ mod tests {
     }
 
     #[test]
+    fn only_what_finds_the_data_of_files_hides_no_name() {
+        for b in [
+            Btree::inodes,
+            Btree::dirents,
+            Btree::subvolumes,
+            Btree::snapshots,
+            Btree(63),
+        ] {
+            assert!(leads_to_names(b), "{b}");
+        }
+        for b in [Btree::extents, Btree::reflink, Btree::logged_ops] {
+            assert!(!leads_to_names(b), "{b}");
+        }
+        assert_eq!(Damage::of_btrees(&["extents"]).hides_names(), None);
+        assert_eq!(Damage::of_btrees(&["reflink"]).hides_names(), None);
+        assert_eq!(Damage::of_a_missing_device().hides_names(), None);
+        let lost = Damage::of_btrees(&["extents", "dirents"]);
+        assert!(lost.hides_names().unwrap().contains("the damage may"));
+        let elsewhere = Damage {
+            cause: Cause::DeviceMissing(1, 2),
+            ..lost
+        };
+        assert!(
+            elsewhere
+                .hides_names()
+                .unwrap()
+                .contains("missing disk may")
+        );
+        let found = |repaired, journal, other| Found {
+            repaired,
+            journal,
+            other,
+            ..Found::default()
+        };
+        assert!(!found(false, 0, false).hides_names());
+        for found in [
+            found(true, 0, false),
+            found(false, 1, false),
+            found(false, 0, true),
+        ] {
+            assert!(found.hides_names(), "{found}");
+        }
+    }
+
+    #[test]
+    fn copies_of_a_superblock_that_differ_are_damage() {
+        let mut w = watch();
+        assert_eq!(w.superblock_damage((1, 1)), None);
+        w.superblocks.unchecked = true;
+        assert!(w.unchecked_superblock());
+        assert_eq!(w.superblock_damage((1, 1)), None);
+        w.superblocks.differ = true;
+        let damage = w.superblock_damage((1, 1)).unwrap();
+        assert_eq!(damage.state(), State::Damaged);
+        assert!(damage.hides_names().is_some());
+        let said = damage.to_string();
+        assert!(said.starts_with("the image is damaged: "), "{said}");
+        assert!(
+            said.ends_with(" (Damaged: the superblock: its copies differ)"),
+            "{said}"
+        );
+
+        let said = w.superblock_damage((1, 2)).unwrap().to_string();
+        assert!(said.starts_with("a device of this filesystem is missing (1 of 2 found): "));
+        assert!(said.contains("Give all its image files together"), "{said}");
+        assert!(said.ends_with("its copies differ)"), "{said}");
+    }
+
+    #[test]
     fn cut_off_changes_matter_unless_it_was_shut_down_cleanly() {
         assert!(matters(Btree::logged_ops, 1, false));
         assert!(!matters(Btree::logged_ops, 1, true));
@@ -664,51 +831,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_a_replayed_entry_or_the_newest_counts() {
-        let of = |unverified, torn| Journal { unverified, torn };
-        let (good, bad) = (true, false);
-        for (entries, want) in [
-            (vec![], of(0, false)),
-            (vec![(14, true, good), (15, true, good)], of(0, false)),
-            (vec![(14, true, bad), (15, true, good)], of(1, false)),
-            (vec![(14, true, bad), (15, true, bad)], of(2, false)),
-            // left out: older than what is replayed, or never flushed
-            (vec![(13, false, bad), (14, true, good)], of(0, false)),
-            (vec![(14, true, good), (15, false, good)], of(0, false)),
-            // the newest
-            (vec![(14, true, good), (15, false, bad)], of(0, true)),
-            (vec![(15, false, bad)], of(0, true)),
-        ] {
-            assert_eq!(Journal::new(&entries, Vec::new), want, "{entries:?}");
-        }
-    }
-
-    #[test]
-    fn an_entry_missing_above_the_newest_replayed_is_a_torn_one() {
-        let torn = |above: &[u64], unused: &[(u64, u64)]| {
-            let mut entries = vec![(13, true, true), (14, true, true), (15, true, true)];
-            entries.extend(above.iter().map(|&seq| (seq, false, true)));
-            let unused = || unused.iter().map(|r| r.0..r.1).collect();
-            Journal::new(&entries, unused).torn
-        };
-        assert!(torn(&[17, 18], &[]), "16's header is destroyed");
-        assert!(torn(&[16, 18], &[]));
-        assert!(!torn(&[16, 17], &[]), "never flushed");
-        assert!(!torn(&[], &[]), "nothing shows a lost last one");
-        // an earlier recovery went on past what a crash may have left
-        assert!(!torn(&[16, 4200, 4201], &[(17, 4200)]));
-        assert!(!torn(&[4200], &[(100, 4200), (16, 101)]));
-        assert!(torn(&[16, 4200], &[(18, 4200)]));
-        assert!(torn(&[4200, 4202], &[(16, 4200)]));
-        assert!(torn(&[u64::MAX], &[]));
-        // one missing below the newest is an error of the open
-        let below = [(13, true, true), (15, true, true)];
-        assert!(!Journal::new(&below, Vec::new).torn);
-    }
-
     fn watch() -> Watch {
         Watch {
+            superblocks: Superblocks::default(),
+            marked: 0,
             repaired: false,
             journal: Journal::default(),
             rootless: 0,
@@ -797,6 +923,38 @@ mod tests {
         assert_eq!(cause(2, 2, true, false), Marked);
         assert_eq!(cause(1, 1, true, true), Damaged { marked: true });
         assert_eq!(cause(1, 1, false, true), Damaged { marked: false });
+    }
+
+    #[test]
+    fn an_older_state_is_said_alone_and_before_any_other_damage() {
+        const NAMED: &str = "journal entries left out: all after 4, the newest seen is 8";
+        let alone = Damage::of_an_older_state();
+        assert_eq!(alone.state(), State::Damaged);
+        assert!(alone.hides_names().unwrap().contains("newest changes"));
+        let said = alone.to_string();
+        assert!(said.starts_with("this is an older state of the image: "));
+        assert!(said.contains("Newer files or changes can be missing."));
+        assert!(said.contains("a power cut"), "{said}");
+        assert!(said.ends_with(&format!(" ({NAMED})")), "{said}");
+        assert!(!said.contains("the image is damaged"), "{said}");
+        assert_eq!(said.lines().count(), 2);
+
+        for (cause, words) in [
+            (Cause::Damaged { marked: false }, "the image is damaged: "),
+            (Cause::Marked, "marked as having lost data earlier"),
+            (Cause::DeviceMissing(1, 2), "a device of this filesystem"),
+        ] {
+            let said = Damage {
+                cause,
+                ..Damage::of_an_older_state()
+            }
+            .to_string();
+            let lines: Vec<_> = said.lines().collect();
+            assert_eq!(lines.len(), 3, "{said}");
+            assert!(lines[0].starts_with(OLDER), "{said}");
+            assert!(lines[1].contains(words), "{said}");
+            assert!(lines[2].ends_with(&format!(" (Damaged: {NAMED})")));
+        }
     }
 
     #[test]

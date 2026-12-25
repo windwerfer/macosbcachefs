@@ -1,8 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Makes the two reports SonarCloud imports, for crates/, in the repository's root: clippy-report.json, with paths
-# from there, and lcov.info, the coverage of the unit tests on Linux. Needs cargo-llvm-cov and the component
-# llvm-tools. A finding does not fail it: lint.sh is the gate.
+# Makes the reports SonarCloud imports, in the repository's root: for crates/ clippy-report.json, with paths from
+# there, and lcov.info, the coverage of the unit tests on Linux; for check.py and hostile.py in scripts/images
+# coverage.xml, that of their own tests. Needs cargo-llvm-cov, the component llvm-tools and Python's coverage (Ubuntu: python3-coverage).
+# A finding does not fail it: lint.sh is the gate.
 # usage: scripts/sonar-reports.sh
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -11,6 +12,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/lib.sh
 . "$ROOT/scripts/lib.sh"
 [[ -f "$ENGINE/Cargo.toml" ]] || die "no engine in $ENGINE; run scripts/apply-patches.sh"
+python3 -I -c 'import coverage' 2> /dev/null || die "Python's coverage is missing (Ubuntu: python3-coverage)"
 
 export CARGO_TARGET_DIR=$OUT/target-sonar
 cd "$ROOT/crates"
@@ -41,4 +43,11 @@ with open(sys.argv[1]) as source, open(sys.argv[2], "w") as report:
         report.write(json.dumps(message) + "\n")
 EOF
 cargo llvm-cov --locked --workspace --lcov --output-path "$ROOT/lcov.info"
-echo "sonar-reports: ok: clippy-report.json and lcov.info ($(grep -c '^SF:' "$ROOT/lcov.info") source files)"
+
+cd "$ROOT"
+scripts/images/fetch.sh
+export COVERAGE_FILE=$TMPDIR/check.coverage
+python3 -I -m coverage run --include="$ROOT/scripts/images/check.py,$ROOT/scripts/images/hostile.py" scripts/images/test_check.py
+python3 -I -m coverage xml -o coverage.xml
+rm -f "$COVERAGE_FILE"
+echo "sonar-reports: ok: clippy-report.json, coverage.xml and lcov.info ($(grep -c '^SF:' "$ROOT/lcov.info") source files)"

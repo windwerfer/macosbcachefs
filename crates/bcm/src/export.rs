@@ -9,7 +9,9 @@ use crate::out::{Out, free, gone, is_full, removed, written};
 use crate::plan::{Plan, Planned, TOP};
 use crate::report::Report;
 use crate::rescue::{Stepped, salvage};
-use crate::walk::{Tree, below, follow, host_shown, kind, mode, of, pieces, shown, walk};
+use crate::walk::{
+    Tree, below, follow, host_shown, kind, mode, of, other_kind, pieces, shown, walk,
+};
 use crate::{advice, host, within_limit};
 use bcm_core::error::{Class, Error, Result};
 use bcm_core::listing::{Kind, join};
@@ -64,20 +66,10 @@ pub fn export(
     report: &mut Report<'_>,
 ) -> Result<()> {
     let max_output = how.max_output;
-    let way = follow(img, path)?;
-    let (top, top_u) = (way.inum, way.inode);
-    if kind(&top_u).map_err(|e| of(path, e))? != Kind::Dir {
-        return Err(Error::new(
-            Class::Usage,
-            format!("{}: not a directory", shown(path)),
-        ));
-    }
-    let mut plan = Plan::new((top, &top_u), img.memory());
-    report.keep();
-    let planned = walk(img, path, (top, top_u), true, report, &mut |e| plan.add(e));
-    planned.map_err(|e| match e.class {
-        Class::TooBig => of(path, Error::new(e.class, e.msg + "; nothing was written")),
-        _ => e,
+    let mut plan = planned(img, path, report).inspect_err(|e| {
+        if matches!(e.class, Class::Read | Class::NotFound) {
+            report.nothing_copied();
+        }
     })?;
     let damaged = report.any_unread() || img.damaged();
     if damaged && how.good() {
@@ -134,6 +126,26 @@ pub fn export(
     let files = export.files;
     report.ended(files, how.rescue, stopped, |text| export.write_list(text));
     done
+}
+
+/// All that is below @path. What cannot be read of it is noted in @report, but
+/// without @path itself there is nothing.
+fn planned(img: &dyn Tree, path: &[Vec<u8>], report: &mut Report<'_>) -> Result<Plan> {
+    let way = follow(img, path)?;
+    let (top, top_u) = (way.inum, way.inode);
+    if kind(&top_u).map_err(|e| of(path, e))? != Kind::Dir {
+        return Err(other_kind(img, path, top, "not a directory"));
+    }
+    let mut plan = Plan::new((top, &top_u), img.memory());
+    report.keep();
+    let read = walk(img, path, (top, top_u), true, report, &mut |e| {
+        plan.add(e).map(|()| Evidence::default())
+    });
+    read.map_err(|e| match e.class {
+        Class::TooBig => of(path, Error::new(e.class, e.msg + "; nothing was written")),
+        _ => e,
+    })?;
+    Ok(plan)
 }
 
 /// Why a file of @size bytes is left out, with @room left of the limit @max.
@@ -629,8 +641,12 @@ impl<'a> Export<'a> {
         } else if !above && (self.img.doubtful_names(e.inum) || file()) {
             report.unread_folder(&path, DOUBTFUL_NAMES);
         } else {
-            if entry.is_empty() && evidence.index.as_deref() == Some("inodes") {
-                let why = evidence.reasons(damaged).join("; ");
+            // below a doubted directory its own entry has not been said yet
+            let mut why = entry;
+            if why.is_empty() && evidence.of_the_inodes() {
+                why = evidence.reasons(damaged).join("; ");
+            }
+            if !why.is_empty() {
                 report.unverified_folder(&path, format_args!("{why}; {MAY_BE_WRONG}"));
             }
             if !above {
@@ -1558,6 +1574,30 @@ mod tests {
             "{said}"
         );
         assert!(!said.contains("--rescue"), "{said}");
+    }
+
+    #[test]
+    fn with_the_whole_index_in_doubt_each_folder_is_named_too() {
+        let to = Scratch::new("folder-journal");
+        let img = TestTree::new()
+            .damaged()
+            .doubtful_dir("")
+            .dir("d")
+            .unverified_by("d", crate::doubt::ALL)
+            // the btrees can be of different ages then, and so contradict each other
+            .dir("e")
+            .unverified_by("e", crate::doubt::ALL)
+            .wrong_entry("e")
+            .dir("e/f")
+            .wrong_entry("e/f");
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 6, "{said}");
+        let line = format!("; {MAY_BE_WRONG}");
+        for path in ["d", "e", "e/f"] {
+            let start = format!("not verified: /{path}: ");
+            let named = |l: &&String| l.starts_with(&start) && l.ends_with(&line);
+            assert_eq!(list(&to).iter().filter(named).count(), 1, "{path}: {said}");
+        }
     }
 
     #[test]
@@ -2528,8 +2568,37 @@ mod tests {
         let to = Scratch::new("top");
         let (code, said) = exported(&TestTree::new().cut_dir(""), &to);
         assert_eq!(code, 6, "{said}");
-        assert_eq!(lines(&said).last(), Some(&"/: reading a directory: EIO"));
+        assert_eq!(
+            said,
+            "bcm: Export finished, but nothing was copied: /: reading a directory: EIO\n"
+        );
         assert!(!to.0.exists());
+
+        // the inode of what is to be exported
+        let img = TestTree::new().no_inode("d");
+        let (code, said) =
+            ended(|report| export(&img, &System, &[b"d".to_vec()], &to.0, WHOLE, report));
+        assert_eq!(code, 6, "{said}");
+        let last = "bcm: Export finished, but nothing was copied: inode 1:";
+        assert!(said.starts_with(last), "{said}");
+        assert!(!to.0.exists());
+
+        // not a folder, or nobody can tell
+        for (index, want) in [("extents", 2), ("inodes", 6), (crate::doubt::ALL, 6)] {
+            let img = TestTree::new().file("f", b"1").unverified_by("f", index);
+            let (code, said) =
+                ended(|report| export(&img, &System, &[b"f".to_vec()], &to.0, WHOLE, report));
+            assert_eq!(code, want, "{index}: {said}");
+            assert!(said.contains("/f: not a directory"), "{said}");
+            assert_eq!(said.contains("nothing was copied: "), want == 6, "{said}");
+        }
+
+        // on a sound image it is only a wrong path
+        let img = TestTree::new();
+        let (code, said) =
+            ended(|report| export(&img, &System, &[b"d".to_vec()], &to.0, WHOLE, report));
+        assert_eq!((code, said.lines().count()), (5, 1), "{said}");
+        assert!(!said.contains("Export"), "{said}");
     }
 
     /// Everything another export would be right to leave alone: the mode and time

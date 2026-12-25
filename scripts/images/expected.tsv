@@ -1,14 +1,19 @@
 # Where bcm's answer may differ from the image's truth, and why. Written by hand from the rules of the export, never
 # from an answer. check.py fails on any other difference, and on a line here that does not occur. Tab-separated.
+# ROW and COMMAND can be several, separated by commas.
 # WHEN is any, or macos: the default volume of a Mac, APFS that ignores case.
 #
-# The lines "* volume" say how that volume differs from Linux's; the other macos lines follow from them. They are what is
-# expected from documentation, NOT YET SEEN ON A MAC: which error a name that is not UTF-8 gives, that two spellings
-# of one letter are one name, that a name comes back as it was given, and the error for a long link target. check.py --export
-# tries each and prints what it finds, so its first run on a Mac settles them; a wrong line fails.
+# The lines "* volume" say how that volume differs from Linux's; the other macos lines follow from them. They were written
+# from documentation, and were right on macOS 15 and 26 (docs/works.md): which error a name that is not UTF-8 gives, that two
+# spellings of one letter are one name, that a name comes back as it was given, and the error for a long link target.
+# check.py --export tries each and prints what it finds; a wrong line fails.
 #
 # The row casefold has no line: no two of its names are the same without case, and its letters beyond ASCII are composed.
-# If a Mac gave names back decomposed, that row would fail.
+# If a volume gave names back decomposed, that row would fail.
+# The rows wrong-entries, cut-off, cut-off-clean and damaged-inodes are the row trust with the damage that their ops in
+# bcachefs-test-images name, and their lines follow from those ops: "not read" and "not verified" are what bcm must name,
+# a line of cat is a path that must be refused, a line of rescue is a file that `export --rescue` saves, and the file of trust with
+# its data. What has its inode in the damaged node of damaged-inodes depends on the build: check.py has it from damaged.tsv.
 # WHEN	ROW	COMMAND	DIFFERENCE	REASON
 macos	*	volume	a name that is not UTF-8: refused with EILSEQ	APFS holds names as UTF-8
 macos	*	volume	README and Readme: one name	APFS ignores case, unless formatted otherwise
@@ -24,3 +29,69 @@ macos	names	export	missing n/Readme	the same name as README, which comes first
 macos	names	export	exit 7	names were left out
 macos	symlinks	export	missing symlinks/long-target	its target is too long
 macos	symlinks	export	exit 7	a link was left out
+any	trust,wrong-entries,cut-off,cut-off-clean,damaged-inodes	export	missing nodes/block	a special file is not copied
+any	trust,wrong-entries,cut-off,cut-off-clean,damaged-inodes	export	missing nodes/char	a special file is not copied
+any	trust,wrong-entries,cut-off,cut-off-clean,damaged-inodes	export	missing nodes/pipe	a special file is not copied
+any	trust,wrong-entries,cut-off,cut-off-clean,damaged-inodes	export	missing nodes/socket	a special file is not copied
+any	wrong-entries	list,export,rescue	not read: names/to-file	it leads to the inode of names/good.txt
+any	wrong-entries	list,export,rescue	not read: names/to-folder	it leads to the inode of names/folder
+any	wrong-entries	list,export,rescue	not read: names/to-subvolume	it leads to the root of vols/a
+any	wrong-entries	list,export,rescue	not read: kinds/file-as-folder	its entry says directory, its inode file
+any	wrong-entries	list	only in image: kinds/file-as-folder	it is refused
+any	wrong-entries	list,export,rescue	not read: kinds/file-as-link	its entry says symlink, its inode file
+any	wrong-entries	list	only in image: kinds/file-as-link	it is refused
+any	wrong-entries	list,export,rescue	not read: kinds/folder-as-file	its entry says file, its inode directory
+any	wrong-entries	list	only in image: kinds/folder-as-file	it is refused
+any	wrong-entries	list,export,rescue	not read: kinds/link-as-file	its entry says file, its inode symlink
+any	wrong-entries	list	only in image: kinds/link-as-file	it is refused
+any	wrong-entries	list,export,rescue	not read: links/a/lost	its inode remembers links/b/lost, which is gone
+any	wrong-entries	list	only in image: links/a/lost	it is refused
+any	wrong-entries	list,export,rescue	not read: text/gone	its target has no data
+any	wrong-entries	list	only in image: text/gone	it is refused
+any	wrong-entries	list,export,rescue	not read: text/longer	its inode says 16 bytes, its target has 8
+any	wrong-entries	list	only in image: text/longer	it is refused
+any	wrong-entries	export,rescue	not verified: kinds/folder-as-file/inside.txt	the entry of its folder is wrong
+any	wrong-entries	list	only in image: kinds/folder-as-file/inside.txt	its folder is refused
+any	wrong-entries	list	only in image: links/b/lost	this entry was deleted: nothing in its folder shows that
+any	wrong-entries	cat	names/to-file: exit 6, no output	it leads to the inode of names/good.txt
+any	wrong-entries	cat	names/to-folder/inside.txt: exit 6, no output	the entry of its folder is wrong
+any	wrong-entries	cat	names/to-subvolume/empty: exit 6, no output	the entry of its folder is wrong
+any	wrong-entries	cat	kinds/file-as-folder: exit 6, no output	its entry says directory, its inode file
+any	wrong-entries	cat	kinds/file-as-link: exit 6, no output	its entry says symlink, its inode file
+any	wrong-entries	cat	kinds/folder-as-file/inside.txt: exit 6, no output	the entry of its folder is wrong
+any	wrong-entries	cat	links/a/lost: exit 6, no output	its inode remembers links/b/lost, which is gone
+any	wrong-entries	cat	links/b/lost: exit 5, no output	this entry was deleted
+any	wrong-entries	export	only in bcm: names/to-folder	made empty, and named: its contents are in their right place
+any	wrong-entries	export	only in bcm: names/to-subvolume	made empty, and named: its contents are in their right place
+any	wrong-entries	export	kinds/folder-as-file: perm image 0755, bcm 0700	made, but its inode may be another's, so it does not get its mode
+any	wrong-entries	export	missing kinds/folder-as-file/inside.txt	it cannot be verified: the entry of its folder is wrong
+any	wrong-entries	export	missing kinds/file-as-folder	it is damaged
+any	wrong-entries	export	missing kinds/file-as-link	it is damaged
+any	wrong-entries	export	missing kinds/link-as-file	it is damaged
+any	wrong-entries	export	missing links/a/lost	it is damaged
+any	wrong-entries	export	missing text/gone	it is damaged
+any	wrong-entries	export	missing text/longer	it is damaged
+any	wrong-entries	export	missing links/b/lost	this entry was deleted
+any	wrong-entries	export	missing without a word: links/b/lost	nothing in its folder shows that it was there
+any	wrong-entries	rescue	names/to-file.incomplete: the data of names/good.txt	all of it can be read
+any	wrong-entries	rescue	kinds/file-as-folder.incomplete: the data of kinds/file-as-folder	all of it can be read
+any	wrong-entries	rescue	kinds/file-as-link.incomplete: the data of kinds/file-as-link	all of it can be read
+any	wrong-entries	rescue	kinds/folder-as-file/inside.unverified.txt: the data of kinds/folder-as-file/inside.txt	all of it can be read
+any	wrong-entries	rescue	links/a/lost.incomplete: the data of links/a/lost	all of it can be read
+any	cut-off,cut-off-clean	list,export,rescue	not read: cut/truncated.bin	a truncate of it was begun
+any	cut-off,cut-off-clean	list	only in image: cut/truncated.bin	it is refused
+any	cut-off,cut-off-clean	cat	cut/truncated.bin: exit 6, right content	a truncate of it was begun, but nothing was moved yet
+any	cut-off,cut-off-clean	export	missing cut/truncated.bin	it is damaged
+any	cut-off,cut-off-clean	rescue	cut/truncated.bin.incomplete: the data of cut/truncated.bin	all of it can be read
+any	cut-off,cut-off-clean	list,export,rescue	not read: cut/inserted.bin	an insert of it was begun
+any	cut-off,cut-off-clean	list	only in image: cut/inserted.bin	it is refused
+any	cut-off,cut-off-clean	cat	cut/inserted.bin: exit 6, right content	an insert of it was begun, but nothing was moved yet
+any	cut-off,cut-off-clean	export	missing cut/inserted.bin	it is damaged
+any	cut-off,cut-off-clean	rescue	cut/inserted.bin.incomplete: the data of cut/inserted.bin	all of it can be read
+any	cut-off,cut-off-clean	list,export,rescue	not read: cut/collapsed.bin	a collapse of it was begun
+any	cut-off,cut-off-clean	list	only in image: cut/collapsed.bin	it is refused
+any	cut-off,cut-off-clean	cat	cut/collapsed.bin: exit 6, right content	a collapse of it was begun, but nothing was moved yet
+any	cut-off,cut-off-clean	export	missing cut/collapsed.bin	it is damaged
+any	cut-off,cut-off-clean	rescue	cut/collapsed.bin.incomplete: the data of cut/collapsed.bin	all of it can be read
+any	damaged-inodes	list	many/d07: perm image 0755, bcm 0754	the bit that was changed
+any	damaged-inodes	export	many/d07: perm image 0755, bcm 0754	the bit that was changed

@@ -44,7 +44,8 @@ struct Node {
     bad: Vec<Range<usize>>,
     doubt: Option<u64>,
     /// What leads to it is damaged.
-    unverified: bool,
+    /// The part of the index that is damaged, if one is.
+    unverified: Option<&'static str>,
     cut_off: bool,
     unchecked: bool,
     /// Where its extents are cannot be read here.
@@ -183,9 +184,14 @@ impl TestTree {
     }
 
     /// What leads to @path is damaged.
-    pub fn unverified(mut self, path: &str) -> Self {
+    pub fn unverified(self, path: &str) -> Self {
+        self.unverified_by(path, "inodes")
+    }
+
+    /// The part @index of what leads to @path is damaged.
+    pub fn unverified_by(mut self, path: &str, index: &'static str) -> Self {
         let file = self.find(path);
-        self.nodes.get_mut(&file).unwrap().unverified = true;
+        self.nodes.get_mut(&file).unwrap().unverified = Some(index);
         self
     }
 
@@ -432,11 +438,17 @@ impl Tree for TestTree {
             missing,
         });
         Evidence {
-            index: node.unverified.then(|| "inodes".into()),
+            index: node.unverified.map(Into::into),
             unchecked: node.unchecked,
             ..Evidence::of_the_extents(doubt, self.damaged)
         }
         .and(self.cut_off(file.0))
+    }
+
+    fn inode_evidence(&self, file: SubvolInum) -> Evidence {
+        let index = self.nodes[&file.inum].unverified;
+        let of_it = index.map(Evidence::of_the_index);
+        of_it.filter(Evidence::of_the_inodes).unwrap_or_default()
     }
 
     fn names_back(&self, dir: Inode<'_>, name: &[u8]) -> Evidence {

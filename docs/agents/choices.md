@@ -2,6 +2,55 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: After an open that replayed a journal, `bcm` reads the first block of every bucket of the journal, one after another,
+  and whole only those that can hold something newer than what was replayed: a search by halves, as `fs/` has it, is what a
+  damaged bucket misleads. More than 1,048,576 buckets on one disk are not looked at, and the answer is exit code 6.
+- 2026-12-25: A bucket that cannot be read again is exit code 6 after a replay, as nobody can tell what was in it, and the search ends
+  there: each further error can take a dying disk many seconds. On a disk marked clean it is the note alone: the state that is
+  read is whole.
+- 2026-12-25: An entry whose checksum is right once its magic is put back counts as a flush, and so does one with a wrong checksum
+  where the next one should be, whatever its number: alone it is the note, with another lost flush exit code 6. Other bits are
+  not tried ([G28](../gaps.md)).
+- 2026-12-25: A journal that was not shut down cleanly gives a note and exit code 0 if `fs/` went back by one flush at most, and
+  exit code 6 if it was more or cannot be told: the owner wants a disk that was only not removed safely to be no error. Missing
+  numbers alone, however many, are the note, as the Windows project does it: most were never flushed. A whole flush that was not
+  read is damage, as it was written only after all before it. The note gives the time of the last mount, of several disks the
+  oldest, and none if they lie more than a minute apart: a computer writes what was saved much later, so no time before the end
+  is sure. No time if it is before 2015, in the future or later than the newest journal entry, by the clock that wrote both. The
+  files keep their own names.
+- 2026-12-25: The superblock says "clean" for some seconds after a mount, and `fs/` then does not read the journal. `bcm` looks in
+  the last journal bucket and the next one for an entry newer than the mark, and gives the same note. The entry must be whole and
+  not older than the last mount: an older one was lost in an earlier use ([G53](../gaps.md)).
+- 2026-12-25: The checksums of one bucket are calculated over twice its size at most: each block of a hostile one can begin an entry
+  that claims all the rest. A flush left over then counts as one that cannot be told; entries that were never flushed do not.
+- 2026-12-25: "Not a directory" and "not a regular file" are exit code 6, not 2, if nobody can verify the very inode that says so,
+  as `list` asks. Damage elsewhere in the image leaves them 2: `cat` of a folder is a mistake, whatever data is lost.
+- 2026-12-25: The superblocks are read again once for an open, and what is needed of them is kept: a layout can claim 61 copies of
+  32 MiB, and what is lost is asked for each file of an export.
+- 2026-12-25: `bcm list` names each entry whose inode nobody can verify, by what `export` asks too: the nodes that lead to the
+  inode, and damage that is tied to no file. It prints the line all the same. That is one more look at those nodes for each entry,
+  on a sound image too: a cheaper test first could miss a node whose damage is seen only when it is read.
+- 2026-12-25: A path that is not found gives exit code 6 if anything a path is looked up through is known to be damaged,
+  anywhere in the image: the four btrees of names, inodes, subvolumes and snapshots, the journal or the superblock. Whether it is
+  the very node is not asked: a wrong 6 on a damaged image costs less than a wrong 5. Damage to the data alone leaves it 5.
+- 2026-12-25: `bcm` compares the copies of a superblock only if that has no checksum: with one, `fs/` refuses a damaged copy
+  itself. Copies that differ make every file of an export "not verified", so one changed bit in one copy is enough for
+  an export to skip every file, and `--rescue` saves them: the fields hold what all times and sizes are counted
+  in. Each copy is read through `fs/`'s own option `sb`, so no upstream file changes ([G37](../gaps.md)).
+- 2026-12-25: `hostile.py` is a program of its own beside `check.py`, whose reader and bundle it uses, and an option of `check.sh`:
+  it judges by other rules, and needs nothing built or recorded that is not there. A copy is compared with the image and its
+  changed bits after every run of `bcm`, not hashed: that is quicker, and says the same.
+- 2026-12-25: What a damaged image leaves undecided is counted by its cause and printed, not taken for right in silence. An older
+  state is allowed only where a journal is read and the damage lies in it, by the superblock's own list of its buckets.
+- 2026-12-25: The memory of `bcm` in the image checks is what it holds (`ru_maxrss`, and `ps` while it runs), 2 GiB at most. No
+  `RLIMIT_AS`: the engine reserves gigabytes of address space.
+- 2026-12-25: The lies in the tests of `check.py` are named steps, not Python code that the stand-in runs: SonarCloud was right
+  that code out of a data file is bad style. Three of its rules are off for `check.py` alone (`sonar-project.properties`): it is a
+  developer's tool that opens the paths given to it, and rule 2.4 fixes its folder below `/var/tmp`.
+- 2026-12-25: The damage for `trust.rs` is in four copies of one healthy image, many cases in one: each more image costs every
+  Mac a listing, two exports and some reads. The row's differences are lines of `expected.tsv`, not code.
+- 2026-12-25: A file whose length was being changed counts as damaged after a clean shutdown too: the key says that the change
+  is not finished, whatever the superblock says.
 - 2026-12-25: The profile of goal 2 is all of `windi-full` with two more rows, `bundle.sh full`: `main` runs it on four Macs, a test
   branch `small`. It costs half as much again as `small` ([works](../works.md)) and adds lz4, gzip, large folders and many snapshots.
 - 2026-12-25: A `.DS_Store` that is in the target does not end an export, as any other file does: Finder makes one as soon as the

@@ -4,7 +4,7 @@
 //! upstream's `list` and `fusemount` open one. Names are bytes throughout.
 
 use crate::damage::{Damage, Watch, devices_given, missing_devices, not_all_given};
-use crate::doubt::{Doubt, Evidence, Extent, Extents, Said};
+use crate::doubt::{ALL, Doubt, Evidence, Extent, Extents, Said};
 use crate::report::Notes;
 use crate::trust::{self, CutOff, Named};
 use crate::walk::{File, Listed, Tree, host_shown};
@@ -150,7 +150,6 @@ fn read_only_opts() -> OptsGiven {
 
 pub struct Image {
     fs: OpenFs,
-    devs: Vec<CString>,
     watch: Watch,
     /// Read when first asked for.
     cut_off: OnceCell<CutOff>,
@@ -184,12 +183,12 @@ impl Image {
             }
             e
         };
+        let as_opened = opts;
         let fs = OpenFs::open(devs.iter().map(|d| d.as_c_str()), &mut opts, key.as_ref())
             .map_err(not_opened)?;
-        let watch = Watch::new(&fs, &devs, &read_only_opts());
+        let watch = Watch::new(&fs, &devs, &as_opened);
         Ok(Image {
             fs,
-            devs,
             watch,
             cut_off: OnceCell::new(),
         })
@@ -202,15 +201,20 @@ impl Image {
     /// What the reads so far may have missed, the image being damaged or not
     /// all of it given; @unread, whether one of them failed.
     pub fn damage(&self, unread: bool) -> Option<Damage> {
-        self.watch
-            .damage(&self.fs, &self.devs, &read_only_opts(), unread)
+        self.watch.damage(&self.fs, unread)
+    }
+
+    /// What the superblocks show alone, which is all that open_super() reads.
+    pub fn superblock_damage(&self) -> Option<Damage> {
+        self.watch.superblock_damage(devices_given(&self.fs))
     }
 
     /// What to say of the image though nothing of it is known to be lost.
     pub fn notes(&self) -> Notes {
         let (given, devices) = devices_given(&self.fs);
         Notes {
-            torn: self.watch.torn(),
+            last_use: self.watch.last_use(),
+            unchecked_superblock: self.watch.unchecked_superblock(),
             missing: not_all_given(given, devices),
         }
     }
@@ -676,29 +680,32 @@ impl Tree for Image {
     }
 
     fn evidence(&self, (inum, bi): File<'_>) -> Evidence {
-        let mut keys = vec![
-            (
-                Btree::inodes,
-                spos(0, inum.inum, 0)..=spos(0, inum.inum, u32::MAX),
-            ),
-            (
-                Btree::extents,
-                spos(inum.inum, 0, 0)..=spos(inum.inum, u64::MAX, u32::MAX),
-            ),
-        ];
+        let mut keys = vec![(
+            Btree::extents,
+            spos(inum.inum, 0, 0)..=spos(inum.inum, u64::MAX, u32::MAX),
+        )];
         let (doubt, unchecked) = self.extents(inum, bi, &mut keys);
-        let index = if self.watch.untied(self.fs()) {
-            Some("all of it".to_owned())
-        } else {
+        let index = self.inode_evidence(inum).index.or_else(|| {
             let bad = |k: &&(Btree, _)| origin::damaged(self.fs(), k.0, &k.1);
             keys.iter().find(bad).map(|k| k.0.to_string())
-        };
+        });
         let extents = Evidence {
             index,
             unchecked,
             ..Evidence::of_the_extents(doubt, self.damaged())
         };
         extents.and(self.cut_off(inum))
+    }
+
+    fn inode_evidence(&self, file: SubvolInum) -> Evidence {
+        let inode = spos(0, file.inum, 0)..=spos(0, file.inum, u32::MAX);
+        if self.watch.untied(self.fs()) {
+            Evidence::of_the_index(ALL)
+        } else if origin::damaged(self.fs(), Btree::inodes, &inode) {
+            Evidence::of_the_index(&Btree::inodes.to_string())
+        } else {
+            Evidence::default()
+        }
     }
 
     fn names_back(&self, (dir, dir_u): File<'_>, name: &[u8]) -> Evidence {

@@ -81,7 +81,8 @@ Siblings in the parent folder: `winbcachefs` and `androidbcachefs` (same engine,
 | The RCU stress test, optimized, on Apple Silicon: after a change to the RCU in `os/macos_user/`. Takes 15 minutes | `scripts/test-macos.sh --stress`, `.github/workflows/stress.yml` |
 | The reader on real images, against the generator's manifests: makes the images and a bundle, on Linux only, with no device, mount or root ([test images](docs/test-images.md)). Slow | `scripts/images/bundle.sh small` |
 | The same checks on any computer, a Mac too, with a bundle made before | `scripts/images/check.sh BUNDLE` |
-| The tests of that check, with a stand-in for the reader that tells one lie at a time; Linux, after a change in `scripts/images/`. Takes minutes, so not in `check-all.sh` | `scripts/images/test-check.sh` |
+| The reader on damaged copies of those images: no crash, no hang, no wrong data as right ([test images](docs/test-images.md#damaged-copies)) | `scripts/images/check.sh BUNDLE --hostile` |
+| The tests of both, with a stand-in for the reader that tells one lie at a time; Linux, after a change in `scripts/images/`. Takes minutes, so not in `check-all.sh` | `scripts/images/test-check.sh` |
 | The quick checks, the Linux build, the reader's tests, the test images and the Mac tests on GitHub's computers, for each push ([cloud jobs](docs/agents/cloud-jobs.md)) | `.github/workflows/ci.yml` |
 | On `main`: SonarCloud with clippy and coverage, known vulnerabilities and licences of the libraries, CodeQL | `.github/workflows/quality.yml` |
 

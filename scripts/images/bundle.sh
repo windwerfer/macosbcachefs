@@ -44,5 +44,5 @@ BUNDLE=$OUT/images-$1/bundle
 rm -rf "${BUNDLE%/*}"
 mkdir "${BUNDLE%/*}"
 python3 -I "$ROOT/scripts/images/check.py" bundle "$BUNDLE" "$BCM" "$bcachefs" \
-  --profile "$profile" --add-row symlinks --add-row damaged-dirent "${engines[@]}" "${@:2}"
+  --profile "$profile" --profile trust --add-row symlinks --add-row damaged-dirent "${engines[@]}" "${@:2}"
 echo "bundle: ok: $(du -sh "$BUNDLE" | cut -f 1) in $BUNDLE"

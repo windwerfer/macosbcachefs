@@ -15,7 +15,7 @@ pub enum Class {
     /// The image is not a filesystem this build reads: damaged, a future
     /// version, or a feature not supported yet.
     Open,
-    /// A path inside the image does not exist.
+    /// A path inside the image does not exist, and no damage is known that can be why.
     NotFound,
     /// The filesystem opened, but reading metadata or data failed; or all of
     /// it was read, but part of what it was read from is damaged, so files

@@ -4,6 +4,22 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
 
 ## Engine and macOS
 
+- **A damaged journal opens without an error, and files are missing.** If the newest flush has a wrong checksum, `fs/` goes
+  back to the one before it, and skips what the btree nodes got after that. A disk pulled out while in use leaves the same, and
+  that is no damage: a note, exit code 0. `crates/bcm/src/journal.rs` counts the flushes that were left out; two, or a
+  whole one, or a bucket that cannot be read, is damage, exit code 6. An entry with `no_flush` and no `last_seq` never was a
+  flush, but on an encrypted disk that field is encrypted, so there it is never 0. A newer entry that is whole proves nothing
+  about the flush before it: writes land in any order. A missing number is most often an entry that was never flushed, so it
+  gives the note alone.
+- **`fs/` does not see all of a journal.** An entry whose header is damaged is not kept, nor is what comes after it in its
+  bucket. In a journal of more than 32 buckets it looks for the newest one by halves, and a bucket without a header sends it the
+  wrong way: whole newer buckets are not read, and nothing is said. So `journal.rs` looks at the first block of every bucket.
+- **A torn flush stays in the journal after the next mount,** and its number is then in the superblock's list of numbers to
+  skip. It was lost before the last use, so `journal.rs` leaves such numbers out of every count.
+- **A disk can be marked clean though it was not removed safely:** the mark stays for some seconds after a mount, and a disk
+  pulled out then has lost what was changed. `fs/` reads the clean state and says nothing. `used_since_clean()` in `journal.rs`
+  looks for newer entries. A higher number alone proves nothing: entries of an earlier use stay behind the end of the journal
+  until they are written over. Only one written after the last mount counts.
 - **Finder writes a `.DS_Store` into any folder whose window is open,** also into the target of a running export. It must not
   count as "this folder is not empty", nor be replaced: `FINDERS` in `crates/bcm/src/export.rs`.
 - **A name or label of an image can hold what a terminal obeys** (colours, its title, text over other text). Our own messages

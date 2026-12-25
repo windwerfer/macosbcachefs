@@ -31,10 +31,11 @@ zero blocks sparse where the host can. It never overwrites
 a file: one that is there already ends it, and so does a full disk.
 
 What a damaged image does not give is left out: list and export name it on
-stderr (the first 100) and exit with 6. Export ends with how many files it copied
-and how many it skipped, and lists those in bcm-skipped.txt in dir (at most
-16 MiB; bcm-skipped-2.txt and so on if the image or dir has that name). If it
-stopped early (a full disk), it says where: what comes after that is not listed.
+stderr (the first 100) and exit with 6. List also names there what it prints but
+cannot verify. Export ends with how many files it copied and how many it
+skipped, and lists those in bcm-skipped.txt in dir (at most 16 MiB;
+bcm-skipped-2.txt and so on if the image or dir has that name). If it stopped
+early (a full disk), it says where: what comes after that is not listed.
 It skips two kinds. A damaged file: its data cannot all be read, or is known not
 to be all. And a file that cannot be verified: it reads well, but the index that
 leads to it is damaged, so nobody can tell whether it is right; probably it is.
@@ -43,10 +44,13 @@ the same dir; or both at once with --rescue --all. They never get their own
 names: a damaged file is NAME.incomplete, each part at its place, zeroes for what
 could not be read; one that cannot be verified is photo.unverified.jpg. The exit
 code stays 6. bcm repairs nothing. Copy a dying disk with ddrescue first, then
-give bcm the copy. After a crash or power cut the newest entry of the journal can be
-incomplete: it is left out, a note says so, and the exit code stays 0. A damaged one
-looks the same, so then the last changes may be missing. Rescue your files before you repair a damaged disk or use it on
-a Linux computer: this can remove the signs of the damage. Repair only a copy.
+give bcm the copy. A disk pulled out while in use, or a power cut, can leave the last
+write to the journal incomplete, and a damaged one looks the same. bcm then reads the
+state before it; a note says so, and when the disk was last plugged in, and the exit
+code stays 0. If the state is older than that, or nobody can tell, that is damage: exit
+code 6. --rescue cannot bring back what is newer. Rescue your files before you repair a
+damaged disk or use it on a Linux computer: this can remove the signs of the damage.
+Repair only a copy.
 The file that export was writing when it was killed is NAME.incomplete too.
 
 Export gives files and directories their permissions and the time of their last
@@ -68,9 +72,10 @@ if one is missing a note says so, as the others can be an old state. Paths insid
 are /-separated; write a byte as \\xHH and a backslash as \\\\.
 Exit codes: 0 ok, 2 usage, 3 host I/O, 4 image refused, 5 not found, 6 read error,
 or the image is damaged and files may be missing or wrong in what was read (stderr says
-so), 7 export left out a name that the target does not take, 8 over the output limit:
-nothing written, or more files and folders than bcm holds in memory (some millions):
-export or list the directories one at a time.
+so; also for a path that is not found, if the damage can be why), 7 export left out a
+name that the target does not take, 8 over the output limit: nothing written, or more
+files and folders than bcm holds in memory (some millions): export or list the directories
+one at a time.
 If several apply: that of the error that ended the command early; else 3, a file that
 could not be written; else 6; else 7.";
 
@@ -215,6 +220,13 @@ pub fn parse(args: &[OsString]) -> Result<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_help_fits_a_window() {
+        for line in USAGE.lines() {
+            assert!(line.len() <= 100, "{line}");
+        }
+    }
 
     fn args(a: &[&str]) -> Vec<OsString> {
         a.iter().map(OsString::from).collect()
