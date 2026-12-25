@@ -253,7 +253,8 @@ SAVED_ONE = {"command": "rescue", "tree": [["write", "x.incomplete", "x"]]}
 HOSTILE_LIES = [
     ("a crash", "v1.40-plain", [{"command": "list", "crash": 1}], "crash: v1.40-plain, image 0, seed "),
     ("an unknown exit code", "v1.40-plain", [{"command": "cat", "code": 101}], "exit code 101"),
-    ("an exit code for something else", "v1.40-plain", [{"command": "cat", "code": 5}], "cat: exit 5: an exit code that does"),
+    ("a file that is there is not found", "v1.40-plain", [{"command": "cat", "code": 5}], "cat: exit 5: d0/d1/d2/d3/f0.txt: it is in the image"),
+    ("an exit code for something else", "v1.40-plain", [{"command": "list", "code": 5}], "list: exit 5: an exit code that does"),
     ("no message", "v1.40-plain", [{"command": "list", "code": 6, "err": ""}], "list: exit 6: no message"),
     ("output of what was refused", "v1.40-plain", [{"command": "list", "code": 4, "err": "x"}], "that was not opened"),
     ("super", "v1.40-plain", [{"command": "show-super", "out": ["Field 7: value", "x"]}], "not the superblock: line 8"),
@@ -600,6 +601,12 @@ class Test(unittest.TestCase):
         self.assertIn("not decided: %s: " % hostile.OLDER, out)
         self.assertIn("undecided 1", out)
         self.assertIn("\nunclean\t0\t", out)
+        self.lie({"command": "cat", "code": 5, "err": "x", "out": [r"\A.*\Z", ""]})
+        code, out = self.attack_once("unclean")
+        self.assertEqual(code, 0, out)
+        self.assertIn(": cat: d0/f00000 is missing", out)
+        self.lie({"command": "export", "code": 6, "more": "x\n", "tree": [["append", "d0/f00000", "x"]]})
+        self.assert_fails("export: exit 6: d0/f00000: size, mtime, sha256: not a word of it", self.attack_once("unclean"))
         self.lie(*[dict(lie, more="these are left out; this is the state just before them.\n") for lie in OLDER_LIES])
         self.assertIn("not decided: %s: " % hostile.OLDER_SAID, self.attack_once("unclean")[1])
         self.lie(*OLDER_LIES)

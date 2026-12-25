@@ -45,3 +45,5 @@ One short entry per finished piece of work, append-only, oldest first.
   the image check now compares what an export names and counts, on stderr and in its list ([works](../works.md)).
 - 2026-12-25, goal 2: the reader after its review ran on Linux and on macOS 15 Intel and 26 Apple Silicon, tests and images
   ([works](../works.md)); goal 2 goes to `main`. Open in its gates: the profile, flipped bits, a release build.
+- 2026-12-25, goal 2: `scripts/images/hostile.py` runs `bcm` on copies of the test images that are cut short or have changed bits
+  ([test images](../test-images.md#damaged-copies)).

@@ -2,6 +2,13 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: `hostile.py` is a program of its own beside `check.py`, whose reader and bundle it uses, and an option of `check.sh`:
+  it judges by other rules, and needs nothing built or recorded that is not there. A copy is compared with the image and its
+  changed bits after every run of `bcm`, not hashed: that is quicker, and says the same.
+- 2026-12-25: What a damaged image leaves undecided is counted by its cause and printed, not taken for right in silence. An older
+  state is allowed only where a journal is read and the damage lies in it, by the superblock's own list of its buckets.
+- 2026-12-25: The memory of `bcm` in the image checks is what it holds (`ru_maxrss`, and `ps` while it runs), 2 GiB at most. No
+  `RLIMIT_AS`: the engine reserves gigabytes of address space.
 - 2026-12-25: The lies in the tests of `check.py` are named steps, not Python code that the stand-in runs: SonarCloud was right
   that code out of a data file is bad style. Three of its rules are off for `check.py` alone (`sonar-project.properties`): it is a
   developer's tool that opens the paths given to it, and rule 2.4 fixes its folder below `/var/tmp`.

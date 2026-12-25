@@ -11,6 +11,7 @@ and bundles. Image files only: no device, mount, loop device or root.
 | Linux | `scripts/images/bundle.sh small` | builds the engine's `bcachefs`, `bcm` and the generator's fixture; makes the images, packs them, checks `bcm`, records its answers. The bundle is `/var/tmp/macbcachefs/images-small/bundle` |
 | Linux, before a release | `scripts/images/bundle.sh full` | also old versions, lz4, gzip, large folders, many snapshots |
 | a Mac, or Linux | `scripts/images/check.sh BUNDLE` | builds `bcm` and compares it with the bundle; runs no other bcachefs program. `--row ROW` takes one row |
+| a Mac, or Linux | `scripts/images/check.sh BUNDLE --hostile` | the same `bcm` on damaged copies of the images: [below](#damaged-copies) |
 | Linux | `scripts/images/test-check.sh` | the tests of the check itself, with a stand-in for `bcm` |
 
 Ubuntu needs the packages of `scripts/apt-packages.txt` and `scripts/images/apt-packages.txt`; `scripts/cloud-setup.sh` installs
@@ -77,6 +78,37 @@ The file also says how a Mac's volume treats such names. The check tries that it
 ("the volume exported to: ..."; on GitHub a notice of the run) and fails where the file is wrong. A volume that heeds case
 fails for that reason: use the default kind. It was found as written on macOS 15 and 26
 ([works](works.md)). Mode bits above 0777 and a link's own mode are not compared.
+
+## Damaged copies
+
+`scripts/images/check.sh BUNDLE --hostile` runs `bcm` on damaged copies of the images (`scripts/images/hostile.py`).
+`bcachefs-test-images` makes 32 of each image file from a seed: 8 cut short, 24 with 1 to 32 bits changed in a block in use.
+Without more options that is the row `unclean`, whose journal has to be replayed; `--wide` takes every row that is not refused or damaged as it is, `--row ROW` one,
+`--seeds N` N times 32 variants, `--jobs N` N at a time. `--limit` and `--memory` bound each run: 60 seconds, 2 GiB held in memory.
+The bundle has to be made with `--export`.
+
+Each copy is asked with `show-super`, `list -R`, `subvolumes`, `export`, `export --rescue`, and `cat` of up to two files that
+the export did not give and two that it gave. **A failure is:**
+
+- a crash, a signal, an exit code that `bcm` does not define, a hang, too much memory, or a change of the damaged image, looked
+  for after every run; exit code 2, 3 or 5 (not found), which do not say that the image is damaged; an error without a message;
+- **with exit code 0:** any answer that is not the undamaged image's, or a file that is missing;
+- **with any exit code:** a file or folder under its real name that is not right and that no message names, or one that is not
+  in the image; a file saved by `--rescue` that is not named.
+
+**What nobody can decide is counted,** printed as "not decided", and no failure:
+
+| Counted | Why |
+|---|---|
+| an older state, with and without a word from `bcm` | Only in the row `unclean`, only if the damage is in the journal, and only if the exit code is 0, or 5 from `cat`: a journal without its last entries looks as if they had never been written. A file may be missing or shorter there; one that never was in the row, or has its full size and other data, is a failure. The journal of a filesystem that was shut down cleanly is not read, so in all other rows any other state is a failure |
+| other data in a file with a note, exit code 0 | [G22](gaps.md) |
+| something missing, or another line in a listing, with only the exit code to say so | exit code 6 is for the whole image; how much more `bcm` could name is not known here |
+| other data under a name with `.unverified` | the name says that nobody could check it |
+| a size past the output limit | exit code 8: the size may be right |
+
+A failure and an older state are printed with a **recipe**: row, number of the image file, seed, variant, and the size or the
+bits. `--row ROW --seed SEED --variant NAME` makes it again, **on the same bundle only**: `format` gives each new bundle other
+images, so keep the bundle of a failure. The size and bits alone are enough to change a copy of the image by hand.
 
 ## Adding a row
 

@@ -3,6 +3,21 @@
 Only what ran, with command, machine and date.
 
 
+## Damaged copies of the test images (2026-12-25)
+
+The Linux dev container, lowest priority, debug build at 08e8274, a bundle made there; `scripts/images/hostile.py` as first
+committed (08f37dd), one variant at a time, 32 for each image file:
+
+| Row | Variants | Refused | Damage said | All right | Not decided | Runs of `bcm` | Time |
+|---|---|---|---|---|---|---|---|
+| `trust` | 32 | 8 | 7 | 17 | 0 | 230 | 197 s |
+| `unclean` | 32 | 8 | 5 | 18 | 1 | 230 | 75 s |
+| `multi-2dev` | 64 | 16 | 42 | 6 | 0 | 490 | 159 s |
+
+No crash, hang or changed image, no wrong answer by the rules of that commit, at most 32 MiB of memory. The rule for an older state
+is stricter since: the one not decided counts as a failure if an entry that is not right was exported without a word. That
+variant was not run again. **Not proved** by this: the other rows, other seeds, a Mac, a release build.
+
 ## Images with damage made for the reader's checks (2026-12-25)
 
 The Linux dev container, debug build, at 1610f2b, images made there by `bcachefs-test-images` at 65a0461:

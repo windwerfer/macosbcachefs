@@ -1,8 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Makes the reports SonarCloud imports, in the repository's root: for crates/ clippy-report.json, with paths from
-# there, and lcov.info, the coverage of the unit tests on Linux; for check.py and hostile.py in scripts/images coverage.xml, that of their
-# own tests. Needs cargo-llvm-cov, the component llvm-tools and Python's coverage (Ubuntu: python3-coverage).
+# there, and lcov.info, the coverage of the unit tests on Linux; for check.py and hostile.py in scripts/images
+# coverage.xml, that of their own tests. Needs cargo-llvm-cov, the component llvm-tools and Python's coverage (Ubuntu: python3-coverage).
 # A finding does not fail it: lint.sh is the gate.
 # usage: scripts/sonar-reports.sh
 set -euo pipefail

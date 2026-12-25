@@ -27,7 +27,7 @@ import check  # noqa: E402
 from bti import hostile, manifest, superblock  # noqa: E402  check.py has set the path
 from check import esc, unesc  # noqa: E402
 
-DEFAULT = ("trust",)  # for every push
+DEFAULT = ("unclean",)  # for every push: its journal is replayed, and it is quick
 CATS = 2  # files that an export did not give, and as many that it gave, read by cat
 SAYS_DAMAGE = (check.OPEN, check.READ)  # the exit codes that say that the image is damaged, or not to be read
 TOO_BIG, NAME = 8, 7  # a size past the limit; a name that the target does not take
@@ -46,7 +46,7 @@ UNVERIFIED = "rescue: other data under a name with .unverified"
 LIMITED = "the size it claims is past the limit of the output"
 
 Task = collections.namedtuple("Task", "number seed name how")  # number: which image file of the row is damaged
-Result = collections.namedtuple("Result", "task verdict failures undecided runs peak")
+Result = collections.namedtuple("Result", "task verdict failures undecided example runs peak")
 
 
 def blocks(path, how=None):
@@ -174,7 +174,8 @@ class Attack:
         self.target, self.task, self.reader = target, task, reader
         self.out = os.path.join(directory, "out")
         self.images = [os.path.join(directory, os.path.basename(path)) for path in target.images]
-        self.failures, self.undecided, self.codes = [], collections.Counter(), []
+        self.failures, self.codes = [], []
+        self.undecided, self.example = collections.Counter(), {}
         self.torn = False  # bcm said that it left out the newest changes
         # The journal of a filesystem that was shut down cleanly is not read, so no older state is right there.
         self.may_be_older = target.unclean and touches(task.how, target.journals[task.number])
@@ -187,6 +188,10 @@ class Attack:
 
     def wrong(self, command, answer, text):
         self.fail("wrong answer", command, "exit %d: %s: %s" % (answer.code, text, check.tail(answer.err)))
+
+    def count(self, what, command, text=""):
+        self.undecided[what] += 1
+        self.example.setdefault(what, ("%s: %s" % (command, text)).rstrip(": "))
 
     def ask(self, command, *args):
         """bcm's answer, None if it has none. An image that changed is put right again."""
@@ -203,14 +208,16 @@ class Attack:
                     write(path, self.content(number))
         self.codes.append(a.code)
         self.torn = self.torn or b"are left out; this is the state just before them" in a.err
-        if a.code not in (check.OK, TOO_BIG, NAME) + SAYS_DAMAGE:
+        if a.code == check.NOT_FOUND and command == "cat":
+            pass  # cat() judges it
+        elif a.code not in (check.OK, TOO_BIG, NAME) + SAYS_DAMAGE:
             self.wrong(command, a, "an exit code that does not say that the image is damaged")
         elif a.code and not a.err:
             self.wrong(command, a, "no message")
         elif a.code == check.OPEN and a.size:
             self.wrong(command, a, "output of a filesystem that was not opened")
         elif a.code == TOO_BIG:
-            self.undecided[LIMITED] += 1
+            self.count(LIMITED, command, check.tail(a.err))
         return a
 
     def run(self):
@@ -229,18 +236,20 @@ class Attack:
         if not self.failures:
             verdict = ("undecided" if self.undecided[OLDER] or self.undecided[NOTED] else "right" if not any(self.codes) else
                        "refused" if set(self.codes) <= {check.OK, check.OPEN} else "damage said")
-        return Result(self.task, verdict, self.failures, self.undecided, self.reader.asked, self.reader.peak)
+        return Result(self.task, verdict, self.failures, self.undecided, self.example, self.reader.asked,
+                      self.reader.peak)
 
-    def older(self, path, entry):
+    def older(self, command, path, entry):
         """Whether @entry, None if it is missing, can be what @path was before the last changes: a file of the row that
-        is not there yet, or not all of it."""
+        is not there yet, or not all of it. To be asked only for an answer that says nothing of damage: else bcm knows
+        that something is wrong, and has to name the file."""
         if not self.may_be_older:
             return False
         whole = self.target.manifest.get(path)
         possible = entry is None or whole is not None and entry["kind"] == whole["kind"] and (
             entry["kind"] != "f" or entry["size"] < whole["size"] or entry["sha256"] in ("-", whole["sha256"]))
         if possible:
-            self.undecided[OLDER_SAID if self.torn else OLDER] += 1
+            self.count(OLDER_SAID if self.torn else OLDER, command, esc(path) + ("" if entry else " is missing"))
         return possible
 
     def super(self):
@@ -263,12 +272,14 @@ class Attack:
         other = [p for p in sorted(set(truth) | set(got)) if p not in truth or p not in got or
                  any(truth[p][k] != got[p][k] for k in check.LISTED)]
         if a.code == check.OK:
-            other = [p for p in other if not self.older(p, dict(got[p], sha256="-") if p in got else None)]
+            other = [p for p in other if not self.older("list", p, dict(got[p], sha256="-") if p in got else None)]
             if other or not self.may_be_older:
                 self.wrong("list", a, "%d entries are not right%s" % (
                     len(other), check.first_difference(self.target.listing, text)))
         else:
-            self.undecided[LISTED] += sum(p in got for p in other)
+            for path in other:
+                if path in got:
+                    self.count(LISTED, "list", esc(path))
 
     def subvolumes(self):
         a = self.ask("subvolumes", "subvolumes", check.IMAGE)
@@ -294,8 +305,8 @@ class Attack:
             if not wrong or said - {NOTE}:
                 continue
             if NOTE in said and want and want["kind"] == entry["kind"] == "f" and wrong == ["sha256"]:
-                self.undecided[NOTED] += 1
-            elif not self.older(path, entry):
+                self.count(NOTED, command, esc(path))
+            elif a.code != check.OK or not self.older(command, path, entry):
                 self.wrong(command, a, "%s: %s: not a word of it" % (esc(path), ", ".join(wrong)))
 
     def export(self):
@@ -309,8 +320,9 @@ class Attack:
                     if a.code == check.OK and truth[path]["kind"] not in check.SPECIAL:
                         self.wrong("export", a, "%s: missing" % esc(path))
                 elif a.code in SAYS_DAMAGE + (TOO_BIG,):
-                    self.undecided[UNNAMED] += a.code == check.READ
-                elif not self.older(path, None):
+                    if a.code == check.READ:
+                        self.count(UNNAMED, "export", esc(path))
+                elif not self.older("export", path, None):
                     self.wrong("export", a, "%s: missing without a word" % esc(path))
         files = sorted(p for p, e in truth.items() if e["kind"] == "f")
         return check.spread([p for p in files if p not in got], CATS) + check.spread([p for p in files if p in got], CATS)
@@ -319,11 +331,13 @@ class Attack:
         for path in files:
             a = self.ask("cat", "cat", check.IMAGE, esc(path))
             want = self.target.truth[path]
+            if a and a.code == check.NOT_FOUND and not self.older("cat", path, None):
+                self.wrong("cat", a, "%s: it is in the image" % esc(path))
             if not a or a.code != check.OK or a.sha256 == want["sha256"]:
                 continue
             if a.size == want["size"] and NOTE in spoken(a.err).get(path, set()):
-                self.undecided[NOTED] += 1
-            elif not self.older(path, dict(want, size=a.size, sha256=a.sha256)):
+                self.count(NOTED, "cat", esc(path))
+            elif not self.older("cat", path, dict(want, size=a.size, sha256=a.sha256)):
                 self.wrong("cat", a, "%s: other content, %d bytes" % (esc(path), a.size))
 
     def rescue(self):
@@ -343,7 +357,7 @@ class Attack:
             if path.rpartition(b"/")[2] not in text and not self.is_said(says, path):
                 self.wrong("rescue", a, "%s: saved without a word" % esc(path))
             if path in good and good[path] != got[path]["sha256"]:
-                self.undecided[UNVERIFIED] += 1
+                self.count(UNVERIFIED, "rescue", esc(path))
 
     @staticmethod
     def is_said(says, saved):
@@ -388,8 +402,7 @@ class Tally:
             self.report.fail(kind, name, command, text)
         self.hung += any(kind == "hang" for kind, _, _ in r.failures)
         for what, n in r.undecided.items():
-            if n:
-                self.undecided[what].append((n, name))
+            self.undecided[what].append((n, "%s: %s" % (name, r.example[what])))
         if r.failures or r.verdict == "undecided":
             self.recipes.append("%s\t%d\t%s\t%s" % (target.name, r.task.number, r.task.seed,
                                                     hostile.line(r.task.name, r.task.how).rstrip("\n")))
