@@ -44,7 +44,8 @@ const MAX_TARGET: usize = 1023;
 /// for them bit by bit, some at a time.
 const LISTINGS: usize = 4;
 const PIECES: usize = 4;
-/// The most files, or names, of which is kept what became of them.
+/// The most files, or names, of which is kept what became of them. Once that many files
+/// were refused no other is opened: it may be one that was, and is not kept.
 const MAX_KNOWN: usize = 1 << 16;
 /// The most inodes kept.
 const MAX_INODES: usize = 1 << 13;
@@ -175,8 +176,13 @@ pub struct Server<'a, 'e> {
     damaged: bool,
     /// The files with nothing against them.
     good: HashSet<SubvolInum>,
-    /// What was refused and reported: files and directories, and names in them.
-    refused: HashSet<(SubvolInum, Option<Vec<u8>>)>,
+    /// The files and directories that were refused.
+    bad: HashSet<SubvolInum>,
+    /// The names in directories of which that was said, and the files with a note.
+    bad_names: HashSet<(SubvolInum, Vec<u8>)>,
+    noted: HashSet<SubvolInum>,
+    /// The most kept of each of these.
+    max_known: usize,
     /// As the image has them: almost every call needs that of its file.
     inodes: HashMap<SubvolInum, InodeUnpacked>,
     listings: VecDeque<(SubvolInum, Rc<Listing>)>,
@@ -198,7 +204,10 @@ impl<'a, 'e> Server<'a, 'e> {
             secret,
             damaged: false,
             good: HashSet::new(),
-            refused: HashSet::new(),
+            bad: HashSet::new(),
+            bad_names: HashSet::new(),
+            noted: HashSet::new(),
+            max_known: MAX_KNOWN,
             inodes: HashMap::new(),
             listings: VecDeque::new(),
             pieces: VecDeque::new(),
@@ -404,15 +413,18 @@ impl<'a, 'e> Server<'a, 'e> {
 
     /// What a message calls @inum, or a @name in it, if none was refused of it yet.
     fn unsaid(&mut self, inum: SubvolInum, name: Option<&[u8]>) -> Option<String> {
-        let room = self.refused.len() < MAX_KNOWN;
-        if !room || !self.refused.insert((inum, name.map(<[u8]>::to_vec))) {
-            return None;
+        let max = self.max_known;
+        let new = match name {
+            Some(name) => add(&mut self.bad_names, (inum, name.to_vec()), max),
+            None => add(&mut self.bad, inum, max),
+        };
+        if new && name.is_none() && self.bad.len() == max {
+            self.report.say(format_args!(
+                "{max} files and folders were refused: from here on only files that are known to \
+                 be good are opened"
+            ));
         }
-        let SubvolInum { subvol, inum } = inum;
-        Some(shorten(match name {
-            Some(name) => format!("{} in the folder {subvol}:{inum}", escape(name)),
-            None => format!("inode {subvol}:{inum}"),
-        }))
+        new.then(|| called(inum, name))
     }
 
     fn inode(&mut self, inum: SubvolInum) -> Result<InodeUnpacked, Status> {
@@ -541,11 +553,9 @@ impl<'a, 'e> Server<'a, 'e> {
         let found = self.img.lookup(dir.0, dir.1, name);
         let there = match &found {
             Ok(Some(_)) => true,
-            // an entry in the wrong place is only in the listing, and refused since that was given
-            Ok(None) => {
-                self.refused.contains(&(dir.0, Some(name.to_vec()))) && self.lists(dir, name)
-            }
-            Err(_) => self.lists(dir, name),
+            // an entry in the wrong place is only in the listing. macOS keeps a "not found", and
+            // would leave it out of the listing that it asks for later
+            Ok(None) | Err(_) => self.lists(dir, name),
         };
         match found {
             found if there => Ok(Some(self.lead(dir, name, found))),
@@ -641,12 +651,18 @@ impl<'a, 'e> Server<'a, 'e> {
         if self.good.contains(&inum) {
             return Ok(());
         }
-        if self.refused.contains(&(inum, None)) {
+        if self.bad.contains(&inum) || self.bad.len() >= self.max_known {
             return Err(Status::Io);
         }
-        let evidence = img.evidence((inum, bi)).refused();
-        evidence.map_err(|e| self.refuse(inum, None, &e.msg))?;
-        if self.good.len() >= MAX_KNOWN {
+        let evidence = img.evidence((inum, bi));
+        let refused = evidence.refused();
+        refused.map_err(|e| self.refuse(inum, None, &e.msg))?;
+        if let Some(why) = evidence.noted
+            && add(&mut self.noted, inum, self.max_known)
+        {
+            self.report.noted_unread(&called(inum, None), why);
+        }
+        if self.good.len() >= self.max_known {
             self.good.clear();
         }
         self.good.insert(inum);
@@ -851,6 +867,20 @@ impl Room {
     }
 }
 
+/// Whether @new was not in @to, and is now: there is room for @max.
+fn add<T: Eq + Hash>(to: &mut HashSet<T>, new: T, max: usize) -> bool {
+    to.len() < max && to.insert(new)
+}
+
+/// What a message calls @inum, or a @name in it.
+fn called(inum: SubvolInum, name: Option<&[u8]>) -> String {
+    let SubvolInum { subvol, inum } = inum;
+    shorten(match name {
+        Some(name) => format!("{} in the folder {subvol}:{inum}", escape(name)),
+        None => format!("inode {subvol}:{inum}"),
+    })
+}
+
 /// Whether an entry can have this @name for a client. macOS drops one with a `/`
 /// without a word.
 fn can_be_given(name: &[u8]) -> bool {
@@ -860,12 +890,16 @@ fn can_be_given(name: &[u8]) -> bool {
 /// The number of a file as the client sees it. A snapshot has the inode numbers of what
 /// it was taken of, but to a client two files with one number are one file, or a
 /// folder that holds itself. The numbers of one subvolume differ in their low bits,
-/// and the highest for the CPU that made them; the product changes those between.
+/// and the highest for the CPU that made them; the product changes those between. An
+/// invented number could give 0, which would hide the name: it gets a stand-in's bit.
 fn file_id(inum: SubvolInum) -> u64 {
     // 2^64 divided by the golden ratio: odd, its bits evenly mixed
     const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
     let subvol = u64::from(inum.subvol.wrapping_sub(SubvolInum::ROOT.subvol));
-    inum.inum ^ subvol.wrapping_mul(MIX)
+    match inum.inum ^ subvol.wrapping_mul(MIX) {
+        0 => STAND_IN,
+        id => id,
+    }
 }
 
 /// FSINFO without the attributes before it.
@@ -1172,9 +1206,19 @@ mod tests {
 
     #[test]
     fn every_write_is_refused() {
+        // RFC 1813: SETATTR, WRITE to RENAME, LINK, COMMIT, each with a pre_op_attr and a
+        // post_op_attr for what it changes; LINK has one more, RENAME a second pair
+        let writes = [2, 7, 8, 9, 10, 11, 12, 13, 14, 15, 21].map(|n| {
+            let absent = match n {
+                14 => 4,
+                15 => 3,
+                _ => 2,
+            };
+            (n, absent)
+        });
         served(&tree(), |c| {
             let root = c.root();
-            for (n, absent) in WRITES {
+            for (n, absent) in writes {
                 for args in [&[][..], &[Bytes(&root), Bytes(b"new"), N(0)]] {
                     let result = c.nfs(n, args);
                     let mut want = vec![N(Status::ReadOnly as u32)];
@@ -1365,6 +1409,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn once_too_many_were_refused_only_what_is_known_to_be_good_is_opened() {
+        let mut img = TestTree::new().file("good", b"1").file("new", b"1");
+        let bad = ["a", "b", "c", "d", "e"];
+        for name in bad {
+            img = img.file_cut(name, &[1; PIECE * 2], PIECE);
+        }
+        let (code, said) = served(&img, |c| {
+            c.server.max_known = bad.len() - 1;
+            let (good, new, bad) = (c.at("good"), c.at("new"), bad.map(|n| c.at(n)));
+            let io = Status::Io as u32;
+            assert_eq!(c.read(&good, 0, 9).0, b"1");
+            assert_eq!(c.read(&bad[4], 0, 1).0, [1]);
+            for file in &bad {
+                let cut = Long(PIECE as u64);
+                assert_eq!(c.no(6, &[Bytes(file), cut, N(1)]), io);
+            }
+            // also the last, which there was no room for: its start could be read before
+            for file in bad.iter().chain([&new]) {
+                assert_eq!(c.no(6, &[Bytes(file), Long(0), N(1)]), io);
+                assert_eq!(c.no(4, &[Bytes(file), N(READ)]), io);
+            }
+            assert_eq!(c.read(&good, 0, 9).0, b"1");
+        });
+        assert_eq!(code, 6);
+        let line = "bcm: 4 files and folders were refused: ";
+        assert_eq!(said.matches(line).count(), 1, "{said}");
+    }
+
+    #[test]
+    fn what_does_not_fit_together_is_noted_once_and_read() {
+        let img = TestTree::new().file("f", b"1").doubtful("f", 1);
+        let (code, said) = served(&img, |c| {
+            let f = c.at("f");
+            c.ok(4, &[Bytes(&f), N(READ)]);
+            for _ in 0..2 {
+                assert_eq!(c.read(&f, 0, 9), (b"1".to_vec(), true));
+                c.server.good.clear();
+            }
+        });
+        assert_eq!(code, 0, "{said}");
+        let note = "its extents are wrong; nothing else is known to be wrong with it so far";
+        assert_eq!(said.matches("bcm: note: inode 1:").count(), 1, "{said}");
+        assert_eq!(said.matches(note).count(), 1, "{said}");
+    }
+
     /// That @name of the root is a stand-in for every call, and what its handle is.
     fn stands_in(c: &mut Client<'_, '_>, name: &[u8]) -> Vec<u8> {
         let root = c.root();
@@ -1449,6 +1539,17 @@ mod tests {
             assert_eq!(said.matches(&line).count(), 1, "{name}: {said}");
         }
         assert_eq!(said.matches("bcm: not read: ").count(), bad.len(), "{said}");
+    }
+
+    #[test]
+    fn an_entry_in_the_wrong_place_is_there_before_its_folder_was_listed() {
+        let img = TestTree::new().file("lost", b"1").misplaced("lost");
+        let (code, said) = served(&img, |c| {
+            // a look-up is the first that is asked of the folder
+            stands_in(c, b"lost");
+        });
+        assert_eq!(code, 6);
+        assert_eq!(said.matches("bcm: not read: lost in ").count(), 1, "{said}");
     }
 
     #[test]
@@ -1561,5 +1662,11 @@ mod tests {
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), 49 * 104);
+        // none is 0, whatever number an image invents
+        let mixed = id(2, 0);
+        assert_ne!(mixed, STAND_IN);
+        for zero in [id(1, 0), id(2, mixed)] {
+            assert_eq!(zero, STAND_IN);
+        }
     }
 }

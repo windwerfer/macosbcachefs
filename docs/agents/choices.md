@@ -2,6 +2,13 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: Before `bcm mount` says that a name is not there it looks into the folder's listing: an entry in the wrong place is only
+  there, and macOS keeps a "not found". The other way, `nonegnamecache`, would leave the first answer wrong and make macOS ask again for
+  each `._` name. The price is reading a folder's names once for its first name that is not there; the last four are kept.
+- 2026-12-25: Once `bcm mount` has refused 65,536 files and folders it opens only files it knows to be good, and says so: it cannot keep
+  more of them, and a file that was found damaged must not count as good again.
+- 2026-12-25: In a folder that ignores case a name that `fs/` cannot fold, one that is not UTF-8 say, is "not found", for `cat` and `list` too:
+  no entry can be looked up by it. If the listing has such a name it is damaged, and is shown as such.
 - 2026-12-25: `bcm mount` shows an entry that leads to nothing, or may lead to the wrong file, as a file without rights, of size 1 and of 1970,
   instead of refusing its look-up: `ls`, `find` and `cp -R` leave a refused one out without a word, and damage must not look
   like success. Every call but GETATTR is an I/O error for it, which says more than the "Permission denied" of a mode. Size 1, not 0, as `tar`
