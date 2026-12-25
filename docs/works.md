@@ -2,6 +2,19 @@
 
 Only what ran, with command, machine and date.
 
+## `bcm mount` on a Mac, the fourth run (2026-12-25)
+
+GitHub's computer, `mount-trial.yml` run 51852987537 at d43cba8, **macOS 15.8.3 on Intel**, `scripts/mount-trial.sh`: **exit 1**, five failed
+checks, all of one kind: `ls` of a name that is not UTF-8, in each folder of the row `casefold`, said "No such file or directory", as it should, and the
+trial did not find these words in the output. The likely cause is `grep` of macOS with the byte 0xff in a UTF-8 locale; the check now uses
+`LC_ALL=C` and **has not run again**. Every other check passed; new:
+
+- **A slow disk:** with the server stopped for 20 s during a copy, the copy is right, after 21 s.
+- **`umount -f` from outside** is noticed and said, and a server whose mount is gone leaves another mount at its folder alone.
+- **At the prompt for the passphrase** Ctrl-C (exit 4), SIGTERM (143) and SIGHUP (129) end it at once, and the terminal echoes.
+- **The server killed,** with the new options: the first access failed after 126 s, then macOS had unmounted by itself; with an access every
+  few seconds, within 128 s.
+
 ## `bcm mount` on a Mac, the third run (2026-12-25)
 
 GitHub's computer, `mount-trial.yml` run 51850400037 at fd4ec5d, **macOS 15.8.3 on Intel**, `scripts/mount-trial.sh`: exit 0. What

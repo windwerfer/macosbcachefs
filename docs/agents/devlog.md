@@ -56,3 +56,5 @@ One short entry per finished piece of work, append-only, oldest first.
 - 2026-12-25, goal 3: the points of a review of `bcm mount` settled: it touches no mount but its own and notices when that is gone, a slow disk
   no longer makes good files fail, Ctrl-C works while the image is opened, damage is not forgotten, folders have a limit of memory
   ([choices](choices.md), [G33, G60 to G62](../gaps.md)). The trial has a check for each that shows on a Mac. Not compiled or run yet.
+- 2026-12-25, goal 3: the fourth run of `bcm mount` on a Mac: slow disk, forced unmount and Ctrl-C at the prompt work; one check of the trial
+  itself was wrong and is corrected, not run again ([works](../works.md)).

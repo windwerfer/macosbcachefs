@@ -337,7 +337,7 @@ for name in v1.40-plain names casefold symlinks snapshots damaged-dirent; do
         while IFS= read -r folder; do
           if within 60 ls "$folder/a"$'\xff' > "$WORK/out" 2>&1; then
             fail "a name that is not UTF-8 is there: $folder"
-          elif grep -q 'No such file' "$WORK/out"; then
+          elif LC_ALL=C grep -q 'No such file' "$WORK/out"; then # C: the line holds the byte 0xff
             pass "a name that is not UTF-8 is not there: ${folder#"$AT"}"
           else
             fail "a name that is not UTF-8: $(tail -n 1 "$WORK/out")"
