@@ -328,7 +328,8 @@ impl<'a> Report<'a> {
         });
     }
 
-    /// An export came to nothing: what it was to copy could not be read.
+    /// An export came to nothing: what it was to copy could not be read, or not found.
+    /// Of the latter end() says so only if the damage can be why.
     pub fn nothing_copied(&mut self) {
         self.ending = Some(Ending {
             nothing: true,
@@ -386,6 +387,9 @@ impl<'a> Report<'a> {
             }
             _ => e,
         });
+        if done.as_ref().is_err_and(|e| e.class == Class::NotFound) {
+            self.ending = None;
+        }
         if damage.is_none() {
             self.notes(notes);
         }
@@ -466,7 +470,7 @@ mod tests {
         assert_eq!(e.class, Class::Read);
         assert_eq!(
             e.msg,
-            "/a: no such file or directory: the name may be lost by the damage"
+            "/a: no such file or directory: the damage may be why"
         );
         assert!(said.starts_with("bcm: the image is damaged"));
     }
@@ -482,6 +486,26 @@ mod tests {
         let other = Error::new(Class::HostIo, "standard output: full");
         let (r, _) = end(Err(other), true, false);
         assert_eq!(r.unwrap_err().class, Class::HostIo);
+    }
+
+    #[test]
+    fn an_export_of_a_name_that_damage_can_hide_has_last_words() {
+        let missing = || Error::new(Class::NotFound, "/a: no such file or directory");
+        let end = |damage| {
+            let mut err = Vec::new();
+            let mut report = Report::new(&mut err);
+            report.nothing_copied();
+            report.end(Err(missing()), damage, Notes::default())
+        };
+        assert_eq!(end(None), Err(missing()));
+        assert_eq!(end(Some(Damage::of_btrees(&["extents"]))), Err(missing()));
+        let e = end(Some(Damage::of_btrees(&["dirents"]))).unwrap_err();
+        assert_eq!(e.class, Class::Read);
+        assert_eq!(
+            e.msg,
+            "Export finished, but nothing was copied: /a: no such file or directory: \
+             the damage may be why"
+        );
     }
 
     #[test]

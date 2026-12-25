@@ -648,11 +648,12 @@ impl Damage {
         }
     }
 
-    /// What to say of a name that was not found, if this can be why.
+    /// What to say of a path that leads nowhere, for want of a name or as it goes on
+    /// after a file, if this can be why.
     pub fn hides_names(&self) -> Option<&'static str> {
         self.found.hides_names().then_some(match self.cause {
-            Cause::DeviceMissing(..) => "the name may be on the missing disk",
-            _ => "the name may be lost by the damage",
+            Cause::DeviceMissing(..) => "the missing disk may be why",
+            _ => "the damage may be why",
         })
     }
 
@@ -761,12 +762,17 @@ mod tests {
         assert_eq!(Damage::of_btrees(&["extents"]).hides_names(), None);
         assert_eq!(Damage::of_a_missing_device().hides_names(), None);
         let lost = Damage::of_btrees(&["extents", "dirents"]);
-        assert!(lost.hides_names().unwrap().contains("lost by the damage"));
+        assert!(lost.hides_names().unwrap().contains("the damage may"));
         let elsewhere = Damage {
             cause: Cause::DeviceMissing(1, 2),
             ..lost
         };
-        assert!(elsewhere.hides_names().unwrap().contains("missing disk"));
+        assert!(
+            elsewhere
+                .hides_names()
+                .unwrap()
+                .contains("missing disk may")
+        );
         let found = |repaired, journal, other| Found {
             repaired,
             journal,

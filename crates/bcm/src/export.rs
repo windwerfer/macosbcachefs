@@ -65,7 +65,7 @@ pub fn export(
 ) -> Result<()> {
     let max_output = how.max_output;
     let mut plan = planned(img, path, report).inspect_err(|e| {
-        if e.class == Class::Read {
+        if matches!(e.class, Class::Read | Class::NotFound) {
             report.nothing_copied();
         }
     })?;
@@ -2583,6 +2583,13 @@ mod tests {
         let last = "bcm: Export finished, but nothing was copied: inode 1:";
         assert!(said.starts_with(last), "{said}");
         assert!(!to.0.exists());
+
+        // on a sound image it is only a wrong path
+        let img = TestTree::new();
+        let (code, said) =
+            ended(|report| export(&img, &System, &[b"d".to_vec()], &to.0, WHOLE, report));
+        assert_eq!((code, said.lines().count()), (5, 1), "{said}");
+        assert!(!said.contains("Export"), "{said}");
     }
 
     /// Everything another export would be right to leave alone: the mode and time
