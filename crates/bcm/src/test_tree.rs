@@ -69,6 +69,7 @@ pub struct TestTree {
     /// What cuts() says, if not the truth.
     cuts: Option<Vec<u64>>,
     memory: u64,
+    cut_offs_unread: bool,
 }
 
 impl TestTree {
@@ -86,6 +87,7 @@ impl TestTree {
             reads: Cell::new(0),
             cuts: None,
             memory: MAX_MEMORY,
+            cut_offs_unread: false,
         }
     }
 
@@ -199,6 +201,12 @@ impl TestTree {
     pub fn cut_off_file(mut self, path: &str) -> Self {
         let file = self.find(path);
         self.nodes.get_mut(&file).unwrap().cut_off = true;
+        self
+    }
+
+    /// Which changes of a length were cut off cannot all be read.
+    pub fn cut_offs_unread(mut self) -> Self {
+        self.cut_offs_unread = true;
         self
     }
 
@@ -453,6 +461,9 @@ impl Tree for TestTree {
         let mut files = CutOff::default();
         if self.nodes[&file.inum].cut_off {
             files.add(file.subvol, file.inum);
+        }
+        if self.cut_offs_unread {
+            files.incomplete();
         }
         files.evidence(file)
     }

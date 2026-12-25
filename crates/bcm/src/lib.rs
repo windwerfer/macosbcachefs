@@ -165,6 +165,15 @@ fn entry(img: &dyn Tree, path: Vec<u8>, inum: SubvolInum, bi: &InodeUnpacked) ->
     })
 }
 
+/// An error if nobody can tell whether a change of the file @inum was cut off: its
+/// line may be wrong, and is given all the same.
+fn whole(img: &dyn Tree, inum: SubvolInum, bi: &InodeUnpacked) -> Result<()> {
+    match kind(bi)? {
+        Kind::File => img.cut_off(inum).refused(),
+        _ => Ok(()),
+    }
+}
+
 fn list(
     img: &dyn Tree,
     path: &[Vec<u8>],
@@ -176,12 +185,14 @@ fn list(
     if kind(&bi).map_err(|e| of(path, e))? != Kind::Dir {
         let line = entry(img, leaf(path).to_vec(), inum, &bi);
         let line = line.map_err(|e| of(path, e))?.line();
-        return write_out(out, format!("{line}\n").as_bytes());
+        write_out(out, format!("{line}\n").as_bytes())?;
+        return whole(img, inum, &bi).map_err(|e| of(path, e));
     }
     walk(img, path, (inum, bi), recursive, report, &mut |e| {
         e.entry.refused()?;
         let line = entry(img, e.path.clone(), e.inum, &e.inode)?.line();
-        write_out(out, format!("{line}\n").as_bytes())
+        write_out(out, format!("{line}\n").as_bytes())?;
+        whole(img, e.inum, &e.inode)
     })
 }
 
@@ -225,9 +236,7 @@ fn cat(
             within_limit(&shown(path), bi.bi_size, max_output, &advice)?;
             img.read_file((inum, &bi), &mut |d| write_out(out, d))?;
             let evidence = img.evidence((inum, &bi));
-            if let Some(doubt) = evidence.damage {
-                return Err(of(path, Error::new(Class::Read, doubt.why)));
-            }
+            evidence.refused().map_err(|e| of(path, e))?;
             if let Some(why) = evidence.noted {
                 report.noted(&below(path, b""), why);
             }
@@ -401,6 +410,31 @@ mod tests {
         let e = cat_to(&img, &[b"f".to_vec()], 9, &mut out).unwrap_err();
         assert_eq!((e.class, &out[..]), (Class::Read, &b"12"[..]));
         assert_eq!(cat_to(&img, &[b"g".to_vec()], 9, &mut out), Ok(()));
+    }
+
+    #[test]
+    fn a_file_that_nobody_can_verify_is_given_with_an_error() {
+        let index = "the index that leads to it is damaged, or not all of it could be read";
+        let img = TestTree::new().file("f", b"12").dir("d");
+        let img = img.cut_offs_unread();
+        let (code, paths, said) = listed(&img);
+        assert_eq!((code, paths), (6, vec!["d".into(), "f".into()]));
+        assert!(said.starts_with(&format!("bcm: not read: /f: {index} (logged_ops)\n")));
+        assert!(said.contains("bcm: not read, in all: 1."), "{said}");
+
+        let f = [b"f".to_vec()];
+        let mut out = Vec::new();
+        let (code, said) = ended(|report| list(&img, &f, false, &mut out, report));
+        assert_eq!(code, 6, "{said}");
+        assert!(out.ends_with(b"f\n"));
+
+        let unverified = TestTree::new().file("f", b"12").unverified("f");
+        for (img, what) in [(&img, "logged_ops"), (&unverified, "inodes")] {
+            let mut out = Vec::new();
+            let e = cat_to(img, &f, 9, &mut out).unwrap_err();
+            assert_eq!((e.class, &out[..]), (Class::Read, &b"12"[..]));
+            assert_eq!(e.msg, format!("/f: {index} ({what})"));
+        }
     }
 
     #[test]
