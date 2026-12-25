@@ -3,6 +3,16 @@
 Only what ran, with command, machine and date.
 
 
+## The reader's tests, with the macOS writer, on real Macs (2026-12-25)
+
+GitHub's computers, `ci.yml` run 51689201194 at 5cfd4e8, debug builds linked with Apple's linker, `scripts/test-macos.sh`:
+
+- **macOS 15.8.3, Intel, and macOS 26.7.3, Apple Silicon:** exit 0 on both; errno 5, futex 8, engine library 158, `bcm`
+  150, `read_only` 2, `bcm-core` 21 passed, none failed or ignored. The tests of the writer wrote to the Macs' own disks.
+- The same run on Linux: `scripts/build-linux.sh`, `scripts/test-reader.sh` and `scripts/check-all.sh` passed.
+
+**Not proved:** a bcachefs image on a Mac.
+
 ## The reader on real images (2026-12-25)
 
 A cloud computer, Ubuntu 24.04, 4 processors, Rust 1.100.0, debug build, at 5cfd4e8, images made there by the pinned
