@@ -2,6 +2,9 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: The lies in the tests of `check.py` are named steps, not Python code that the stand-in runs: SonarCloud was right
+  that code out of a data file is bad style. Three of its rules are off for `check.py` alone (`sonar-project.properties`): it is a
+  developer's tool that opens the paths given to it, and rule 2.4 fixes its folder below `/var/tmp`.
 - 2026-12-25: The damage for `trust.rs` is in four copies of one healthy image, many cases in one: each more image costs every
   Mac a listing, two exports and some reads. The row's differences are lines of `expected.tsv`, not code.
 - 2026-12-25: A file whose length was being changed counts as damaged after a clean shutdown too: the key says that the change
