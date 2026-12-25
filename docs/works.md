@@ -3,6 +3,18 @@
 Only what ran, with command, machine and date.
 
 
+## The futex test that hung (2026-12-25)
+
+A cloud computer, Ubuntu 24.04, 4 processors, at 0590d63, `turns_lose_no_wake` alone, its old form and the present one:
+
+- **As they are, 3000 runs each,** half of them at the lowest priority on a busy machine: the old one hung once, the new one
+  never. **With 100 microseconds between load and use, 20 runs each:** the old one hung 14 times, the new one never.
+- **All 15 hangs were the test's fault:** the word was at its last value, 20000, and the thread waited on 20000. None waited
+  on an older value, which a lost wake would show.
+- **The time limit:** with `TEST_LIMIT=5` the hanging test program was stopped, exit 101, no process left.
+- At the same commit `build-linux.sh`, `test-reader.sh`, `check-all.sh` and `images/bundle.sh small --export` (22 rows, 409
+  runs) passed.
+
 ## Real images on Macs (2026-12-25)
 
 GitHub's computers, `ci.yml` run 51692872543 at 2e8e135, **macOS 15.8.3 on Intel and macOS 26.7.3 on Apple Silicon**, debug
