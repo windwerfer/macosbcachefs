@@ -449,6 +449,35 @@ class Test(unittest.TestCase):
         with mock.patch.object(check, "file_sha", sha):
             self.assert_fails("modes/readonly: EIO, not readable", ask())
 
+    def test_a_mounted_link_that_macos_would_cut(self):
+        """Only the error passes, and only for that link; Linux gives the whole target."""
+        row, d, real = "symlinks", os.path.join(self.dir, "mounted-links"), os.readlink
+        os.makedirs(d)
+        tree, _ = rows.generate(row, d)
+        with open(os.path.join(self.state, row + ".json"), encoding="utf-8") as f:
+            listing = json.load(f)["listing"]
+        listing = "".join(line for line in listing.splitlines(True) if not line.endswith(" lost+found\n"))
+
+        def ask(answer, text=listing):
+            stdin = types.SimpleNamespace(buffer=io.BytesIO(text.encode()))
+            with mock.patch.object(check.sys, "stdin", stdin), mock.patch.object(check.os, "readlink", answer):
+                return run("mounted", self.bundle, row, tree)
+
+        def refuses(path, code=check.errno.ENAMETOOLONG, name=b"/long-target"):
+            if os.fsencode(path).endswith(name):
+                raise OSError(code, "refused")
+            return real(path)
+
+        code, out = ask(refuses)
+        self.assertEqual(code, 0, out)
+        for answer in (real, lambda path: real(path)[:1023]):
+            self.assert_fails("symlinks/long-target: no error, not ENAMETOOLONG", ask(answer))
+        self.assert_fails("symlinks/long-target: EIO, not ENAMETOOLONG", ask(lambda p: refuses(p, check.errno.EIO)))
+        self.assert_fails("symlinks/dangling: ENAMETOOLONG, not readable", ask(
+            lambda p: refuses(refuses(p) and p, name=b"/dangling")))
+        unlisted = "".join(line for line in listing.splitlines(True) if " symlinks/long-target -> " not in line)
+        self.assert_fails("symlinks/long-target: bcm does not list it", ask(refuses, unlisted))
+
     def test_output_has_a_limit(self):
         self.lie({"command": "subvolumes", "out": [r"\Z", "x" * 4096]})
         with mock.patch.object(check, "MAX_FILE", 1024):

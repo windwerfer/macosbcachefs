@@ -232,7 +232,7 @@ impl<'a> Report<'a> {
         self.name("not written", self.unwritten, path, why, LOST);
     }
 
-    /// The host cannot hold @path of the image under its name.
+    /// The host cannot hold @path of the image under its name, or cannot give it whole.
     pub fn refused_name(&mut self, path: &str, why: impl Display) {
         self.names += 1;
         self.name("left out", self.names, path, why, LOST);
@@ -385,6 +385,9 @@ impl<'a> Report<'a> {
                     "not read, in all: {}. What is in an unreadable directory is not counted.",
                     self.unread
                 ));
+            }
+            if self.names != 0 {
+                words.push(format!("left out, in all: {}", self.names));
             }
             words.extend(damage);
             words.extend(done.err().map(|e| e.msg));

@@ -42,6 +42,19 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
   the parent folders. Scripts source `scripts/lib.sh`, which stops that; by hand, check
   `git -C bcachefs-tools rev-parse --show-toplevel`.
 
+## Mounting with macOS's NFS client
+
+The sources are Apple's: NFS-327.140.2, xnu-11417.140.69, Libc-1725.40.4 and file_cmds-457.140.3 in apple-oss-distributions.
+
+- **It cuts a link target after 1023 bytes, without an error** (seen on macOS 15; `nfs3_readlink_rpc()`, the same in
+  NFS-343.100.5). Linux allows 4095. So `nfs.rs` refuses a longer one with the number of `ENAMETOOLONG`, which the client hands on.
+- **An entry that gives an error can vanish without a word.** `ls`, `cp -R` and other programs over `fts(3)` read folders with
+  `getattrlistbulk(2)`. NFS has none of its own, and xnu's stand-in, `readdirattr()`, leaves out each entry whose lookup fails: `ls -la`
+  did not show the damaged one of `damaged-dirent`, and gave no error. `readdir(3)` shows the name ([G46](gaps.md)).
+- **`ls` ends with "fts_read: Illegal byte sequence", exit code 1, if a name is not UTF-8,** after it has listed everything (22 of 22
+  names). By the source it is `strcoll()`'s errno, left over from sorting; no entry is missing.
+- **`nc -U` says nothing when it cannot connect,** only its exit code differs. To know why, take a program that prints the errno.
+
 ## Writing files on macOS
 
 - **On a disk that ignores case a link can stand where a directory is wanted:** with `A -> /elsewhere` and `a/` in one image,

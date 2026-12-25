@@ -63,8 +63,10 @@ changed, and the rest is exported: exit code 7.
 An experiment: mount shows the image at folder, an empty one of yours, through
 macOS's own NFS client. No other user gets in. A damaged file, or one that cannot be
 verified, gives an input/output error, and so does the end of a folder that
-may not be all; stderr names them by their numbers. Without folder it prints the
-command that mounts it, and ends once that is unmounted: unmount it before Ctrl-C.
+may not be all; stderr names them by their numbers. A symlink to a path of more than
+1023 bytes, which macOS would cut, cannot be read: it is named too, exit code 7. Without
+folder it prints the command that mounts it, and ends once that is unmounted: unmount it
+before Ctrl-C.
 
 An encrypted filesystem's passphrase is asked for on the console, or read as one
 line from a pipe or file on stdin; --passphrase-file reads it from the first line of
@@ -76,8 +78,9 @@ if one is missing a note says so, as the others can be an old state. Paths insid
 are /-separated; write a byte as \\xHH and a backslash as \\\\.
 Exit codes: 0 ok, 2 usage, 3 host I/O, 4 image refused, 5 not found, 6 read error,
 or the image is damaged and files may be missing or wrong in what was read (stderr says
-so), 7 export left out a name that the target does not take, 8 over the output limit:
-nothing written, or more files and folders than bcm holds in memory (some millions):
+so), 7 export left out a name that the target does not take, or mount a symlink,
+8 over the output limit: nothing written, or more files and folders than bcm holds in
+memory (some millions):
 export or list the directories one at a time.
 If several apply: that of the error that ended the command early; else 3, a file that
 could not be written; else 6; else 7.";

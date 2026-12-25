@@ -22,7 +22,8 @@ pub enum Class {
     /// may be missing or wrong.
     Read,
     /// The target does not take a name inside the image, or not beside another:
-    /// what has it was left out, and no name was changed.
+    /// what has it was left out, and no name was changed. Or macOS does not take the
+    /// target of a symlink in a mount.
     Name,
     /// The output would pass the --max-output cap (a damaged image's claimed
     /// size, or a tree bigger than the default); nothing was written.

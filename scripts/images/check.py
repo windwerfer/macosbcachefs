@@ -71,6 +71,8 @@ ACCEPTED = {"future-minor-ok": b"Version downgrade required"}
 # Damaged rows, and what cannot be read there: all else is given, that is named, and the exit code is READ
 DAMAGED = {"dangling-subvol": b"keep", "subvol-loop": b"vol/x/back", "drop-subvol": b"snaps",
            "damaged-dirent": b"mixed/ghost"}
+# A healthy entry that a mount lists and cannot give, and the error: macOS would cut the target (docs/pitfalls.md)
+NOT_MOUNTED = {"symlinks": (b"symlinks/long-target", "ENAMETOOLONG")}
 
 CATS = 40  # files of a row read by cat, evenly spread: each opens the image again
 LOCKED_CATS = 5  # of an encrypted row, where each open derives the key again
@@ -755,8 +757,14 @@ def mounted(options):
             unknown += 1
             if path in got:
                 got[path]["sha256"] = "-"
-    wrong = manifest.diff(want, got, fields, ("bcm", "folder"))
+    wrong = []
     due = {DAMAGED[options.row]: "EIO"} if options.row in DAMAGED else {}
+    if options.row in NOT_MOUNTED and not options.copy:
+        path, error = NOT_MOUNTED[options.row]
+        due[path] = error
+        if want.pop(path, None) is None:
+            wrong.append("%s: bcm does not list it" % esc(path))
+    wrong += manifest.diff(want, got, fields, ("bcm", "folder"))
     for path in sorted(set(errors) | set(due)):
         if errors.get(path) != due.get(path):
             wrong.append("%s: %s, not %s" % (esc(path), errors.get(path, "no error"), due.get(path, "readable")))

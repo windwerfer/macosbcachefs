@@ -33,6 +33,10 @@ const MAX_NAME: u32 = 512;
 /// The longest name or path in a call that is looked at.
 const MAX_PATH: usize = 1024;
 const MAX_HANDLE: usize = 64;
+/// The longest target of a symlink that macOS's client gives whole. Of a longer one it
+/// gives the first 1023 bytes and no error: nfs3_readlink_rpc() in nfs_vnops.c cuts at
+/// NFS_MAXPATHLEN, 1024, less one (apple-oss-distributions/NFS, NFS-327.140.2).
+const MAX_TARGET: usize = 1023;
 
 /// How many listings of directories, and pieces of files, are kept: a client asks
 /// for them bit by bit, some at a time.
@@ -51,6 +55,7 @@ pub enum Status {
     IsDir = 21,
     Invalid = 22,
     ReadOnly = 30,
+    NameTooLong = 63,
     BadHandle = 10_001,
     BadCookie = 10_003,
     TooSmall = 10_005,
@@ -324,15 +329,23 @@ impl<'a, 'e> Server<'a, 'e> {
         if name.is_none() {
             self.good.remove(&inum);
         }
-        if self.refused.len() < MAX_KNOWN && self.refused.insert((inum, name.map(<[u8]>::to_vec))) {
-            let SubvolInum { subvol, inum } = inum;
-            let what = match name {
-                Some(name) => format!("{} in the folder {subvol}:{inum}", escape(name)),
-                None => format!("inode {subvol}:{inum}"),
-            };
-            self.report.unread(&shorten(what), why);
+        if let Some(what) = self.unsaid(inum, name) {
+            self.report.unread(&what, why);
         }
         Status::Io
+    }
+
+    /// What a message calls @inum, or a @name in it, if none was refused of it yet.
+    fn unsaid(&mut self, inum: SubvolInum, name: Option<&[u8]>) -> Option<String> {
+        let room = self.refused.len() < MAX_KNOWN;
+        if !room || !self.refused.insert((inum, name.map(<[u8]>::to_vec))) {
+            return None;
+        }
+        let SubvolInum { subvol, inum } = inum;
+        Some(shorten(match name {
+            Some(name) => format!("{} in the folder {subvol}:{inum}", escape(name)),
+            None => format!("inode {subvol}:{inum}"),
+        }))
     }
 
     fn inode(&mut self, inum: SubvolInum) -> Result<InodeUnpacked, Status> {
@@ -469,6 +482,16 @@ impl<'a, 'e> Server<'a, 'e> {
         let img = self.img;
         let target = img.readlink(link.0, link.1);
         let target = target.map_err(|e| self.refuse(link.0, None, &e.msg))?;
+        if target.len() > MAX_TARGET {
+            if let Some(what) = self.unsaid(link.0, None) {
+                let len = target.len();
+                let why = format!(
+                    "a symlink to a path of {len} bytes, of which macOS would give only {MAX_TARGET}"
+                );
+                self.report.refused_name(&what, why);
+            }
+            return Err(Status::NameTooLong);
+        }
         self.optional_attributes(link, out)?;
         out.opaque(&target);
         Ok(())
@@ -1102,6 +1125,29 @@ mod tests {
             assert_eq!(c.no(5, &[Bytes(&bad)]), Status::Io as u32);
         });
         assert_eq!(code, 6, "{said}");
+    }
+
+    #[test]
+    fn a_target_that_macos_would_cut_is_refused_and_named_once() {
+        let img = TestTree::new()
+            .symlink("fits", &[b't'; 1023])
+            .symlink("long", &[b't'; 1024]);
+        let (code, said) = served(&img, |c| {
+            let (fits, long) = (c.at("fits"), c.at("long"));
+            let result = c.ok(5, &[Bytes(&fits)]);
+            let mut r = Reader::new(&result);
+            given(&mut r);
+            assert_eq!(r.opaque(9999), Some(&[b't'; 1023][..]));
+            for _ in 0..2 {
+                // the number of macOS's ENAMETOOLONG
+                assert_eq!(c.no(5, &[Bytes(&long)]), 63);
+            }
+            let result = c.ok(1, &[Bytes(&long)]);
+            assert_eq!(attributes(&mut Reader::new(&result)).size, 1024);
+        });
+        assert_eq!(code, 7, "{said}");
+        assert_eq!(said.matches("bcm: left out: inode 1:").count(), 1, "{said}");
+        assert!(said.ends_with("bcm: left out, in all: 1\n"), "{said}");
     }
 
     #[test]
