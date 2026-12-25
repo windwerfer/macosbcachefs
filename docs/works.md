@@ -3,6 +3,16 @@
 Only what ran, with command, machine and date.
 
 
+## The reader after its review, on Linux (2026-12-25)
+
+A cloud computer, Ubuntu 24.04, 4 processors, at d9d40db:
+
+- **`scripts/test-reader.sh`**: exit 0; `bcm` 170 tests, `read_only` 4, `stderr` 1 (20 of 20 times), `bcm-core` 22; compiled for
+  both Macs. `cargo audit` and `cargo deny` pass with the new `nix`. clippy refused one function as too long; split since.
+- **`scripts/images/bundle.sh small --export`**: exit 0, 22 rows, 409 runs, no failure.
+- **What it costs that a file gets its name only when whole,** release builds, 20,020 files, 1.13 GB, median of three: 7.84 s
+  instead of 7.13 s; with the `sync` after it 8.00 s instead of 7.90 s. Largest memory 38 MiB instead of 51 MiB.
+
 ## The futex test that hung (2026-12-25)
 
 A cloud computer, Ubuntu 24.04, 4 processors, at 0590d63, `turns_lose_no_wake` alone, its old form and the present one:
