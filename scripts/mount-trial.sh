@@ -1,9 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # On a Mac: tries `bcm mount` with macOS's own NFS client on the images that `scripts/images/bundle.sh mount` made on
-# Linux. The mounted trees against `bcm list -R` and the manifests, copies with cp and ditto, writes, speed against
-# `bcm export`, every way it can end, and what an access does when the server was killed. It goes on after a failure and
-# sums up at the end; exit code 1 if anything failed. Mounts only image files, only in its own folder, without root.
+# Linux. The mounted trees against `bcm list -R` and the manifests, copies with cp and ditto, writes, every way it can
+# end, all that with a debug build; then with an optimized one speed against `bcm export`, and what an access does when
+# the server was killed. It goes on after a failure and sums up at the end; exit code 1 if anything failed. Mounts only image files, only in its own folder, without root.
 # Works with macOS's own bash 3.2 and python3.
 # usage: scripts/mount-trial.sh DIR
 #        DIR: the folder with bundle/ and large.img.gz
@@ -18,7 +18,11 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BUNDLE=$1/bundle
 [[ -f "$BUNDLE/index.json" && -f "$1/large.img.gz" ]] || die "$1 is not what scripts/images/bundle.sh mount makes"
 "$ROOT/scripts/images/fetch.sh"
-build_reader
+build_reader release
+FAST=$BCM
+build_reader debug
+# The program itself: /usr/bin/python3 only looks for it, which another user may not be able to
+PYTHON=$(/usr/bin/python3 -I -c 'import sys; print(sys.executable)')
 
 WORK=$(mktemp -d "$TMPDIR/mount-trial.XXXXXX")
 AT=$WORK/at       # where the images are mounted
@@ -87,6 +91,44 @@ show() {
   [[ $status -eq 0 ]] || echo "    (exit code $status)"
 }
 
+# connect SOCKET [COMMAND...]: "connected", or the name of the error; COMMAND... runs it as another user.
+connect() {
+  local socket=$1
+  shift
+  within 60 ${1+"$@"} "$PYTHON" -I -c 'import errno, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(30)
+try:
+    s.connect(sys.argv[1])
+    print("connected")
+except OSError as e:
+    print(errno.errorcode.get(e.errno, repr(e)))' "$socket" 2>&1 | tail -n 1
+}
+
+# noticed ENTRY COMMAND: whether a program that meets ENTRY, which gives an error, says so. That is up to macOS.
+noticed() {
+  local status=0 named='does not name'
+  within 60 /bin/bash -c "$2" > "$WORK/out" 2>&1 || status=$?
+  ! grep -qF "$1" "$WORK/out" || named=names
+  say "note: $2: exit code $status, its output $named $1"
+}
+
+# calls BEFORE: how many calls of each kind macOS's client made since nfsstat wrote the file BEFORE
+calls() {
+  nfsstat -c -3 -f JSON 2> /dev/null | "$PYTHON" -I -c 'import json, sys
+def counts(o):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            found = {n: int(c) for n, c in v.items()} if k == "NFSv3 RPC Counts" else counts(v)
+            if found:
+                return found
+with open(sys.argv[1]) as f:
+    before = counts(json.load(f))
+after = counts(json.load(sys.stdin))
+print(", ".join("%s %d" % (n, after[n] - before[n]) for n in after if after[n] != before[n]))' "$1" 2> /dev/null ||
+    echo "not known"
+}
+
 # timed WHAT COMMAND...: how long it takes, to about 0.05 s; its output is thrown away.
 timed() {
   local what=$1 status=0 took TIMEFORMAT=%R
@@ -97,6 +139,13 @@ timed() {
   else
     fail "time: $what: exit code $status after $took s: $(head -n 3 "$WORK/err")"
   fi
+}
+
+# measured WHAT COMMAND...: timed, on a mount that is new; and the calls it took, and the server's processor time
+measured() {
+  nfsstat -c -3 -f JSON > "$WORK/before" 2> /dev/null || true
+  timed "$@"
+  say "note: $1: calls: $(calls "$WORK/before"); processor time of bcm: $(ps -o time= -p "$SERVER" | tr -d ' ')"
 }
 
 # serve IMAGE [FOLDER]: starts bcm mount and waits until it says that it is ready. With job control, as the shell
@@ -173,8 +222,11 @@ echo "== each tree as mounted"
 for name in v1.40-plain names casefold symlinks snapshots damaged-dirent; do
   row "$name"
   listing
-  code=0
-  [[ $name != damaged-dirent ]] || code=6
+  case $name in
+    damaged-dirent) code=6 ;;
+    symlinks) code=7 ;; # the link that macOS would cut
+    *) code=0 ;;
+  esac
   if serve "$IMAGE" "$AT"; then
     try "$name: the mounted tree is right" compared "$name" "$AT"
     case $name in
@@ -220,17 +272,20 @@ for name in v1.40-plain names casefold symlinks snapshots damaged-dirent; do
               fi
             done
             socket=$(mount | sed -n 's/^<\(.*\)>:.* on .*mount-trial.*/\1/p')
-            # shellcheck disable=SC2086
             if [[ -z "$socket" ]]; then
               fail "no socket in the output of mount"
-            elif [[ ! -S "$socket" ]]; then
-              fail "no socket at $socket"
-            elif within 60 $OTHER_USER nc -U "$socket" < /dev/null > "$WORK/out" 2>&1; then
-              fail "another user reaches the socket"
-            elif grep -q 'Permission denied' "$WORK/out"; then
-              pass "another user does not reach the socket: Permission denied"
             else
-              fail "another user at the socket: $(head -n 1 "$WORK/out")"
+              # The server takes several connections, so this one does not disturb macOS's
+              mine=$(connect "$socket" || true)
+              # shellcheck disable=SC2086
+              theirs=$(connect "$socket" $OTHER_USER || true)
+              if [[ "$mine" != connected ]]; then
+                fail "its own user does not reach the socket, so this shows nothing: $mine; another user: $theirs"
+              elif [[ "$theirs" = EACCES || "$theirs" = EPERM ]]; then
+                pass "another user does not reach the socket: $theirs; its own user does"
+              else
+                fail "another user at the socket: $theirs"
+              fi
             fi
           else
             say "note: not tried as another user, who does not even get to $WORK"
@@ -252,7 +307,18 @@ for name in v1.40-plain names casefold symlinks snapshots damaged-dirent; do
         exec 9<&-
         ;;
       names) show ls -la "$AT/n" ;;
-      damaged-dirent) show ls -la "$AT/mixed" ;;
+      symlinks)
+        noticed long-target "cp -R '$AT/symlinks' '$WORK/cp-links'"
+        noticed long-target "ditto '$AT/symlinks' '$WORK/ditto-links'"
+        ;;
+      damaged-dirent)
+        show ls -la "$AT/mixed"
+        # Its entry `ghost` leads to nothing (docs/gaps.md, G46)
+        for way in "ls '$AT/mixed'" "ls -la '$AT/mixed'" "ls -f '$AT/mixed'" "find '$AT/mixed'" \
+          "cp -R '$AT/mixed' '$WORK/cp-mixed'" "ditto '$AT/mixed' '$WORK/ditto-mixed'" "tar -cf /dev/null -C '$AT' mixed"; do
+          noticed ghost "$way"
+        done
+        ;;
     esac
     [[ -z "$SERVER" ]] || stop "$name" "$code"
   fi
@@ -275,12 +341,31 @@ if serve "$IMAGE" "$AT"; then
 fi
 unchanged smoke
 
+BCM=$FAST
+say "from here on optimized: $("$BCM" version)"
 echo "== speed: each time with a new server and a new mount"
 # speed WHAT COMMAND...
 speed() {
   serve "$IMAGE" "$AT" || return 0
-  timed "$@"
+  measured "$@"
   stop "$1"
+}
+# speed_by_hand RSIZE WHAT COMMAND...: with the command that bcm prints without a folder, and another rsize
+speed_by_hand() {
+  local size=$1 what="$2 with rsize=$1" command
+  shift 2
+  serve "$IMAGE" || return 0
+  command=$(grep -m 1 '^/sbin/mount_nfs ' "$LOG")
+  command=${command%\'FOLDER\'}\'$AT\'
+  if within 60 /bin/bash -c "${command/rsize=1048576/rsize=$size}"; then
+    measured "$what" "$@"
+    within 60 umount "$AT" || fail "umount: exit code $?"
+    ended "a mount by hand ends it ($what)" 30
+  else
+    fail "the command that bcm printed: exit code $?: $command"
+    kill -TERM "$SERVER" 2> /dev/null || true
+    ended "SIGTERM without a mount" 30
+  fi
 }
 row big-dir
 timed "5000 files: bcm list -R" "$BCM" list -R "$IMAGE"
@@ -289,6 +374,8 @@ speed "5000 files: names (ls -f)" ls -f "$AT/big"
 speed "5000 files: attributes (ls -l)" ls -l "$AT/big"
 speed "5000 files: all read (tar)" tar -cf - -C "$AT" .
 speed "5000 files: all copied (ditto)" ditto "$AT" "$WORK/ditto-big"
+# macOS takes a buffer of rsize for each file, however small
+for size in 32768 262144; do speed_by_hand "$size" "5000 files: all read (tar)" tar -cf - -C "$AT" .; done
 unchanged big-dir
 rm -rf "$WORK/export" "$WORK/ditto-big"
 
@@ -301,32 +388,22 @@ speed "256 MiB: cat" cat "$AT/large.bin"
 speed "256 MiB: ditto" ditto "$AT/large.bin" "$WORK/large.copy"
 try "the large file is copied right" cmp "$WORK/export/large.bin" "$WORK/large.copy"
 rm -rf "$WORK/export" "$WORK/large.copy"
-# The command that bcm prints without a folder, with other options
-for size in 32768 262144 1048576; do
-  serve "$IMAGE" || continue
-  command=$(grep -m 1 '^/sbin/mount_nfs ' "$LOG")
-  command=${command%\'FOLDER\'}\'$AT\'
-  if within 60 /bin/bash -c "${command/rsize=1048576/rsize=$size}"; then
-    timed "256 MiB: cat with rsize=$size" cat "$AT/large.bin"
-    within 60 umount "$AT" || fail "umount: exit code $?"
-    ended "a mount by hand ends it (rsize=$size)" 30
-  else
-    fail "the command that bcm printed: exit code $?: $command"
-    kill -TERM "$SERVER" 2> /dev/null || true
-    ended "SIGTERM without a mount" 30
-  fi
-done
+for size in 32768 262144 1048576; do speed_by_hand "$size" "256 MiB: cat" cat "$AT/large.bin"; done
 
 echo "== the server is killed while mounted"
-if serve "$IMAGE" "$AT"; then
+# killed: a mount without a server
+killed() {
+  serve "$IMAGE" "$AT" || return 1
   head -c 1000 "$AT/large.bin" > /dev/null
   kill -KILL "$SERVER"
   wait "$SERVER" 2> /dev/null || true
   SERVER=''
+}
+if killed; then
   for access in "ls -la '$AT'" "tail -c 1000 '$AT/large.bin'" "ls '$AT/lost+found'"; do
     before=$SECONDS status=0
     within 200 /bin/bash -c "$access" > "$WORK/out" 2>&1 || status=$?
-    say "note: after the kill: $access: exit code $status after $((SECONDS - before)) s: $(tail -n 1 "$WORK/out")"
+    say "note: after the kill: $access: exit code $status after $((SECONDS - before)) s: $(tr '\n' '|' < "$WORK/out")"
     [[ $status -ne 124 ]] || fail "an access hangs after the server was killed"
   done
   if is_mounted; then
@@ -337,6 +414,20 @@ if serve "$IMAGE" "$AT"; then
     say "note: after the kill macOS has unmounted it by itself"
   fi
   ! is_mounted || fail "still mounted after the kill and umount -f"
+fi
+# Does macOS give it up by itself? deadtimeout is 60 s. Something has to ask, or nobody notices.
+if killed; then
+  before=$SECONDS
+  while is_mounted && [[ $((SECONDS - before)) -lt 180 ]]; do
+    within 60 ls "$AT" > /dev/null 2>&1 || true
+    sleep 2
+  done
+  if is_mounted; then
+    say "note: after the kill, with an access every few seconds: still mounted after $((SECONDS - before)) s"
+    within 60 umount -f "$AT" || fail "umount -f after the kill: exit code $?"
+  else
+    say "note: after the kill, with an access every few seconds: macOS unmounted it by itself within $((SECONDS - before)) s"
+  fi
 fi
 unchanged "the large file"
 

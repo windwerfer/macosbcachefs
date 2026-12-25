@@ -86,21 +86,23 @@ name_commit() {
   export BCM_COMMIT
 }
 
-# build_reader: builds bcm for this computer where test-reader.sh and test-macos.sh build it too, and sets BCM to it.
+# build_reader debug|release: builds bcm for this computer where test-reader.sh and test-macos.sh build it too, and sets
+# BCM to it.
 build_reader() {
-  local target profile_dir
+  local target profile_dir profile=$1 optimized=''
+  [[ "$profile" != release ]] || optimized=--release
   [[ -f "$ENGINE/Cargo.toml" ]] || die "no engine in $ENGINE; run scripts/apply-patches.sh"
   name_commit
   export MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN
   if [[ "$(uname -s)" = Darwin ]]; then
     target=$(cd "$ROOT" && rustc -vV | sed -n 's/^host: //p')
     export CARGO_TARGET_DIR=$OUT/target-macos
-    profile_dir=$CARGO_TARGET_DIR/$target/debug
-    (cd "$ROOT/crates" && cargo build --locked -p bcm --target "$target")
+    profile_dir=$CARGO_TARGET_DIR/$target/$profile
+    (cd "$ROOT/crates" && cargo build --locked ${optimized:+"$optimized"} -p bcm --target "$target")
   else
     export CARGO_TARGET_DIR=$OUT/target-reader
-    profile_dir=$CARGO_TARGET_DIR/debug
-    (cd "$ROOT/crates" && cargo build --locked -p bcm)
+    profile_dir=$CARGO_TARGET_DIR/$profile
+    (cd "$ROOT/crates" && cargo build --locked ${optimized:+"$optimized"} -p bcm)
   fi
   BCM=$profile_dir/bcm
   [[ -x "$BCM" ]] || die "cargo built no $BCM"

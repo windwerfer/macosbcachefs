@@ -7,6 +7,8 @@ Engineering choices agents made on their own, dated, newest first, one or two li
   with exit code 7, as an export that leaves such a link out.
 - 2026-12-25: The server of `bcm mount` keeps up to 8192 inodes: almost every call needs that of its file. What there is against a file
   is still asked for each time. Entries of folders are not kept: whether macOS asks for one twice is to be counted first.
+- 2026-12-25: `scripts/mount-trial.sh` checks what is right with a debug build, whose arithmetic is checked, and measures with an optimized
+  one. That costs a second build on the Mac.
 - 2026-12-25: The first mount experiment is NFS version 3, not 4: its calls stand alone and are few, while 4 needs a state of open files
   and locks. For its locks macOS can be told to keep them itself (`locallocks`).
 - 2026-12-25: It listens on a local socket only, never on TCP ([why](../architecture.md)). Apple's man page does not name that way, so

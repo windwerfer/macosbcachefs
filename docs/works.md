@@ -2,6 +2,34 @@
 
 Only what ran, with command, machine and date.
 
+## `bcm mount` on a Mac for the first time (2026-12-25)
+
+GitHub's computer, `mount-trial.yml` run 51811210557 at dac8b4b, **macOS 15.8.3 on Intel**, debug build,
+`scripts/mount-trial.sh`: exit 1, two checks failed (below), all others passed.
+
+- **It mounts without root** over a local socket, `nfs, nodev, nosuid, read-only`, with the options that were asked for.
+- **Right trees:** `v1.40-plain`, `names` (66 entries, some not UTF-8, some that differ only in case), `casefold`, `snapshots` and
+  `damaged-dirent` as `bcm list -R` and the manifests say, content included; `symlinks` but for one of its 80 entries. `cp -R` and
+  `ditto` copied all of `v1.40-plain`.
+- **Read-only:** 12 of 12 kinds of change got "Read-only file system"; no image changed.
+- **Another user** (`nobody`) got "Permission denied" for `ls` and `cat` in the mounted folder.
+- **Every end:** Ctrl-C, a second one while a file is open, `umount`, `diskutil unmount`, SIGTERM: ended, no mount left.
+- **Finder**, asked by `osascript`, named the entries of the root, all but the pipe.
+- **The server killed:** the next access failed after 8 s, the two after it after 0 and 1 s, two of the three with "Operation timed
+  out" in what the trial kept; `umount -f` took 2 s.
+
+| Seconds, debug build | `bcm list -R` | `bcm export` | names, `ls -f` | `ls -l` | all read, `tar` | all copied, `ditto` |
+|---|---|---|---|---|---|---|
+| 5000 files of a few bytes | 3.944 | 15.969 | 3.657 | 7.214 | 44.837 | 61.257 |
+
+| Seconds, debug build | `bcm cat` | `bcm export` | `cat` | `ditto` | `cat`, rsize 32 KiB | 256 KiB | 1 MiB |
+|---|---|---|---|---|---|---|---|
+| One file of 256 MiB | 1.085 | 2.744 | 1.216 | 1.193 | 6.779 | 1.693 | 1.217 |
+
+**Failed:** a link target of 4095 bytes came back as its first 1023 without an error ([pitfall](pitfalls.md)); and the check of
+another user at the socket could not tell why `nc` had failed. Both are changed since, and that has **not run yet**.
+
+**Not proved:** macOS 26 and Apple Silicon, Finder by hand, an optimized build, that the socket itself keeps others out.
 
 ## The RCU under stress on Apple Silicon (2026-12-25)
 

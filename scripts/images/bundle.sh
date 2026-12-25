@@ -34,7 +34,7 @@ blkid=$("$ROOT/scripts/images/libblkid.sh")
 cd "$ROOT"
 (cd "$ENGINE" && CARGO_TARGET_DIR=$OUT/target-linux cargo build --locked --bin bcachefs)
 bcachefs=$OUT/target-linux/debug/bcachefs
-build_reader
+build_reader debug
 fixture=$("$IMAGES_REPO/fixture/build.sh" --tools "$ENGINE" --target-dir "$OUT/target-linux/bc-fixture")
 engines=(--fixture-bin "$fixture")
 if [[ "$1" = full ]]; then

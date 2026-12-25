@@ -46,3 +46,6 @@ One short entry per finished piece of work, append-only, oldest first.
 - 2026-12-25, goal 1: the RCU stress test passed on Apple Silicon, and fails there without its fence ([works](../works.md)).
 - 2026-12-25, goal 1: nine fixes for damaged images from the sibling ports, `patches/0015` to `0023`, and `0004` in its newer
   form; built and tested on Linux, not yet run on a Mac ([works](../works.md)).
+- 2026-12-25, goal 3: `bcm mount` ran on a Mac for the first time, macOS 15 on Intel, with two failures ([works](../works.md)). Changed since: a link
+  target that macOS would cut is an error, inodes are kept, and the trial asks why another user is refused, counts calls and
+  measures an optimized build ([G45 to G47](../gaps.md)). The changes are not compiled or run on a Mac yet.
