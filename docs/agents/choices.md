@@ -2,6 +2,16 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: `bcm mount` mounts without `soft` and with `deadtimeout=120` (older: `soft`, 60). With `soft` macOS ends a call after 4 to 30 s,
+  whatever the other options say ([pitfall](../pitfalls.md)). Without it macOS waits: 5 s until it calls the server silent, then 120 s
+  without any answer until it gives the mount up. That is enough for a disk to start or to try a bad place again, and a killed server
+  does not hang the Mac for ever. `intr` stays, so that Ctrl-C ends a program that waits.
+- 2026-12-25: If its mount is gone and macOS did not say so, `bcm mount` ends with an error, exit code 3: what was being read then is not
+  whole. It looks every 5 s while no connection is open, else every minute, by running `/sbin/mount`: asking the folder itself could hang.
+- 2026-12-25: Until the image is open a signal ends `bcm mount` as it ends any program, by one thread that takes all of them; from then on
+  that thread hands them to the one that mounts. The engine's threads are started with the signals blocked, as before.
+- 2026-12-25: A connection to `bcm mount` without a call within 10 s is closed: eight silent ones kept macOS out. After the first call it
+  may be silent, as macOS's own is.
 - 2026-12-25: The verifier of a listing in `bcm mount` is a hash of its names. If a client goes on with another one the answer is an I/O error,
   not "bad cookie", which macOS takes for the end of the folder ([pitfall](../pitfalls.md)).
 - 2026-12-25: Before `bcm mount` says that a name is not there it looks into the folder's listing: an entry in the wrong place is only
@@ -38,7 +48,7 @@ Engineering choices agents made on their own, dated, newest first, one or two li
   read, and the end of a folder that may have more is an I/O error. A name that may lead to the wrong file is listed and leads nowhere (newer: a stand-in, above).
 - 2026-12-25: Files in the mount belong to its user, with the image's mode bits but no setuid, setgid or sticky; reading is allowed
   whatever the bits say, as this user can read the image anyway.
-- 2026-12-25: Mount options: `soft` and `deadtimeout=60`, so that a server that is gone gives an error and not a hang; `actimeo=3600`, as
+- 2026-12-25: Mount options: `soft` and `deadtimeout=60`, so that a server that is gone gives an error and not a hang (newer: above); `actimeo=3600`, as
   the image does not change; `rsize=1048576`, to be measured against the default. Not `nobrowse`: the image is to be seen in Finder.
 - 2026-12-25: `bcm mount` blocks SIGINT, SIGTERM and SIGHUP in all threads and waits for them in one, also for `bcm`'s stderr
   thread: a thread that does not block them would let the first Ctrl-C end the process and leave a mount without a server.

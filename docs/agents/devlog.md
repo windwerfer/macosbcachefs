@@ -53,3 +53,6 @@ One short entry per finished piece of work, append-only, oldest first.
   ([G46](../gaps.md)), which decides how such an entry is shown.
 - 2026-12-25, goal 3: `bcm mount` shows a damaged entry of a folder as a file that nobody can open, and the trial now fails if `ls`, `find`,
   `cp -R`, `ditto` or `tar -v` do not name it ([G46](../gaps.md), [choices](choices.md)). `check.py`'s tests pass on Linux; the server is not compiled or run yet.
+- 2026-12-25, goal 3: the points of a review of `bcm mount` settled: it touches no mount but its own and notices when that is gone, a slow disk
+  no longer makes good files fail, Ctrl-C works while the image is opened, damage is not forgotten, folders have a limit of memory
+  ([choices](choices.md), [G33, G60 to G62](../gaps.md)). The trial has a check for each that shows on a Mac. Not compiled or run yet.

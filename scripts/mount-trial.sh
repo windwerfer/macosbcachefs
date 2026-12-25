@@ -31,12 +31,15 @@ RESULTS=$WORK/results
 mkdir "$AT"
 : > "$RESULTS"
 SERVER='' # the last server's process
+FIRST=''  # one before it that still runs
 FAILED=0
 
 is_mounted() { mount | grep -qF " on $(cd "$WORK" && pwd -P)/at ("; }
 
 # Nothing stays mounted, and no server runs on, however this ends.
 clean_up() {
+  [[ -z "$FIRST" ]] || kill -KILL "$FIRST" 2> /dev/null || true
+  [[ -z "$SERVER" ]] || kill -CONT "$SERVER" 2> /dev/null || true # it may be stopped
   [[ -z "$SERVER" ]] || kill -TERM "$SERVER" 2> /dev/null || true
   if is_mounted; then
     sleep 5
@@ -329,6 +332,18 @@ for name in v1.40-plain names casefold symlinks snapshots damaged-dirent; do
         exec 9<&-
         ;;
       names) show ls -la "$AT/n" ;;
+      casefold)
+        # No name of a folder that ignores case; bcm's exit code, 0, shows that it is not called damage
+        while IFS= read -r folder; do
+          if within 60 ls "$folder/a"$'\xff' > "$WORK/out" 2>&1; then
+            fail "a name that is not UTF-8 is there: $folder"
+          elif grep -q 'No such file' "$WORK/out"; then
+            pass "a name that is not UTF-8 is not there: ${folder#"$AT"}"
+          else
+            fail "a name that is not UTF-8: $(tail -n 1 "$WORK/out")"
+          fi
+        done < <(find "$AT" -type d)
+        ;;
       symlinks)
         noticed long-target "cp -R '$AT/symlinks' '$WORK/cp-links'"
         noticed long-target "ditto '$AT/symlinks' '$WORK/ditto-links'"
@@ -364,7 +379,91 @@ if serve "$IMAGE" "$AT"; then
   kill -TERM "$SERVER" 2> /dev/null || true
   ended "SIGTERM unmounts and ends it" 60
 fi
+if serve "$IMAGE" "$AT"; then
+  within 60 umount -f "$AT" || fail "umount -f: exit code $?"
+  ended "umount -f from outside is noticed" 30 3
+  if grep -q 'no longer mounted' "$LOG"; then pass "and said"; else fail "it is not said: $(tail -n 3 "$LOG")"; fi
+fi
+# A server whose mount is gone leaves another one at the same folder alone. It is stopped until that is there.
+LOG=$WORK/first.log
+if serve "$IMAGE" "$AT"; then
+  FIRST=$SERVER
+  within 60 umount -f "$AT" || fail "umount -f: exit code $?"
+  kill -STOP "$FIRST" 2> /dev/null || fail "the first server has ended already"
+  LOG=$WORK/bcm.log
+  if serve "$IMAGE" "$AT"; then
+    kill -TERM "$FIRST" 2> /dev/null || true
+    kill -CONT "$FIRST" 2> /dev/null || true
+    end=$((SECONDS + 30))
+    while kill -0 "$FIRST" 2> /dev/null && [[ $SECONDS -lt $end ]]; do sleep 0.1; done
+    if kill -0 "$FIRST" 2> /dev/null; then fail "the first server still runs after 30 s"; fi
+    if is_mounted && kill -0 "$SERVER" 2> /dev/null && within 60 ls "$AT" > /dev/null; then
+      pass "a server whose mount is gone leaves another mount at its folder alone"
+    else
+      fail "a server whose mount is gone ended another's: $(tail -n 3 "$WORK/first.log")"
+    fi
+    stop "the second mount at a folder"
+  fi
+  kill -KILL "$FIRST" 2> /dev/null || true
+  FIRST=''
+fi
+LOG=$WORK/bcm.log
 unchanged smoke
+
+echo "== ended before it is mounted"
+row encrypted
+cat > "$WORK/at_prompt.py" << 'EOF'
+# at_prompt.py HOW BCM IMAGE FOLDER: bcm mount in a terminal of its own, ended while it asks for the passphrase
+import os, pty, select, signal, subprocess, sys, time
+how, *command = sys.argv[1:]
+pid, tty = pty.fork()
+if not pid:
+    # the shell outlives Ctrl-C, to say how bcm ended and what the terminal is like then
+    shell = 'trap : INT; "$0" mount "$1" "$2"; echo "exit=$?"; stty -a; echo done=yes'
+    os.execv("/bin/sh", ["sh", "-c", shell] + command)
+said, start, sent = b"", time.monotonic(), None
+while time.monotonic() < (sent or start) + 30 and b"done=yes" not in said:
+    if not select.select([tty], [], [], 1)[0]:
+        continue
+    try:
+        more = os.read(tty, 4096)
+    except OSError:
+        break
+    if not more:
+        break
+    said += more
+    if sent is None and b"Enter passphrase" in said:
+        time.sleep(1)
+        if how == "Ctrl-C":
+            os.write(tty, b"\x03")
+        else:
+            child = subprocess.run(["pgrep", "-P", str(pid)], stdout=subprocess.PIPE, check=True).stdout
+            os.kill(int(child), getattr(signal, how))
+        sent = time.monotonic()
+text = said.decode("utf-8", "replace")
+print(text)
+took = time.monotonic() - (sent or start)
+exits = [w for w in text.split() if w.startswith("exit=")]
+if how == "Ctrl-C":
+    ended = exits not in ([], ["exit=0"])  # by the signal, or first with the prompt's own error
+else:
+    ended = exits == ["exit=%d" % (128 + getattr(signal, how))]
+echoes = "echo" in text.replace(";", " ").split()
+good = sent is not None and took < 5 and ended and echoes
+print("%s: %s after %.1f s, echo %s" % ("good" if good else "bad", " ".join(exits), took, "on" if echoes else "off"))
+sys.exit(not good)
+EOF
+for how in Ctrl-C SIGTERM SIGHUP; do
+  status=0
+  within 90 "$PYTHON" -I "$WORK/at_prompt.py" "$how" "$BCM" "$IMAGE" "$AT" > "$WORK/out" 2>&1 || status=$?
+  if [[ $status -eq 0 ]]; then
+    pass "$how at the prompt for the passphrase ends it, and the terminal echoes: $(tail -n 1 "$WORK/out")"
+  else
+    fail "$how at the prompt for the passphrase: exit code $status: $(tail -n 20 "$WORK/out")"
+  fi
+done
+! is_mounted || fail "mounted without a passphrase"
+unchanged encrypted
 
 BCM=$FAST
 say "from here on optimized: $("$BCM" version)"
@@ -412,6 +511,36 @@ timed "256 MiB: bcm export" "$BCM" export "$IMAGE" "$WORK/export"
 speed "256 MiB: cat" cat "$AT/large.bin"
 speed "256 MiB: ditto" ditto "$AT/large.bin" "$WORK/large.copy"
 try "the large file is copied right" cmp "$WORK/export/large.bin" "$WORK/large.copy"
+rm -f "$WORK/large.copy"
+
+# A disk that has to start: no answer for 20 s in the middle of a file
+if serve "$IMAGE" "$AT"; then
+  before=$SECONDS status=0 waited=no
+  cp "$AT/large.bin" "$WORK/large.copy" 2> "$WORK/err" &
+  copy=$!
+  while kill -0 "$copy" 2> /dev/null && [[ ! -s "$WORK/large.copy" ]]; do sleep 0.01; done
+  kill -STOP "$SERVER"
+  sleep 20
+  ! kill -0 "$copy" 2> /dev/null || waited=yes
+  kill -CONT "$SERVER"
+  while kill -0 "$copy" 2> /dev/null && [[ $((SECONDS - before)) -lt 300 ]]; do sleep 0.1; done
+  if kill -0 "$copy" 2> /dev/null; then
+    fail "a copy still waits after $((SECONDS - before)) s, 20 of them without an answer"
+    kill -KILL "$copy" 2> /dev/null || true
+  else
+    wait "$copy" || status=$?
+    if [[ $status -ne 0 ]]; then
+      fail "a copy with 20 s without an answer: exit code $status after $((SECONDS - before)) s: $(head -n 3 "$WORK/err")"
+    elif [[ $waited = no ]]; then
+      fail "a copy with 20 s without an answer: it was done before, so this shows nothing"
+    else
+      try "a copy with 20 s without an answer is right, after $((SECONDS - before)) s" \
+        cmp "$WORK/export/large.bin" "$WORK/large.copy"
+    fi
+  fi
+  is_mounted || fail "no longer mounted after 20 s without an answer"
+  stop "20 s without an answer"
+fi
 rm -rf "$WORK/export" "$WORK/large.copy"
 for size in 32768 262144 1048576; do speed_by_hand "$size" "256 MiB: cat" cat "$AT/large.bin"; done
 
@@ -427,7 +556,7 @@ killed() {
 if killed; then
   for access in "ls -la '$AT'" "tail -c 1000 '$AT/large.bin'" "ls '$AT/lost+found'"; do
     before=$SECONDS status=0
-    within 200 /bin/bash -c "$access" > "$WORK/out" 2>&1 || status=$?
+    within 300 /bin/bash -c "$access" > "$WORK/out" 2>&1 || status=$?
     say "note: after the kill: $access: exit code $status after $((SECONDS - before)) s: $(tr '\n' '|' < "$WORK/out")"
     [[ $status -ne 124 ]] || fail "an access hangs after the server was killed"
   done
@@ -440,10 +569,10 @@ if killed; then
   fi
   ! is_mounted || fail "still mounted after the kill and umount -f"
 fi
-# Does macOS give it up by itself? deadtimeout is 60 s. Something has to ask, or nobody notices.
+# Does macOS give it up by itself? deadtimeout is 120 s. Something has to ask, or nobody notices.
 if killed; then
   before=$SECONDS
-  while is_mounted && [[ $((SECONDS - before)) -lt 180 ]]; do
+  while is_mounted && [[ $((SECONDS - before)) -lt 300 ]]; do
     within 60 ls "$AT" > /dev/null 2>&1 || true
     sleep 2
   done

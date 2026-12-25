@@ -17,7 +17,7 @@ case "$1" in
   full) profile=windi-full ;;
   mount)
     profile=smoke
-    for row in v1.40-plain names casefold snapshots big-dir; do rows+=(--add-row "$row"); done
+    for row in v1.40-plain names casefold snapshots big-dir encrypted; do rows+=(--add-row "$row"); done
     ;;
   *) usage ;;
 esac

@@ -47,6 +47,12 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
 The sources are Apple's: NFS-327.140.2, xnu-11417.140.69, Libc-1725.40.4, file_cmds-457.140.3, copyfile-224 and libarchive-151.140.2 in
 apple-oss-distributions.
 
+- **`soft` gives up after seconds, whatever `timeo` and `retrans` say.** `nfs_request_timer()` allows a call 60 s, divided by one more than
+  the timeouts before it, and with `soft` half of that: 30 s at most, 4 to 8 s after a few. A disk that has to start takes longer, and
+  `cp` then leaves out a good file. `bcm mount` has no `soft`; `deadtimeout` ends the waiting. From the source, not tried.
+- **A forced unmount tells the server nothing:** no UMNT call, only the connection closes. `bcm mount` looks into the output of `mount`. It
+  unmounts by the name of its socket, never by the folder, where something else may be mounted by then: `umount` looks for a name in
+  the list of mounts first (`umount.c` in diskdev_cmds).
 - **It takes "bad cookie" for the end of a folder,** without an error: `nfs_vnop_readdir()` sets the end and drops `NFSERR_BAD_COOKIE`. So
   `nfs.rs` answers with an I/O error if a folder's names changed between two parts of a listing, though RFC 1813 has the other. From the
   source, not tried.
@@ -61,7 +67,7 @@ apple-oss-distributions.
   (`copyfile_open()`) open also an empty file. The source of `ditto` and Finder is not published.
 - **`tar` does not open a file of size 0,** and stores it as if it were right (`write_entry()` in `tar/write.c`). So a stand-in has size 1.
   If an open fails, `tar` ends there, exit code 1, with the rest of the tree missing, and prints the wrong object's message
-  (`copy_file_data_block()`): only `tar -v` shows at which file. From the source, not tried.
+  (`copy_file_data_block()`): only `tar -v` shows at which file. Seen on macOS 15: exit code 1, no name.
 - **`ls -l` and `tar` ask for the extended attributes of each file,** and for them xnu looks up `._NAME` (`open_xattrfile()`).
   The client spares that if it holds the whole listing, but looks through no more than 100 buffers of 4 KiB
   (`nfs_dir_buf_cache_lookup()`), each entry taking some 300 bytes: a folder of 5000 files costs a LOOKUP for each. From the source, not tried.
