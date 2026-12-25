@@ -58,3 +58,6 @@ One short entry per finished piece of work, append-only, oldest first.
   image check ran; the reader is not compiled yet.
 - 2026-12-25, goals 1 and 2: the fixes for damaged images and the RCU's own tests passed on macOS 15 Intel and 26 Apple Silicon
   ([works](../works.md)); goal 1's gates are met.
+- 2026-12-25, goal 2: the points of a review of the damaged copies fixed: `hostile.py` takes for an older state only what a killed
+  `format` can leave, and `bcm` reads the superblocks again once for an open ([choices](choices.md)). Only the tests of the image
+  check ran; the reader is not compiled yet.
