@@ -41,11 +41,14 @@ JOURNAL_V1, JOURNAL_V2, MEMBERS_V2 = 0, 9, 11  # fields of the superblock (fs/fo
 
 SECTOR = 512
 JSET_MAGIC = 0x245235c1a3625032  # with the first half of the internal UUID: how a journal entry begins (fs/sb/io.rs)
-UUID, MAGIC, HEADER = 40, 16, 56  # its place in the superblock, that of the magic in an entry, and the length of its header
+UUID, HEADER = 40, struct.Struct("<QQIIIIQ")  # its place in the superblock; an entry from byte 16, up to its last_seq
+CRC32C, NO_FLUSH = 1, 1 << 5  # in the flags of an entry: the kind of its checksum, in the lowest 4 bits; it is no flush
+UNSAFE = b"note: This disk was not removed safely."  # crates/bcm/src/left.rs
+REPLAYED = re.compile(rb"replaying entries \d+-(\d+)")  # fs/journal/read.rs, on stderr
 
 # What nobody can decide, counted by these names
-OLDER_SAID = "an older state, and bcm says so"
-OLDER = "an older state without a word: the beginning of a journal entry is damaged (G28)"
+OLDER_SAID = "an older state, said with exit 6"
+OLDER = "the state of the flush before the newest, with a note"
 NOTED = "exit 0, other data in a file with a note (G22)"
 UNNAMED = "export: missing, and only the exit code says so"
 UNLISTED = "list: missing, and only the exit code says so"
@@ -116,17 +119,39 @@ def journal(path):
     return [(start * bucket, (start + n) * bucket) for start, n in runs if n]
 
 
-def headers(path, ranges):
-    """The byte ranges of the headers of all entries, old ones too, in the journal of the image @path, which is in @ranges."""
-    out = []
+def crc32c(data):
+    crc = 0xffffffff
+    for byte in data:
+        crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ crc >> 8
+    return crc ^ 0xffffffff
+
+
+def crc_table():
+    for n in range(256):
+        for _ in range(8):
+            n = n >> 1 ^ (0x82f63b78 if n & 1 else 0)
+        yield n
+
+
+CRC_TABLE = tuple(crc_table())
+
+
+def flushes(path, ranges):
+    """The numbers of the whole flushes in the journal of the image @path, which is in the byte @ranges."""
+    out = set()
     with open(path, "rb") as f:
         f.seek(superblock.SB_OFFSET + UUID)
-        magic = struct.pack("<Q", struct.unpack("<Q", f.read(8))[0] ^ JSET_MAGIC)
+        magic = struct.unpack("<Q", f.read(8))[0] ^ JSET_MAGIC
         for start, end in ranges:
             f.seek(start)
-            for at in range(start, end, SECTOR):
-                if f.read(SECTOR)[MAGIC:MAGIC + 8] == magic:
-                    out.append((at, at + HEADER))
+            data = f.read(end - start)
+            for at in range(0, len(data) - 16 - HEADER.size, SECTOR):
+                found, seq, _, flags, u64s, _, last_seq = HEADER.unpack_from(data, at + 16)
+                if found != magic or flags & NO_FLUSH or not last_seq or flags & 15 != CRC32C:
+                    continue
+                entry = data[at:at + 16 + HEADER.size + u64s * 8]
+                if crc32c(entry[16:]) == struct.unpack_from("<I", entry)[0]:
+                    out.add(seq)
     return out
 
 
@@ -207,7 +232,8 @@ class Target:
         self.truth = {p: dict(e, sha256=data.get(p, "-")) for p, e in entries.items()}
         self.unchecked = [no_checksum(path) for path in self.images]
         self.journals = [journal(path) for path in self.images] if self.unclean else []
-        self.headers = [headers(path, ranges) for path, ranges in zip(self.images, self.journals)]
+        numbers = set().union(*(flushes(path, ranges) for path, ranges in zip(self.images, self.journals)))
+        self.before = sorted(numbers)[-2] if len(numbers) > 1 else None  # the flush directly before the newest
         self.born = seconds(check.listed(self.listing)[check.LOST_FOUND]["mtime"]) if self.unclean else 0
 
     def tasks(self, seeds):
@@ -229,8 +255,6 @@ class Attack:
         self.undecided, self.example = collections.Counter(), {}
         # The journal of a filesystem that was shut down cleanly is not read, so no other state is right there.
         self.may_be_older = target.unclean and touches(task.how, target.journals[task.number])
-        # An entry whose header is damaged can look like space never written.
-        self.may_be_silent = self.may_be_older and task.how[0] == "flip" and touches(task.how, target.headers[task.number])
 
     def content(self, number):
         return blocks(self.target.images[number], self.task.how if number == self.task.number else None)
@@ -293,13 +317,17 @@ class Attack:
 
     def older(self, command, a, path, entry):
         """Whether @entry, None if it is missing, can be what @path was before the last changes: a file of the row that
-        is not there yet, or not all of it. The answer @a has to say that the state is an older one, and end with READ;
-        without a word only where bcm may have seen nothing of the damage. If it knows of other damage alone, the state can
-        also be newer than the right one, as nothing tells any more which changes in the btrees never got into the
-        journal; then it has to name everything that is not right, whatever its age."""
+        is not there yet, or not all of it. The answer @a has to say so: with a note if it is the state of the flush directly
+        before the newest one of the undamaged journal, by the number that the engine gives; else it has to end with READ. If
+        bcm knows of other damage alone, the state can also be newer than the right one, as nothing tells any more which changes
+        in the btrees never got into the journal; then it has to name everything that is not right, whatever its age."""
         said = check.OLDER_STATE in a.err
-        if not self.may_be_older or not (a.code == check.READ if said else
-                                         self.may_be_silent and a.code in (check.OK, check.NOT_FOUND)):
+        if said:
+            right = a.code == check.READ
+        else:
+            replayed = {int(n) for n in REPLAYED.findall(a.err)}
+            right = a.code in (check.OK, check.NOT_FOUND) and UNSAFE in a.err and replayed == {self.target.before}
+        if not self.may_be_older or not right:
             return False
         if entry is not None and not could_be(self.target.manifest.get(path), entry, self.target.born):
             return False
