@@ -51,3 +51,5 @@ One short entry per finished piece of work, append-only, oldest first.
   measures an optimized build ([G45 to G47](../gaps.md)). The changes are not compiled or run on a Mac yet.
 - 2026-12-25, goal 3: the second run of `bcm mount` on a Mac passed ([works](../works.md)); macOS's `cp -R` drops a damaged entry in silence
   ([G46](../gaps.md)), which decides how such an entry is shown.
+- 2026-12-25, goal 3: `bcm mount` shows a damaged entry of a folder as a file that nobody can open, and the trial now fails if `ls`, `find`,
+  `cp -R`, `ditto` or `tar -v` do not name it ([G46](../gaps.md), [choices](choices.md)). `check.py`'s tests pass on Linux; the server is not compiled or run yet.

@@ -65,6 +65,10 @@ pub struct TestTree {
     disk_missing: bool,
     /// The entries that their inodes do not know, by directory and name.
     wrong: HashSet<(u64, Vec<u8>)>,
+    /// The entries that are listed and not found, and the directories in which looking for
+    /// any name fails.
+    misplaced: HashSet<(u64, Vec<u8>)>,
+    no_lookups: HashSet<u64>,
     reads: Cell<u64>,
     inodes_read: Cell<u64>,
     /// What cuts() says, if not the truth.
@@ -85,6 +89,8 @@ impl TestTree {
             damaged: false,
             disk_missing: false,
             wrong: HashSet::new(),
+            misplaced: HashSet::new(),
+            no_lookups: HashSet::new(),
             reads: Cell::new(0),
             inodes_read: Cell::new(0),
             cuts: None,
@@ -193,9 +199,28 @@ impl TestTree {
 
     /// The inode that @path leads to does not know of that entry.
     pub fn wrong_entry(mut self, path: &str) -> Self {
+        let entry = self.entry(path);
+        self.wrong.insert(entry);
+        self
+    }
+
+    /// The entry @path is not where a look-up looks for it.
+    pub fn misplaced(mut self, path: &str) -> Self {
+        let entry = self.entry(path);
+        self.misplaced.insert(entry);
+        self
+    }
+
+    /// The directory and the name of @path.
+    fn entry(&self, path: &str) -> (u64, Vec<u8>) {
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let dir = self.find(dir);
-        self.wrong.insert((dir, name.into()));
+        (self.find(dir), name.into())
+    }
+
+    /// Looking for any name in directory @path fails; it can be listed.
+    pub fn no_lookups(mut self, path: &str) -> Self {
+        let dir = self.find(path);
+        self.no_lookups.insert(dir);
         self
     }
 
@@ -376,6 +401,10 @@ impl Tree for TestTree {
         _: &InodeUnpacked,
         name: &[u8],
     ) -> Result<Option<SubvolInum>> {
+        unless(self.no_lookups.contains(&dir.inum), "a lookup")?;
+        if self.misplaced.contains(&(dir.inum, name.to_vec())) {
+            return Ok(None);
+        }
         let mut entries = self.node(dir)?.entries.iter();
         Ok(entries.find(|e| e.0 == name).map(|e| SubvolInum {
             subvol: dir.subvol,

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 //! A filesystem as an NFS server shows it: version 3 (RFC 1813) with its MOUNT
 //! protocol, read-only. A call goes in and its answer comes out; mount.rs has the
-//! socket. What the image does not vouch for is an I/O error here: a name that may
-//! lead to the wrong file, any part of a file that is damaged or cannot be
-//! verified, and the end of a listing that may not be all.
+//! socket. What the image does not vouch for is an I/O error here: any part of a file
+//! that is damaged or cannot be verified, and the end of a listing that may not be
+//! all. An entry of a directory that leads to nothing, or may lead to the wrong file,
+//! is there as a stand-in: a file that nobody can open.
 
 use crate::report::Report;
 use crate::walk::{File, Tree, kind, mode};
@@ -14,6 +15,7 @@ use bcm_core::listing::Kind;
 use bcm_core::names::{escape, shorten};
 use bcm_core::rpc::{AUTH_SYS, Call, NoCall, Reader, Refusal, Writer};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
 const PROGRAM: u32 = 100_003;
@@ -109,6 +111,44 @@ const EXECUTE: u32 = 0x20;
 pub struct Owner {
     pub uid: u32,
     pub gid: u32,
+}
+
+/// Stands for an entry that is in the image but leads to nothing that can be trusted.
+/// Were its look-up refused, macOS's `ls`, `find` and `cp -R` would leave it out without
+/// a word (docs/pitfalls.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StandIn {
+    /// Its file number.
+    id: u64,
+}
+
+/// In the number of each stand-in, and so never 0, which would hide the name.
+const STAND_IN: u64 = 1 << 63;
+
+/// The size of a stand-in, which has no data. Not 0: tar does not open an empty file, and
+/// would store it as if it were right (write_entry() in libarchive's tar/write.c).
+const STAND_IN_SIZE: u64 = 1;
+
+/// What a handle is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handle {
+    File(SubvolInum),
+    StandIn(StandIn),
+}
+
+/// What an entry of a directory leads to.
+type Lead = std::result::Result<(SubvolInum, InodeUnpacked), StandIn>;
+
+/// What a client is told of a file (fattr3), but for what is the same for all.
+struct Shown {
+    kind: Kind,
+    mode: u32,
+    links: u32,
+    size: u64,
+    used: u64,
+    id: u64,
+    /// Read, changed, and its inode changed.
+    times: [(u32, u32); 3],
 }
 
 /// What a directory holds, as it is given.
@@ -212,7 +252,7 @@ impl<'a, 'e> Server<'a, 'e> {
                 };
                 out.u32(status.map_or(0, |s| s as u32));
                 if status.is_none() {
-                    out.opaque(&self.handle(SubvolInum::ROOT));
+                    out.opaque(&self.handle(Handle::File(SubvolInum::ROOT)));
                     // the ways to say who is calling: one
                     out.u32(1);
                     out.u32(AUTH_SYS);
@@ -258,10 +298,18 @@ impl<'a, 'e> Server<'a, 'e> {
         if !matches!(n, 1..=20) {
             return Err(No::Refused(Refusal::NoProcedure));
         }
-        let inum = self.inum(arg(args.opaque(MAX_HANDLE))?)?;
+        let mut out = Writer::default();
+        let inum = match self.of_handle(arg(args.opaque(MAX_HANDLE))?)? {
+            Handle::File(inum) => inum,
+            Handle::StandIn(it) if n == 1 => {
+                self.stand_in_attributes(it, &mut out);
+                return Ok(out);
+            }
+            // why was said when its entry was met
+            Handle::StandIn(_) => return Err(Status::Io.into()),
+        };
         let bi = self.inode(inum)?;
         let file = (inum, &bi);
-        let mut out = Writer::default();
         match n {
             1 => self.attributes(file, &mut out)?,
             3 => self.lookup(file, arg(args.opaque(MAX_PATH))?, &mut out)?,
@@ -308,23 +356,37 @@ impl<'a, 'e> Server<'a, 'e> {
         Ok(out)
     }
 
-    /// The handle of @inum: 28 bytes, of the 64 that there can be.
-    fn handle(&self, inum: SubvolInum) -> Vec<u8> {
+    /// The handle of @of: 28 bytes for a file and 24 for a stand-in, of the 64 that there
+    /// can be. So none is both.
+    fn handle(&self, of: Handle) -> Vec<u8> {
         let mut handle = self.secret.to_vec();
-        handle.extend(inum.subvol.to_be_bytes());
-        handle.extend(inum.inum.to_be_bytes());
+        match of {
+            Handle::File(inum) => {
+                handle.extend(inum.subvol.to_be_bytes());
+                handle.extend(inum.inum.to_be_bytes());
+            }
+            Handle::StandIn(it) => handle.extend(it.id.to_be_bytes()),
+        }
         handle
     }
 
     /// What handle() was given, if @handle is one of ours.
-    fn inum(&self, handle: &[u8]) -> Result<SubvolInum, Status> {
-        let mut parts = Reader::new(handle);
-        let ours = parts.fixed() == Some(self.secret);
+    fn of_handle(&self, handle: &[u8]) -> Result<Handle, Status> {
+        let of = handle.strip_prefix(&self.secret[..]);
+        let of = of.ok_or(Status::BadHandle)?;
+        if let Ok(id) = <[u8; 8]>::try_from(of) {
+            let id = u64::from_be_bytes(id);
+            return match id & STAND_IN {
+                0 => Err(Status::BadHandle),
+                _ => Ok(Handle::StandIn(StandIn { id })),
+            };
+        }
+        let mut parts = Reader::new(of);
         match (parts.fixed(), parts.fixed(), parts.fixed::<1>()) {
-            (Some(subvol), Some(inum), None) if ours => Ok(SubvolInum {
+            (Some(subvol), Some(inum), None) => Ok(Handle::File(SubvolInum {
                 subvol: u32::from_be_bytes(subvol),
                 inum: u64::from_be_bytes(inum),
-            }),
+            })),
             _ => Err(Status::BadHandle),
         }
     }
@@ -372,19 +434,59 @@ impl<'a, 'e> Server<'a, 'e> {
         self.inodes.insert(inum, bi);
     }
 
-    /// The attributes of @file (fattr3), unless they may be wrong.
-    fn attributes(&mut self, (inum, bi): File<'_>, out: &mut Writer) -> Result<(), Status> {
-        let img = self.img;
-        let known = kind(bi).and_then(|kind| match img.cut_off(inum).damage {
-            Some(doubt) => Err(Error::new(Class::Read, doubt.why)),
-            None => Ok(kind),
-        });
-        let kind = known.map_err(|e| self.refuse(inum, None, &e.msg))?;
-        // macOS's sizes have a sign
-        if i64::try_from(bi.bi_size).is_err() {
-            return Err(self.refuse(inum, None, "its size cannot be right"));
+    /// What @file is, unless that or its attributes may be wrong.
+    fn known(&self, (inum, bi): File<'_>) -> error::Result<Kind> {
+        let kind = kind(bi)?;
+        if let Some(doubt) = self.img.cut_off(inum).damage {
+            return Err(Error::new(Class::Read, doubt.why));
         }
-        out.u32(match kind {
+        // macOS's sizes have a sign
+        match i64::try_from(bi.bi_size) {
+            Ok(_) => Ok(kind),
+            Err(_) => Err(Error::new(Class::Read, "its size cannot be right")),
+        }
+    }
+
+    /// The attributes of @file, unless they may be wrong.
+    fn attributes(&mut self, file: File<'_>, out: &mut Writer) -> Result<(), Status> {
+        let (inum, bi) = file;
+        let known = self.known(file);
+        let kind = known.map_err(|e| self.refuse(inum, None, &e.msg))?;
+        let shown = Shown {
+            kind,
+            // as an export: no setuid, setgid or sticky bit
+            mode: mode(bi) & 0o777,
+            links: bi.nlink(),
+            size: bi.bi_size,
+            used: bi.bi_sectors.saturating_mul(512),
+            id: file_id(inum),
+            times: [bi.bi_atime, bi.bi_mtime, bi.bi_ctime].map(|t| {
+                let (sec, nsec) = self.img.time(t);
+                // NFS has no time before 1970, nor after 2106
+                (sec.clamp(0, u32::MAX.into()) as u32, nsec)
+            }),
+        };
+        self.show(&shown, out);
+        Ok(())
+    }
+
+    /// The attributes of @it: a file without rights and of no known time. The mode is only
+    /// to be seen; that it cannot be opened is up to access().
+    fn stand_in_attributes(&self, it: StandIn, out: &mut Writer) {
+        let shown = Shown {
+            kind: Kind::File,
+            mode: 0,
+            links: 1,
+            size: STAND_IN_SIZE,
+            used: 0,
+            id: it.id,
+            times: [(0, 0); 3],
+        };
+        self.show(&shown, out);
+    }
+
+    fn show(&self, file: &Shown, out: &mut Writer) {
+        out.u32(match file.kind {
             Kind::File => 1,
             Kind::Dir => 2,
             Kind::Block => 3,
@@ -393,24 +495,20 @@ impl<'a, 'e> Server<'a, 'e> {
             Kind::Socket => 6,
             Kind::Fifo => 7,
         });
-        // as an export: no setuid, setgid or sticky bit
-        for v in [mode(bi) & 0o777, bi.nlink(), self.owner.uid, self.owner.gid] {
+        for v in [file.mode, file.links, self.owner.uid, self.owner.gid] {
             out.u32(v);
         }
-        out.u64(bi.bi_size);
-        out.u64(bi.bi_sectors.saturating_mul(512));
+        out.u64(file.size);
+        out.u64(file.used);
         // which device it is: not told, none can be opened
         out.u64(0);
         // one filesystem
         out.u64(0);
-        out.u64(file_id(inum));
-        for t in [bi.bi_atime, bi.bi_mtime, bi.bi_ctime] {
-            let (sec, nsec) = img.time(t);
-            // NFS has no time before 1970, nor after 2106
-            out.u32(sec.clamp(0, u32::MAX.into()) as u32);
+        out.u64(file.id);
+        for (sec, nsec) in file.times {
+            out.u32(sec);
             out.u32(nsec);
         }
-        Ok(())
     }
 
     /// attributes(), where they could be left out (post_op_attr).
@@ -419,42 +517,99 @@ impl<'a, 'e> Server<'a, 'e> {
         self.attributes(file, out)
     }
 
-    /// Where @name of directory @dir leads, if it is there.
-    fn entry(
+    /// optional_attributes() of what @lead leads to.
+    fn attributes_of(&mut self, lead: &Lead, out: &mut Writer) -> Result<(), Status> {
+        match lead {
+            Ok((inum, bi)) => self.optional_attributes((*inum, bi), out),
+            Err(it) => {
+                out.bool(true);
+                self.stand_in_attributes(*it, out);
+                Ok(())
+            }
+        }
+    }
+
+    fn handle_of(&self, lead: &Lead) -> Vec<u8> {
+        self.handle(match lead {
+            Ok((inum, _)) => Handle::File(*inum),
+            Err(it) => Handle::StandIn(*it),
+        })
+    }
+
+    /// Where @name of directory @dir leads, if it is there. An error if that cannot be told.
+    fn entry(&mut self, dir: File<'_>, name: &[u8]) -> Result<Option<Lead>, Status> {
+        let found = self.img.lookup(dir.0, dir.1, name);
+        let there = match &found {
+            Ok(Some(_)) => true,
+            // an entry in the wrong place is only in the listing, and refused since that was given
+            Ok(None) => {
+                self.refused.contains(&(dir.0, Some(name.to_vec()))) && self.lists(dir, name)
+            }
+            Err(_) => self.lists(dir, name),
+        };
+        match found {
+            found if there => Ok(Some(self.lead(dir, name, found))),
+            Ok(_) => Ok(None),
+            Err(e) => Err(self.refuse(dir.0, Some(name), &e.msg)),
+        }
+    }
+
+    /// Whether @name is in the listing of @dir.
+    fn lists(&mut self, dir: File<'_>, name: &[u8]) -> bool {
+        let listing = self.listing(dir);
+        let found = listing.names.binary_search_by(|n| n.as_slice().cmp(name));
+        found.is_ok()
+    }
+
+    /// Where @name leads, an entry that @dir has, after a look-up that @found this.
+    fn lead(
         &mut self,
         dir: File<'_>,
         name: &[u8],
-    ) -> Result<Option<(SubvolInum, InodeUnpacked)>, Status> {
-        let img = self.img;
-        let found = || -> error::Result<_> {
-            let Some(inum) = img.lookup(dir.0, dir.1, name)? else {
-                return Ok(None);
-            };
-            let bi = img.inode(inum)?;
-            img.names_back(dir, name).refused()?;
-            Ok(Some((inum, bi)))
-        };
-        let found = found().map_err(|e| self.refuse(dir.0, Some(name), &e.msg))?;
-        if let Some((inum, bi)) = found {
-            self.keep(inum, bi);
+        found: error::Result<Option<SubvolInum>>,
+    ) -> Lead {
+        let read = found.and_then(|inum| {
+            let inum = inum.ok_or_else(|| Error::new(Class::Read, "listed but not found"))?;
+            let bi = self.img.inode(inum)?;
+            self.known((inum, &bi))?;
+            self.img.names_back(dir, name).refused()?;
+            Ok((inum, bi))
+        });
+        match read {
+            Ok((inum, bi)) => {
+                self.keep(inum, bi);
+                Ok((inum, bi))
+            }
+            Err(e) => {
+                self.refuse(dir.0, Some(name), &e.msg);
+                Err(self.stand_in(dir.0, name))
+            }
         }
-        Ok(found)
+    }
+
+    /// The same each time for @name of @dir, and no image can choose it.
+    fn stand_in(&self, dir: SubvolInum, name: &[u8]) -> StandIn {
+        let mut hash = DefaultHasher::new();
+        (self.secret, dir.subvol, dir.inum, name).hash(&mut hash);
+        StandIn {
+            id: hash.finish() | STAND_IN,
+        }
     }
 
     fn lookup(&mut self, dir: File<'_>, name: &[u8], out: &mut Writer) -> Result<(), Status> {
         if !dir.1.is_dir() {
             return Err(Status::NotDir);
         }
-        let (inum, bi) = match name {
-            b"." => (dir.0, *dir.1),
+        let lead = match name {
+            b"." => Ok((dir.0, *dir.1)),
             // macOS knows the way up and never asks (nfs_vnop_lookup())
             b".." => return Err(Status::Invalid),
             // the engine is not asked for what no entry can be
             _ if !can_be_given(name) => return Err(Status::NoEntry),
             _ => self.entry(dir, name)?.ok_or(Status::NoEntry)?,
         };
-        out.opaque(&self.handle(inum));
-        self.optional_attributes((inum, &bi), out)?;
+        out.opaque(&self.handle_of(&lead));
+        self.attributes_of(&lead, out)?;
         self.optional_attributes(dir, out)
     }
 
@@ -647,47 +802,34 @@ impl<'a, 'e> Server<'a, 'e> {
         Ok(())
     }
 
-    /// The entry @name of @dir, numbered @cookie, as READDIR gives it, or READDIRPLUS. One
-    /// that leads to nothing that can be trusted is there without attributes: who looks
-    /// at it gets the error.
+    /// The entry @name of @dir, numbered @cookie, as READDIR gives it, or READDIRPLUS.
     fn dir_entry(&mut self, dir: File<'_>, name: &[u8], cookie: u64, plus: bool) -> Writer {
         // `.` and `..`: macOS knows where they lead. Both get the number of @dir: that of
         // the one above would have to be looked for
         let own = matches!(name, b"." | b"..");
-        let found = match own {
-            true => None,
-            false => match self.entry(dir, name) {
-                Ok(None) => {
-                    self.refuse(dir.0, Some(name), "listed but not found");
-                    None
-                }
-                found => found.ok().flatten(),
-            },
-        };
+        let lead = (!own).then(|| {
+            let found = self.img.lookup(dir.0, dir.1, name);
+            self.lead(dir, name, found)
+        });
         let mut out = Writer::default();
         out.bool(true);
-        out.u64(match &found {
-            Some((inum, _)) => file_id(*inum),
-            None if own => file_id(dir.0),
-            // any but 0, which would hide the name
-            None => cookie | 1 << 63,
+        out.u64(match &lead {
+            None => file_id(dir.0),
+            Some(Ok((inum, _))) => file_id(*inum),
+            Some(Err(it)) => it.id,
         });
         out.opaque(name);
         out.u64(cookie);
         if plus {
             let mut more = Writer::default();
-            let known = found.is_some_and(|(inum, bi)| {
-                more.bool(true);
-                let good = self.attributes((inum, &bi), &mut more).is_ok();
-                more.bool(true);
-                more.opaque(&self.handle(inum));
-                good
-            });
-            if known {
-                out.append(&more);
-            } else {
+            match lead {
+                Some(lead) if self.attributes_of(&lead, &mut more).is_ok() => {
+                    out.append(&more);
+                    out.bool(true);
+                    out.opaque(&self.handle_of(&lead));
+                }
                 // neither attributes nor a handle
-                (0..2).for_each(|_| out.bool(false));
+                _ => (0..2).for_each(|_| out.bool(false)),
             }
         }
         out
@@ -795,19 +937,21 @@ mod tests {
         uid: u32,
         size: u64,
         id: u64,
+        times: [u64; 3],
     }
 
     fn attributes(r: &mut Reader<'_>) -> Attributes {
         let (kind, mode) = (r.u32().unwrap(), r.u32().unwrap());
         let [_links, uid, _gid] = [0; 3].map(|_| r.u32().unwrap());
         let [size, _used, _device, _fs, id] = [0; 5].map(|_| r.u64().unwrap());
-        let _times = [0; 3].map(|_| r.u64().unwrap());
+        let times = [0; 3].map(|_| r.u64().unwrap());
         Attributes {
             kind,
             mode,
             uid,
             size,
             id,
+            times,
         }
     }
 
@@ -1221,31 +1365,122 @@ mod tests {
         }
     }
 
+    /// That @name of the root is a stand-in for every call, and what its handle is.
+    fn stands_in(c: &mut Client<'_, '_>, name: &[u8]) -> Vec<u8> {
+        let root = c.root();
+        let result = c.ok(3, &[Bytes(&root), Bytes(name)]);
+        let mut r = Reader::new(&result);
+        let handle = r.opaque(MAX_HANDLE).unwrap().to_vec();
+        let a = given(&mut r);
+        assert_eq!((a.kind, a.mode, a.uid, a.size), (1, 0, UID, 1));
+        assert_eq!(a.times, [0; 3]);
+        assert_eq!((given(&mut r).kind, r.u32()), (2, None));
+        // the same attributes, and again the same handle
+        let result = c.ok(1, &[Bytes(&handle)]);
+        assert_eq!(attributes(&mut Reader::new(&result)), a);
+        assert_eq!(c.at(std::str::from_utf8(name).unwrap()), handle);
+        // page() compares the numbers of the file with and without attributes
+        for plus in [true, false] {
+            let args = [Bytes(&root), Long(0), Long(0), N(4096), N(4096)];
+            let result = match plus {
+                true => c.ok(17, &args),
+                false => c.ok(16, &args[..4]),
+            };
+            let id = a.id.to_be_bytes();
+            assert!(result.windows(8).any(|w| w == id), "{plus}");
+        }
+        let (entries, _) = c.page(&root, 0, true, 4096);
+        let entry = entries.iter().find(|e| e.0 == name).unwrap();
+        assert_eq!(entry.2.as_ref(), Some(&handle));
+
+        // whatever is done with it but to look at it
+        let io = Status::Io as u32;
+        for (n, args) in [
+            (3, vec![Bytes(b"x")]),
+            (4, vec![N(READ)]),
+            (5, vec![]),
+            (6, vec![Long(0), N(1)]),
+            (16, vec![Long(0), Long(0), N(4096)]),
+            (17, vec![Long(0), Long(0), N(4096), N(4096)]),
+            (18, vec![]),
+            (19, vec![]),
+            (20, vec![]),
+        ] {
+            let args = [vec![Bytes(&handle)], args].concat();
+            assert_eq!(c.no(n, &args), io, "procedure {n}");
+        }
+        handle
+    }
+
     #[test]
-    fn an_entry_that_may_lead_to_the_wrong_file_is_listed_and_leads_nowhere() {
+    fn an_entry_that_may_lead_to_the_wrong_file_is_a_stand_in() {
         let img = TestTree::new()
             .no_inode("gone")
             .file("other", b"1")
             .wrong_entry("other")
+            .file("kind", b"1")
+            .listed_as("kind", Kind::Dir)
             .file("cut", b"1")
             .cut_off_file("cut")
+            .file_of("huge", u64::MAX)
+            .dir("dir")
+            .wrong_entry("dir")
+            .file("lost", b"1")
+            .misplaced("lost")
             .file("good", b"1");
+        let bad = ["cut", "dir", "gone", "huge", "kind", "lost", "other"];
         let (code, said) = served(&img, |c| {
             let root = c.root();
             let (entries, end) = c.page(&root, 0, true, 4096);
-            let led: Vec<_> = entries.iter().skip(2).map(|e| e.2.is_some()).collect();
-            // in the order of their names: cut, gone, good, other
-            assert_eq!((led, end), (vec![false, false, true, false], true));
-            for name in [&b"cut"[..], b"gone", b"other"] {
-                let args = [Bytes(&root), Bytes(name)];
-                assert_eq!(c.no(3, &args), Status::Io as u32);
-            }
+            assert_eq!((entries.len(), end), (2 + bad.len() + 1, true));
+            let handles: Vec<_> = bad.iter().map(|n| stands_in(c, n.as_bytes())).collect();
+            let all: HashSet<_> = handles.iter().collect();
+            assert_eq!(all.len(), bad.len());
+            let good = c.at("good");
+            assert!(!handles.contains(&good));
+            assert_eq!(c.read(&good, 0, 9), (b"1".to_vec(), true));
+            // what is not in the image is not there
+            let args = [Bytes(&root), Bytes(b"none")];
+            assert_eq!(c.no(3, &args), Status::NoEntry as u32);
         });
         assert_eq!(code, 6);
-        assert!(
-            said.contains("bcm: not read: other in the folder 1:"),
-            "{said}"
-        );
+        for name in bad {
+            let line = format!("bcm: not read: {name} in the folder 1:");
+            assert_eq!(said.matches(&line).count(), 1, "{name}: {said}");
+        }
+        assert_eq!(said.matches("bcm: not read: ").count(), bad.len(), "{said}");
+    }
+
+    #[test]
+    fn where_nothing_can_be_looked_up_only_what_is_listed_has_a_stand_in() {
+        let img = TestTree::new().file("f", b"1").no_lookups("/");
+        let (code, _) = served(&img, |c| {
+            // first a name that may be in the image, or not
+            let root = c.root();
+            let args = [Bytes(&root), Bytes(b"none")];
+            assert_eq!(c.no(3, &args), Status::Io as u32);
+            stands_in(c, b"f");
+        });
+        assert_eq!(code, 6);
+    }
+
+    #[test]
+    fn a_handle_is_of_a_file_or_of_a_stand_in() {
+        let img = tree();
+        served(&img, |c| {
+            let number = |id: u64| [&SECRET[..], &id.to_be_bytes()].concat();
+            assert_eq!(c.no(1, &[Bytes(&number(5))]), Status::BadHandle as u32);
+            let it = StandIn { id: STAND_IN | 5 };
+            let handle = c.server.handle(Handle::StandIn(it));
+            assert_eq!(handle, number(STAND_IN | 5));
+            assert_eq!(c.server.of_handle(&handle), Ok(Handle::StandIn(it)));
+            // the largest number that a file could have
+            let file = Handle::File(SubvolInum {
+                subvol: u32::MAX,
+                inum: u64::MAX,
+            });
+            assert_eq!(c.server.of_handle(&c.server.handle(file)), Ok(file));
+        });
     }
 
     #[test]

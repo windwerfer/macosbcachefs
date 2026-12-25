@@ -2,9 +2,13 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
-- 2026-12-25: `bcm mount` shows an entry that damage keeps from being looked up as a file without rights and with size 0, whose opening and reading
-  fails with an I/O error, instead of refusing its look-up: `ls`, `find` and `cp -R` leave a refused one out without a word, and damage
-  must not look like success. The price is made-up attributes for that entry; a name that is not in the image stays "not found" ([G46](../gaps.md)).
+- 2026-12-25: `bcm mount` shows an entry that leads to nothing, or may lead to the wrong file, as a file without rights, of size 1 and of 1970,
+  instead of refusing its look-up: `ls`, `find` and `cp -R` leave a refused one out without a word, and damage must not look
+  like success. Every call but GETATTR is an I/O error for it, which says more than the "Permission denied" of a mode. Size 1, not 0, as `tar`
+  does not open an empty file ([pitfall](../pitfalls.md)). The price is made-up attributes; a name that is not in the image stays "not found" ([G46](../gaps.md)).
+- 2026-12-25: The number of such a stand-in is a hash of its folder, its name and this run's secret, and its handle has another length than a file's:
+  nothing has to be kept for it, however many a hostile image has, and it stays the same for the whole mount.
+- 2026-12-25: A folder whose end may be missing keeps its I/O error ([G31](../gaps.md)) and gets no stand-in: that would need a name that the image does not have.
 - 2026-12-25: `bcm mount` asks for `rsize` 256 KiB instead of 1 MiB: small files were read faster, a large one about as fast ([works](../works.md)).
 - 2026-12-25: A symlink that macOS's NFS client would cut is refused with `NFS3ERR_NAMETOOLONG`, not with an I/O error, as nothing is damaged;
   APFS says the same of such a target. RFC 1813 does not list it for READLINK, but the client hands the number on. `bcm` ends
@@ -22,7 +26,7 @@ Engineering choices agents made on their own, dated, newest first, one or two li
 - 2026-12-25: It is a command of `bcm`, not a crate of its own: the rules for damage, the tree and its tests are private to that
   crate. The part that needs no filesystem is in `bcm-core`, as for the other commands.
 - 2026-12-25: A mount trusts no more than `cat` does: a damaged file, or one that cannot be verified, fails when it is opened and at each
-  read, and the end of a folder that may have more is an I/O error. A name that may lead to the wrong file is listed and leads nowhere.
+  read, and the end of a folder that may have more is an I/O error. A name that may lead to the wrong file is listed and leads nowhere (newer: a stand-in, above).
 - 2026-12-25: Files in the mount belong to its user, with the image's mode bits but no setuid, setgid or sticky; reading is allowed
   whatever the bits say, as this user can read the image anyway.
 - 2026-12-25: Mount options: `soft` and `deadtimeout=60`, so that a server that is gone gives an error and not a hang; `actimeo=3600`, as

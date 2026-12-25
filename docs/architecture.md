@@ -75,7 +75,7 @@ only to select the port:
 | Root | not needed for a folder of the user's own: seen on macOS 15, and in the kernel's source (`prepare_coveredvp()` in xnu's `vfs_syscalls.c`) | not looked at yet |
 | Main risk | other users of the Mac reaching the server: answered by a local socket, below. That way is in Apple's source, not in its man page | permission errors on physical disks are reported |
 | Used by others | EdenFS (Meta, NFS version 3) and Buildbarn (version 4), both over a local socket on macOS, by their sources | not looked at yet |
-| Damage in a file | an I/O error, but what was read before it was found is already with the program ([G30](gaps.md)); a damaged entry can be missing from a listing without a word ([G46](gaps.md)) | not looked at yet |
+| Damage in a file | an I/O error, but what was read before it was found is already with the program ([G30](gaps.md)); a damaged entry of a folder is shown as a file that cannot be opened ([G46](gaps.md)) | not looked at yet |
 | State | `bcm mount`, an experiment: ran on macOS 15 on Intel, [with these results](works.md); small files are slow ([G47](gaps.md)); not run on macOS 26 or Apple Silicon | untested |
 
 macFUSE is the fallback; its kernel extension is closed source, so its licence has to be checked first.
