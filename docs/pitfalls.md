@@ -4,6 +4,8 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
 
 ## Engine and macOS
 
+- **Finder writes a `.DS_Store` into any folder whose window is open,** also into the target of a running export. It must not
+  count as "this folder is not empty", nor be replaced: `FINDERS` in `crates/bcm/src/export.rs`.
 - **A name or label of an image can hold what a terminal obeys** (colours, its title, text over other text). Our own messages
   escape names; the engine's log does not. Everything on stderr passes `crates/bcm/src/stderr.rs`, so write there only with
   the usual `eprint!` or `io::stderr()`; text for stdout that the engine made goes through `names::printable()`.

@@ -176,6 +176,10 @@ fn ends_the_export(e: &io::Error) -> bool {
     is_full(e) || matches!(e.kind(), AlreadyExists | ReadOnlyFilesystem)
 }
 
+/// The file that Finder makes in a folder whose window is open: no sign that the
+/// folder is the wrong one for this export. It can hold comments, so it is kept.
+const FINDERS: &[u8] = b".DS_Store";
+
 /// A name for a part of a file, and as it is told.
 struct Place {
     spot: Spot,
@@ -380,6 +384,11 @@ impl<'a> Export<'a> {
             let there = self.target.id(spot.dir.as_fd(), &spot.name).ok();
             if let Some(first) = there.and_then(|id| self.ours.get(&id)) {
                 return self.same_name(*first);
+            }
+            if spot.name == FINDERS {
+                return Failed::Name(format!(
+                    "Finder has made its own file of this name in the target, which stays: {e}"
+                ));
             }
         }
         Failed::Host(e)
@@ -754,7 +763,9 @@ impl<'a> Export<'a> {
         }
         match self.target.rename(to.dir.as_fd(), &at.name, &to.name) {
             Ok(()) => Ok(lost.evidence),
-            Err(why) if refuses_name(&why) => Err(self.refused(to, removed(self.target, at, why))),
+            Err(why) if refuses_name(&why) || to.name == FINDERS => {
+                Err(self.refused(to, removed(self.target, at, why)))
+            }
             Err(why) => Err(Failed::Unnamed(why, place.spot.path)),
         }
     }
@@ -2311,6 +2322,59 @@ mod tests {
     }
 
     /// Too long for a Mac too, whether it counts bytes or characters.
+    /// The system with a Finder that makes its file in a new folder: at once, or just
+    /// before that of the image gets its name.
+    struct Finder(bool);
+
+    impl Finder {
+        fn comes(at: BorrowedFd<'_>) {
+            drop(System.create(at, FINDERS));
+        }
+    }
+
+    impl Host for Finder {
+        fn make_dir(&self, at: BorrowedFd<'_>, name: &[u8]) -> io::Result<()> {
+            System.make_dir(at, name)?;
+            if self.0 {
+                Self::comes(System.open_dir(at, name)?.as_fd());
+            }
+            Ok(())
+        }
+
+        fn rename(&self, at: BorrowedFd<'_>, from: &[u8], to: &[u8]) -> io::Result<()> {
+            if to == FINDERS {
+                Self::comes(at);
+            }
+            System.rename(at, from, to)
+        }
+    }
+
+    #[test]
+    fn a_file_that_finder_makes_does_not_end_the_export() {
+        let img = TestTree::new()
+            .dir("d")
+            .file("d/.DS_Store", b"the image's")
+            .file("d/z", b"1");
+        for at_once in [true, false] {
+            let to = Scratch::new("finder");
+            let (code, said) = exported_by(&Finder(at_once), &img, &to);
+            assert_eq!(code, 7, "{said}");
+            assert_eq!(to.holds(), ["bcm-skipped.txt", "d/", "d/.DS_Store", "d/z"]);
+            assert_eq!(to.read("d/.DS_Store"), b"", "Finder's own");
+            assert!(
+                said.contains("bcm: left out: /d/.DS_Store: Finder has made"),
+                "{said}"
+            );
+        }
+
+        // any other file that is there ends it
+        let to = Scratch::new("not-finder");
+        std::fs::create_dir(&to.0).unwrap();
+        std::fs::write(to.0.join("a"), b"mine").unwrap();
+        let (code, _) = exported(&TestTree::new().file("a", b"1"), &to);
+        assert_eq!((code, to.read("a")), (3, b"mine".to_vec()));
+    }
+
     #[test]
     fn a_name_that_is_too_long_is_left_out() {
         let to = Scratch::new("name");

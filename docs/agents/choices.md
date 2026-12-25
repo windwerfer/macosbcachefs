@@ -2,6 +2,8 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: A `.DS_Store` that is in the target does not end an export, as any other file does: Finder makes one as soon as the
+  folder is opened. It stays, as it can hold the user's own comments, and the image's is named as left out, exit code 7.
 - 2026-12-25: `bcm export --rescue` alone looks for each good file in the target: one whose name the target does not take, or holds
   for another's, is named again with exit code 7, and those that are not there are counted, exit code 0, as a rescue into a
   folder of its own is no error. "There is nothing to rescue" is said only if all good files are there.
