@@ -57,7 +57,8 @@ and Readme on most Macs), is left out, a directory with all in it. It is named, 
 changed, and the rest is exported: exit code 7.
 
 An encrypted filesystem's passphrase is asked for on the console, or read as one
-line from a pipe or file on stdin; --passphrase-file reads it from FILE.
+line from a pipe or file on stdin; --passphrase-file reads it from the first line of
+FILE.
 
 An image on several files is given as a list, separated by `:` as in
 PATH; a file whose own name has a `:` is taken as it is. Give all disks of a filesystem:
