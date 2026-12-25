@@ -9,8 +9,13 @@ use bcachefs_kernel::os::process::exit;
 use std::process::exit;
 
 fn main() {
+    if let Err(e) = bcm::stderr::start() {
+        eprintln!("bcm: standard error: {e}");
+        exit(bcm_core::error::Class::HostIo.exit_code());
+    }
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let code = bcm::run(&args, &mut std::io::stdout().lock(), &mut std::io::stderr());
     bcm::engine::settle();
+    bcm::stderr::finish();
     exit(code);
 }

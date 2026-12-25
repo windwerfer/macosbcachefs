@@ -6,6 +6,27 @@ Engineering choices agents made on their own, dated, newest first, one or two li
   Mac a listing, two exports and some reads. The row's differences are lines of `expected.tsv`, not code.
 - 2026-12-25: A file whose length was being changed counts as damaged after a clean shutdown too: the key says that the change
   is not finished, whatever the superblock says.
+- 2026-12-25: A `.DS_Store` that is in the target does not end an export, as any other file does: Finder makes one as soon as the
+  folder is opened. It stays, as it can hold the user's own comments, and the image's is named as left out, exit code 7.
+- 2026-12-25: `bcm export --rescue` alone looks for each good file in the target: one whose name the target does not take, or holds
+  for another's, is named again with exit code 7, and those that are not there are counted, exit code 0, as a rescue into a
+  folder of its own is no error. "There is nothing to rescue" is said only if all good files are there.
+- 2026-12-25: `bcm export` holds each entry with its own name and the number of its directory, not with its path, and at most 4 GiB
+  of them: a deep or invented tree must not take all memory of a Mac, and a real one of some millions of files still goes
+  through ([G23](../gaps.md)). The names beside a file are read from the image again when they are needed.
+- 2026-12-25: All of `bcm`'s stderr goes through a pipe and a thread of its own that escapes control characters: the engine writes
+  its log straight to stderr, with names as the image has them, and has no place to step in without a patch. A panic is let out
+  first; what is still in the pipe when a signal kills `bcm` is lost.
+- 2026-12-25: A file whose count of data does not match its extents, on an image with no other sign of damage, is copied with a
+  note that names it, exit code 0: on such an image the count alone can be wrong, and an error would call good files bad
+  ([G22](../gaps.md)). `cat` says the same. On an image known to be damaged the file counts as damaged, as before.
+- 2026-12-25: `bcm export` closes every file with a checked `close()` before it gets its name: a share on a network tells
+  there that it is full. For files over 1 MiB it also waits with a plain `fsync()`, not `sync_all()`, which on macOS empties
+  the disk's own cache too (`F_FULLFSYNC`). Small files are not waited for: that costs a trip to the disk for each
+  ([G21](../gaps.md)). `close()` comes from `nix` (MIT), which the engine's lockfile has: `rustix` has it only as `unsafe`.
+- 2026-12-25: Every exported file, however small, is written as `NAME.incomplete` and renamed when it is whole, at the price of
+  a rename each: a killed export must not leave a short `photo.jpg`. Where the target takes no such name the part is
+  `bcm-1.tmp`, which never stays; so nothing is written under its own name any more, and nothing is read twice.
 - 2026-12-25: The test images are made in CI's Linux engine job, which has the engine built already, and the Macs check them
   with the `bcm` that `test-macos.sh` built. All rows run on every Mac until a run shows that the time matters.
 - 2026-12-25: What a Mac's volume does is written down by hand and tried, not found out and accepted: a wrong guess fails.

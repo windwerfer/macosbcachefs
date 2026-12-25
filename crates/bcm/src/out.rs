@@ -32,19 +32,6 @@ pub fn is_full(e: &io::Error) -> bool {
     matches!(e.kind(), QuotaExceeded | StorageFull)
 }
 
-/// Where a file goes that is only looked at.
-pub struct Nowhere;
-
-impl Out for Nowhere {
-    fn write(&mut self, _: &[u8]) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn finish(self: Box<Self>) -> io::Result<File> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-}
-
 /// @out, all of it written by @write; closed if that fails, so that it can be
 /// removed.
 pub fn written(

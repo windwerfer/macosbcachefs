@@ -38,3 +38,6 @@ One short entry per finished piece of work, append-only, oldest first.
   the last turn after it was taken. It reads once now; `build-linux.sh` and `test-reader.sh` limit each test program's time.
 - 2026-12-25, goal 2: test images with entries, inodes and data that do not agree ([test images](../test-images.md)), written in the
   generator and in `scripts/images/`; checked with the stand-in for `bcm` only. They need a new pin in `TEST_IMAGES`.
+- 2026-12-25, goal 2: the points of a review of the reader fixed: the newest state of an inode after a snapshot, names given only
+  to whole files, errors of the close, notes for a wrong count and a missing disk, escaped text on stderr, a limit of memory,
+  advice to rescue before a repair ([choices](choices.md), [G21 to G25](../gaps.md)). Not compiled or run yet.

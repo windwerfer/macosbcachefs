@@ -3,7 +3,7 @@
 //! commits, and open nothing read-write. The fixture writer, which does, is
 //! bc-fixture in bcachefs-test-images (fixture/, pinned by CORPUS).
 
-const SOURCES: [(&str, &str); 17] = [
+const SOURCES: [(&str, &str); 19] = [
     ("damage.rs", include_str!("../src/damage.rs")),
     ("doubt.rs", include_str!("../src/doubt.rs")),
     ("ending.rs", include_str!("../src/ending.rs")),
@@ -15,8 +15,10 @@ const SOURCES: [(&str, &str); 17] = [
     ("main.rs", include_str!("../src/main.rs")),
     ("origin.rs", include_str!("../src/origin.rs")),
     ("out.rs", include_str!("../src/out.rs")),
+    ("plan.rs", include_str!("../src/plan.rs")),
     ("report.rs", include_str!("../src/report.rs")),
     ("rescue.rs", include_str!("../src/rescue.rs")),
+    ("stderr.rs", include_str!("../src/stderr.rs")),
     ("test_tree.rs", include_str!("../src/test_tree.rs")),
     ("trust.rs", include_str!("../src/trust.rs")),
     ("unlock.rs", include_str!("../src/unlock.rs")),
@@ -34,13 +36,50 @@ const WRITES: [&str; 8] = [
     "set_nochanges(false)",
 ];
 
-#[test]
-fn no_source_calls_a_write() {
+/// Lookups that can give an older state of an inode (docs/pitfalls.md).
+const OLD_INODE: [&str; 6] = [
+    "find_by_inum(fs",
+    "find_by_inum(self",
+    "find_by_inum_trans(",
+    "find_by_inum_nowarn_trans(",
+    "find_by_inum_in_snapshot(",
+    "BtreeIterFlags::CACHED",
+];
+
+fn none_mentions(words: &[&str]) {
     for (file, text) in SOURCES {
-        for w in WRITES {
+        for w in words {
             assert!(!text.contains(w), "crates/bcm/src/{file} mentions {w}");
         }
     }
+}
+
+#[test]
+fn no_source_calls_a_write() {
+    none_mentions(&WRITES);
+}
+
+#[test]
+fn no_source_may_get_an_old_inode() {
+    none_mentions(&OLD_INODE);
+}
+
+/// The two options without which fs/ writes to an image it opens.
+#[test]
+fn every_image_is_opened_without_changes() {
+    let engine = include_str!("../src/engine.rs");
+    let (_, options) = engine.split_once("\nfn read_only_opts() ").unwrap();
+    let (options, _) = options.split_once("\n}\n").unwrap();
+    let set: Vec<_> = options.lines().map(str::trim).collect();
+    for option in ["o.set_nochanges(true);", "o.set_read_only(true);"] {
+        assert!(set.contains(&option), "{option}");
+    }
+    // and no other options are ever made
+    let made: usize = SOURCES
+        .iter()
+        .map(|(_, text)| text.matches("OptsGiven::default()").count())
+        .sum();
+    assert_eq!(made, 1);
 }
 
 /// Every source file is one SOURCES checks; read from the tree, so only where

@@ -3,13 +3,15 @@
 //! changes (no write is ever issued, the journal replays in memory), as
 //! upstream's `list` and `fusemount` open one. Names are bytes throughout.
 
-use crate::damage::{Damage, Watch, devices_given, missing_devices};
+use crate::damage::{Damage, Watch, devices_given, missing_devices, not_all_given};
 use crate::doubt::{Doubt, Evidence, Extent, Extents, Said};
+use crate::report::Notes;
 use crate::trust::{self, CutOff, Named};
 use crate::walk::{File, Listed, Tree, host_shown};
 use crate::{host, origin, unlock};
 use bcachefs_kernel::btree::bkey::{BkeySC, BkeyV, POS_MIN, pos, spos};
 use bcachefs_kernel::btree::iter::{BtreeIter, BtreeIterFlags};
+use bcachefs_kernel::btree::trans_attempt::TransAttempt;
 use bcachefs_kernel::c;
 use bcachefs_kernel::data::reflink_format::ReflinkP;
 use bcachefs_kernel::data::{
@@ -41,9 +43,12 @@ use bcachefs_kernel::util::task::{Join, WaitSync, waiter};
 use bcm_core::cli::Source;
 use bcm_core::error::{Class, Error, Result};
 use bcm_core::listing::{Kind, Subvol, SubvolState};
+use bcm_core::names::printable;
+use rustix::fs::OFlags;
 use std::cell::OnceCell;
 use std::ffi::CString;
 use std::ops::{ControlFlow, Range, RangeInclusive};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Once;
 
@@ -110,11 +115,26 @@ fn device(image: &Path) -> Result<CString> {
 }
 
 /// What a missing or unreadable image file looks like, before fs/ says it
-/// differently: a host error, not a damaged filesystem.
+/// differently: a host error, not a damaged filesystem. What is neither a file nor
+/// a disk is not opened: the open of a pipe waits for somebody to write to it.
 fn check_readable(image: &Path) -> Result<()> {
-    std::fs::File::open(image)
+    let said = |e| host(host_shown(image), &e);
+    let kind = std::fs::metadata(image).map_err(said)?.file_type();
+    // a Mac's /dev/rdisk is a character device
+    let disk = kind.is_block_device() || (cfg!(target_os = "macos") && kind.is_char_device());
+    if !kind.is_file() && !disk {
+        return Err(Error::new(
+            Class::HostIo,
+            format!("{}: neither a file nor a disk", host_shown(image)),
+        ));
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        // should it have become a pipe since
+        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
+        .open(image)
         .map(drop)
-        .map_err(|e| host(host_shown(image), &e))
+        .map_err(said)
 }
 
 fn read_only_opts() -> OptsGiven {
@@ -186,9 +206,13 @@ impl Image {
             .damage(&self.fs, &self.devs, &read_only_opts(), unread)
     }
 
-    /// Whether the journal's newest entry was left out, as after a power cut.
-    pub fn torn(&self) -> bool {
-        self.watch.torn()
+    /// What to say of the image though nothing of it is known to be lost.
+    pub fn notes(&self) -> Notes {
+        let (given, devices) = devices_given(&self.fs);
+        Notes {
+            torn: self.watch.torn(),
+            missing: not_all_given(given, devices),
+        }
     }
 
     /// @r, a read's: whether it met damage noted.
@@ -226,7 +250,8 @@ impl Image {
                 "no device of the filesystem is online",
             ));
         }
-        Ok(buf.to_string())
+        // the label is the image's
+        Ok(printable(buf.as_bytes()))
     }
 
     /// A damaged superblock can say 0, and next_multiple_of(0) panics.
@@ -337,54 +362,57 @@ impl Image {
         Ok(buf[..len].to_vec())
     }
 
-    /// Every subvolume, by ID, with the path of its root as upstream's
-    /// inum_to_path() finds it (a note in it when the walk up stopped).
-    pub fn subvolumes(&self) -> Result<Vec<Subvol>> {
-        let fs = self.fs();
-        let trans = bcachefs_kernel::btree_trans!(fs);
-        let mut keys: Vec<(u64, Subvolume)> = Vec::new();
-        let mut iter = BtreeIter::new(&trans, Btree::subvolumes, POS_MIN, BtreeIterFlags::empty());
-        iter.for_each(&trans, |_, _, k| {
-            if let Some(v) = subvolume::val(k) {
-                keys.push((k.k.p.offset, v));
-            }
-            Ok(())
+    /// Every subvolume by its ID, or why it cannot be told; and the error that the
+    /// reading of them ended with.
+    pub fn subvolumes(&self) -> (Vec<(u64, Result<Subvol>)>, Result<()>) {
+        let mut keys: Vec<(u64, Option<Subvolume>)> = Vec::new();
+        let read = {
+            let trans = bcachefs_kernel::btree_trans!(self.fs());
+            let flags = BtreeIterFlags::empty();
+            let mut iter = BtreeIter::new(&trans, Btree::subvolumes, POS_MIN, flags);
+            iter.for_each(&trans, |_, _, k| {
+                keys.push((k.k.p.offset, subvolume::val(k)));
+                Ok(())
+            })
+        };
+        let read = self
+            .noted(read)
+            .map_err(|e| engine_error(Class::Read, "reading the subvolumes", &e));
+        let found = keys.into_iter().map(|(id, v)| (id, self.subvolume(id, v)));
+        (found.collect(), read)
+    }
+
+    /// The subvolume with this ID, whose key holds @v; None if that is no subvolume's.
+    /// Its path is as upstream's inum_to_path() finds it, with a note in it when the
+    /// walk up stopped.
+    fn subvolume(&self, id: u64, v: Option<Subvolume>) -> Result<Subvol> {
+        let (Ok(id), Some(v)) = (u32::try_from(id), v) else {
+            let why = "its ID or its key is none of a subvolume: the image is damaged";
+            return Err(Error::new(Class::Read, why));
+        };
+        let root = SubvolInum {
+            subvol: id,
+            inum: v.inode.get(),
+        };
+        let trans = bcachefs_kernel::btree_trans!(self.fs());
+        let mut path = Printbuf::new();
+        let found = trans.lockrestart_do(|t| namei::inum_to_path(t, root, &mut path));
+        self.noted(found)
+            .map_err(|e| engine_error(Class::Read, "its path", &e))?;
+        Ok(Subvol {
+            id,
+            ro: v.ro(),
+            snapshot: v.snap(),
+            state: match v.state_compat() {
+                SubvolumeState::live => SubvolState::Live,
+                SubvolumeState::unlinked => SubvolState::Unlinked,
+                SubvolumeState::deleted => SubvolState::Deleted,
+                s => SubvolState::Unknown(s.0),
+            },
+            creation_parent: v.creation_parent.get(),
+            fs_path_parent: v.fs_path_parent.get(),
+            path: path.as_bytes().to_vec(),
         })
-        .map_err(|e| engine_error(Class::Read, "reading the subvolumes", &e))?;
-        drop(iter);
-        let mut out = Vec::with_capacity(keys.len());
-        for (id, v) in keys {
-            let id = u32::try_from(id).map_err(|_| {
-                Error::new(
-                    Class::Read,
-                    format!("subvolume {id}: not an ID: the image is damaged"),
-                )
-            })?;
-            let root = SubvolInum {
-                subvol: id,
-                inum: v.inode.get(),
-            };
-            let mut path = Printbuf::new();
-            trans
-                .lockrestart_do(|t| namei::inum_to_path(t, root, &mut path))
-                .map_err(|e| engine_error(Class::Read, &format!("subvolume {id}'s path"), &e))?;
-            let state = v.state_compat();
-            out.push(Subvol {
-                id,
-                ro: v.ro(),
-                snapshot: v.snap(),
-                state: match state {
-                    SubvolumeState::live => SubvolState::Live,
-                    SubvolumeState::unlinked => SubvolState::Unlinked,
-                    SubvolumeState::deleted => SubvolState::Deleted,
-                    s => SubvolState::Unknown(s.0),
-                },
-                creation_parent: v.creation_parent.get(),
-                fs_path_parent: v.fs_path_parent.get(),
-                path: path.as_bytes().to_vec(),
-            });
-        }
-        Ok(out)
     }
 
     /// The files with an operation that recovery would finish, which this reader
@@ -434,8 +462,7 @@ impl Image {
             let at = (k.k.p.inode, k.k.p.offset);
             let d_type = dirent::Dirent::from(k).d_type();
             let inum = dirent::lookup_target(t, dir, k)?;
-            let mut snapshot = subvolume::lookup_live(t, inum.subvol)?.snapshot();
-            let bi = inode::find_by_inum_snapshot(t, inum.inum, snapshot, flags)?;
+            let (bi, mut snapshot) = newest_inode(t, inum)?;
             let mut named = trust::named(at, d_type, &bi);
             if named == Named::IfRemembered {
                 let mut iter = BtreeIter::uninit(t.trans());
@@ -514,6 +541,19 @@ impl Image {
     }
 }
 
+/// Inode @inum as its subvolume has it now, and that one's snapshot. The one way to
+/// look up an inode here: inode::find_by_inum() and all else that goes through the
+/// key cache can give an older state of it, or none, as the journal is not replayed
+/// into the btrees.
+fn newest_inode(
+    t: &TransAttempt<'_, '_>,
+    inum: SubvolInum,
+) -> std::result::Result<(InodeUnpacked, u32), BchError> {
+    let snapshot = subvolume::lookup_live(t, inum.subvol)?.snapshot();
+    let bi = inode::find_by_inum_snapshot(t, inum.inum, snapshot, BtreeIterFlags::empty())?;
+    Ok((bi, snapshot))
+}
+
 /// Whether @k is data without a checksum. Space without data is not, nor is data
 /// inside the index: the node's checksum covers it.
 fn no_checksum(fs: &Fs, k: BkeySC<'_>) -> bool {
@@ -526,14 +566,15 @@ fn no_checksum(fs: &Fs, k: BkeySC<'_>) -> bool {
 
 impl Tree for Image {
     fn inode(&self, inum: SubvolInum) -> Result<InodeUnpacked> {
-        self.noted(inode::find_by_inum(self.fs(), inum))
-            .map_err(|e| {
-                engine_error(
-                    Class::Read,
-                    &format!("inode {}:{}", inum.subvol, inum.inum),
-                    &e,
-                )
-            })
+        let trans = bcachefs_kernel::btree_trans!(self.fs());
+        let found = trans.lockrestart_do(|t| newest_inode(t, inum).map(|(bi, _)| bi));
+        self.noted(found).map_err(|e| {
+            engine_error(
+                Class::Read,
+                &format!("inode {}:{}", inum.subvol, inum.inum),
+                &e,
+            )
+        })
     }
 
     /// @name in directory @dir, if it is there.
@@ -634,8 +675,6 @@ impl Tree for Image {
         }
     }
 
-    /// What its extents show counts only on an image that is known to be damaged:
-    /// on another a count can be wrong with all data there.
     fn evidence(&self, (inum, bi): File<'_>) -> Evidence {
         let mut keys = vec![
             (
@@ -647,7 +686,7 @@ impl Tree for Image {
                 spos(inum.inum, 0, 0)..=spos(inum.inum, u64::MAX, u32::MAX),
             ),
         ];
-        let (damage, unchecked) = self.extents(inum, bi, &mut keys);
+        let (doubt, unchecked) = self.extents(inum, bi, &mut keys);
         let index = if self.watch.untied(self.fs()) {
             Some("all of it".to_owned())
         } else {
@@ -655,9 +694,9 @@ impl Tree for Image {
             keys.iter().find(bad).map(|k| k.0.to_string())
         };
         let extents = Evidence {
-            damage: damage.filter(|_| self.damaged()),
             index,
             unchecked,
+            ..Evidence::of_the_extents(doubt, self.damaged())
         };
         extents.and(self.cut_off(inum))
     }
@@ -826,6 +865,22 @@ mod tests {
             Class::Read
         );
         assert_eq!(check_symlink_size(u64::MAX).unwrap_err().class, Class::Read);
+    }
+
+    #[test]
+    fn what_is_neither_a_file_nor_a_disk_is_refused_and_not_waited_for() {
+        let pipe = std::env::temp_dir().join(format!("bcm-engine-{}-pipe", std::process::id()));
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        for image in [pipe.clone(), std::env::temp_dir()] {
+            let (to, from) = std::sync::mpsc::channel();
+            std::thread::spawn(move || to.send(devices(&image)));
+            let e = from.recv_timeout(std::time::Duration::from_secs(60));
+            let e = e.expect("it waits for a writer").unwrap_err();
+            assert_eq!(e.class, Class::HostIo);
+            assert!(e.msg.ends_with(": neither a file nor a disk"), "{}", e.msg);
+        }
+        std::fs::remove_file(pipe).unwrap();
     }
 
     #[test]

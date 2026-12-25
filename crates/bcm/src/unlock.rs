@@ -13,6 +13,8 @@ use bcachefs_kernel::sb::io::read_super_silent;
 use bcachefs_kernel::util::prompt::without_line_ending;
 use bcm_core::error::{Class, Error, Result};
 use std::ffi::CString;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -42,7 +44,7 @@ pub fn user_key(devs: &[CString], opts: &OptsGiven, file: Option<&Path>) -> Resu
         };
 
         let derived = crypt
-            .derive_passphrase(without_line_ending(read(file)?.as_bytes()))
+            .derive_passphrase(without_line_ending(&read(file)?))
             .map_err(|e| engine_error(Class::Open, "the passphrase's key", &e))?;
         let mut sb_key = crypt.key().clone();
         sb_key.chacha20(&derived, sb.nonce());
@@ -57,10 +59,18 @@ pub fn user_key(devs: &[CString], opts: &OptsGiven, file: Option<&Path>) -> Resu
     Ok(key)
 }
 
-fn read(file: &Path) -> Result<Zeroizing<String>> {
-    std::fs::read_to_string(file)
-        .map(Zeroizing::new)
-        .map_err(|e| host(host_shown(file), &e))
+/// The most bytes of a passphrase, as a file without any newline can have any size.
+const MAX_LINE: u64 = 1 << 20;
+
+/// The first line of @file with its ending, as bytes: what fs/ takes of a pipe on
+/// stdin.
+fn read(file: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let said = |e| host(host_shown(file), &e);
+    let from = BufReader::new(File::open(file).map_err(said)?);
+    let mut line = Zeroizing::new(Vec::new());
+    let read = from.take(MAX_LINE).read_until(b'\n', &mut line);
+    read.map_err(said)?;
+    Ok(line)
 }
 
 /// The parameters are the superblock's, as powers of two: an allocation that
@@ -82,6 +92,23 @@ fn check_kdf(n: u16, r: u16, p: u16) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_passphrase_file_gives_its_first_line_as_bytes() {
+        let file = std::env::temp_dir().join(format!("bcm-unlock-{}", std::process::id()));
+        for (text, want) in [
+            (&b"pass word\n"[..], &b"pass word"[..]),
+            (b"pass\r\n", b"pass"),
+            (b"first\nsecond\n", b"first"),
+            (b"caf\xe9 \xff", b"caf\xe9 \xff"),
+            (b"", b""),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(without_line_ending(&read(&file).unwrap()), want);
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(read(&file).unwrap_err().class, Class::HostIo);
+    }
 
     #[test]
     fn only_affordable_key_derivations_run() {

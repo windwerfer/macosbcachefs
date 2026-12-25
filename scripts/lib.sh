@@ -107,8 +107,8 @@ build_reader() {
   [[ "$("$BCM" version)" = *"${BCM_COMMIT:-unknown}"* ]] || die "$BCM is not of commit ${BCM_COMMIT:-unknown}"
 }
 
-# On Linux: each test program that cargo runs is stopped, and fails, after TEST_LIMIT seconds (900). The last test it
-# named is the one that hangs. A test that hangs would otherwise hold the lock of heavy.sh.
+# On Linux: each test program that cargo runs is stopped, and fails, after TEST_LIMIT seconds (900). After 60 s
+# Rust names a test that still runs. One that hangs would otherwise hold the lock of heavy.sh.
 limit_tests() {
   local arch
   arch=$(uname -m | tr '[:lower:]' '[:upper:]')

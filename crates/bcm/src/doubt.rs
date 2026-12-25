@@ -113,9 +113,25 @@ pub struct Evidence {
     /// It has data without a checksum: whether that is right nobody can tell
     /// either, but its owner wanted it so.
     pub unchecked: bool,
+    /// What does not fit together, though that can be so with all data there.
+    pub noted: Option<String>,
 }
 
 impl Evidence {
+    /// @doubt, of the extents of a file. It counts only on an image that is known to
+    /// be @damaged: on another a count can be wrong with all data there.
+    pub fn of_the_extents(doubt: Option<Doubt>, damaged: bool) -> Self {
+        let (damage, noted) = match doubt {
+            Some(doubt) if !damaged => (None, Some(doubt.why)),
+            doubt => (doubt, None),
+        };
+        Evidence {
+            damage,
+            noted,
+            ..Evidence::default()
+        }
+    }
+
     /// That what is read from @btree cannot be believed.
     pub fn of_the_index(btree: &str) -> Self {
         Evidence {
@@ -137,6 +153,7 @@ impl Evidence {
             damage,
             index: self.index.or(other.index),
             unchecked: self.unchecked || other.unchecked,
+            noted: self.noted.or(other.noted),
         }
     }
 
@@ -152,6 +169,7 @@ impl Evidence {
     pub fn reasons(&self, damaged: &str) -> Vec<String> {
         let index = self.index.iter();
         let mut why: Vec<_> = self.damage.iter().map(|d| d.why.clone()).collect();
+        why.extend(self.noted.clone());
         why.extend(index.map(|i| format!("the index that leads to it is {damaged} ({i})")));
         why
     }
@@ -304,6 +322,19 @@ mod tests {
         let said = both.refused().unwrap_err().msg;
         assert!(said.starts_with("a; b; the index that leads to it is "));
         assert!(said.ends_with(" (dirents)"), "{said}");
+    }
+
+    #[test]
+    fn a_wrong_count_is_a_note_unless_the_image_is_known_to_be_damaged() {
+        let few = || doubt(&[data(0, 8)], &said(24));
+        let healthy = Evidence::of_the_extents(few(), false);
+        assert_eq!(healthy.verdict(), None);
+        assert_eq!(healthy.noted, few().map(|d| d.why));
+        let damaged = Evidence::of_the_extents(few(), true);
+        assert_eq!(damaged.verdict(), Some(Verdict::Damaged));
+        assert_eq!(damaged.noted, None);
+        let index = healthy.and(Evidence::of_the_index("inodes"));
+        assert_eq!(index.reasons("damaged").len(), 2);
     }
 
     #[test]

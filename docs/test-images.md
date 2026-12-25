@@ -70,7 +70,8 @@ one that does not occur.
 
 The file also says how a Mac's volume treats such names. The check tries that itself, without `bcm`, prints what it found
 ("the volume exported to: ..."; on GitHub a notice of the run) and fails where the file is wrong. A volume that heeds case
-fails for that reason: use the default kind. Nothing of this has been seen on a Mac yet ([G18](gaps.md)). Mode bits above 0777 and a link's own mode are not compared.
+fails for that reason: use the default kind. It was found as written on macOS 15 and 26
+([works](works.md)). Mode bits above 0777 and a link's own mode are not compared.
 
 ## Adding a row
 

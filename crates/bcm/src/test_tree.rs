@@ -6,7 +6,7 @@ use crate::doubt::{Doubt, Evidence};
 use crate::host::{Host, Id, System};
 use crate::out::Out;
 use crate::trust::{self, CutOff};
-use crate::walk::{File as Inode, Listed, Tree};
+use crate::walk::{File as Inode, Listed, MAX_MEMORY, Tree};
 use bcachefs_kernel::posix::inode::InodeUnpacked;
 use bcachefs_kernel::posix::mode::umode_t;
 use bcachefs_kernel::snapshots::subvolume::SubvolInum;
@@ -68,6 +68,8 @@ pub struct TestTree {
     reads: Cell<u64>,
     /// What cuts() says, if not the truth.
     cuts: Option<Vec<u64>>,
+    memory: u64,
+    cut_offs_unread: bool,
 }
 
 impl TestTree {
@@ -84,6 +86,8 @@ impl TestTree {
             wrong: HashSet::new(),
             reads: Cell::new(0),
             cuts: None,
+            memory: MAX_MEMORY,
+            cut_offs_unread: false,
         }
     }
 
@@ -163,7 +167,8 @@ impl TestTree {
         self
     }
 
-    /// The extents of @path show that it is damaged, up to @missing bytes gone.
+    /// The extents of @path do not fit its inode. On an image that is damaged() it is
+    /// damaged then, up to @missing bytes gone.
     pub fn doubtful(mut self, path: &str, missing: u64) -> Self {
         let file = self.find(path);
         self.nodes.get_mut(&file).unwrap().doubt = Some(missing);
@@ -199,6 +204,12 @@ impl TestTree {
         self
     }
 
+    /// Which changes of a length were cut off cannot all be read.
+    pub fn cut_offs_unread(mut self) -> Self {
+        self.cut_offs_unread = true;
+        self
+    }
+
     /// Its directory says that @path is a @kind.
     pub fn listed_as(mut self, path: &str, kind: Kind) -> Self {
         let file = self.find(path);
@@ -216,6 +227,12 @@ impl TestTree {
     /// cuts() says @cuts of every file.
     pub fn cut_at(mut self, cuts: &[u64]) -> Self {
         self.cuts = Some(cuts.to_vec());
+        self
+    }
+
+    /// Only @bytes may be held of what is in it.
+    pub fn memory(mut self, bytes: u64) -> Self {
+        self.memory = bytes;
         self
     }
 
@@ -410,13 +427,14 @@ impl Tree for TestTree {
 
     fn evidence(&self, file: Inode<'_>) -> Evidence {
         let node = &self.nodes[&file.0.inum];
+        let doubt = node.doubt.map(|missing| Doubt {
+            why: "its extents are wrong".into(),
+            missing,
+        });
         Evidence {
-            damage: node.doubt.map(|missing| Doubt {
-                why: "its extents are wrong".into(),
-                missing,
-            }),
             index: node.unverified.then(|| "inodes".into()),
             unchecked: node.unchecked,
+            ..Evidence::of_the_extents(doubt, self.damaged)
         }
         .and(self.cut_off(file.0))
     }
@@ -444,6 +462,9 @@ impl Tree for TestTree {
         if self.nodes[&file.inum].cut_off {
             files.add(file.subvol, file.inum);
         }
+        if self.cut_offs_unread {
+            files.incomplete();
+        }
         files.evidence(file)
     }
 
@@ -454,6 +475,10 @@ impl Tree for TestTree {
     fn readlink(&self, inum: SubvolInum, bi: &InodeUnpacked) -> Result<Vec<u8>> {
         unless(self.node(inum)?.fails, "reading file data")?;
         trust::link(self, (inum, bi))
+    }
+
+    fn memory(&self) -> u64 {
+        self.memory
     }
 
     fn time(&self, _: u64) -> (i64, u32) {

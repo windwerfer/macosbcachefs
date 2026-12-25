@@ -7,7 +7,8 @@ use crate::out::Out;
 use bcm_core::sparse::SparseFile;
 use rustix::fs::{
     AtFlags, Mode, OFlags, RenameFlags, Stat, Timespec, Timestamps, UTIME_OMIT, fchmod, fstat,
-    futimens, mkdirat, openat, renameat, renameat_with, statat, symlinkat, unlinkat, utimensat,
+    fsync, futimens, linkat, mkdirat, openat, renameat, renameat_with, statat, symlinkat, unlinkat,
+    utimensat,
 };
 use rustix::io::Errno;
 use std::fs::File;
@@ -41,6 +42,9 @@ fn single(name: &[u8]) -> io::Result<&[u8]> {
     }
 }
 
+/// What a file system answers to a call that it does not have.
+const CANNOT: [Errno; 4] = [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS];
+
 /// The calls that make something in the open directory @at: the system's, or a
 /// test's. None goes past a name that is there, or follows a link.
 pub trait Host {
@@ -72,15 +76,22 @@ pub trait Host {
         let (from, to) = (single(from)?, single(to)?);
         match renameat_with(at, from, at, to, RenameFlags::NOREPLACE) {
             // not every file system can do both in one step
-            Err(e) if [Errno::INVAL, Errno::NOTSUP, Errno::NOSYS].contains(&e) => {
-                match statat(at, to, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(_) => Err(Errno::EXIST.into()),
-                    Err(Errno::NOENT) => Ok(renameat(at, from, at, to)?),
-                    Err(e) => Err(e.into()),
-                }
-            }
+            Err(e) if CANNOT.contains(&e) => Ok(rename_in_steps(at, from, to)?),
             done => Ok(done?),
         }
+    }
+
+    /// @file, all of it written, closed. An error is one of an earlier write: some
+    /// file systems, above all those of a network, tell it only now. With @wait it
+    /// comes also from a disk that takes the data later, for which this then waits.
+    fn close(&self, file: File, wait: bool) -> io::Result<()> {
+        if wait {
+            match fsync(&file) {
+                Err(e) if CANNOT.contains(&e) => {}
+                done => done?,
+            }
+        }
+        Ok(nix::unistd::close(file)?)
     }
 
     fn remove(&self, at: BorrowedFd<'_>, name: &[u8]) -> io::Result<()> {
@@ -90,6 +101,24 @@ pub trait Host {
     /// What has the name @name: a link itself, not where it leads.
     fn id(&self, at: BorrowedFd<'_>, name: &[u8]) -> io::Result<Id> {
         Ok(id(&statat(at, single(name)?, AtFlags::SYMLINK_NOFOLLOW)?))
+    }
+}
+
+/// Host::rename() where the file system does not have it. A second name for the file
+/// is given only if nothing has that yet. Where there are no second names either, as
+/// on exFAT, a file that comes just between the look and the rename is replaced.
+fn rename_in_steps(at: BorrowedFd<'_>, from: &[u8], to: &[u8]) -> Result<(), Errno> {
+    let look = |name: &[u8]| statat(at, name, AtFlags::SYMLINK_NOFOLLOW);
+    match linkat(at, from, at, to, AtFlags::empty()) {
+        // the old name goes only if it is still that of the same file
+        Ok(()) if id(&look(from)?) == id(&look(to)?) => unlinkat(at, from, AtFlags::empty()),
+        Ok(()) => Ok(()),
+        Err(e) if e == Errno::PERM || CANNOT.contains(&e) => match look(to) {
+            Ok(_) => Err(Errno::EXIST),
+            Err(Errno::NOENT) => renameat(at, from, at, to),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
     }
 }
 
@@ -248,6 +277,24 @@ mod tests {
         System.remove(dir, b"file").unwrap();
         assert_eq!(outside.holds(), ["f"]);
         assert_eq!(outside.read("f"), b"mine");
+    }
+
+    #[test]
+    fn a_rename_in_steps_replaces_nothing_and_leaves_one_name() {
+        let to = Scratch::new("host-steps");
+        let dir = top(&to);
+        std::fs::write(to.0.join("part"), b"new").unwrap();
+        std::fs::write(to.0.join("there"), b"mine").unwrap();
+        let rename = |name: &[u8]| rename_in_steps(dir.as_fd(), b"part", name);
+        assert_eq!(rename(b"there"), Err(Errno::EXIST));
+        assert_eq!(to.holds(), ["part", "there"]);
+        assert_eq!(rename(b"whole"), Ok(()));
+        assert_eq!(to.holds(), ["there", "whole"]);
+        assert_eq!(
+            (to.read("there"), to.read("whole")),
+            (b"mine".into(), b"new".into())
+        );
+        assert_eq!(rename(b"again"), Err(Errno::NOENT));
     }
 
     #[test]

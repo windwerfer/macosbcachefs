@@ -11,7 +11,11 @@ pub struct Good {
     pub links: u64,
     /// Those of them with data that has no checksum.
     pub unchecked: u64,
+    /// Those of them that were named in a note.
+    pub noted: u64,
     pub left_out: u64,
+    /// Those of them that are not in the target from an export before either.
+    pub absent: u64,
 }
 
 /// What an export came to.
@@ -74,6 +78,9 @@ impl Ending {
                  given)."
             ),
             (None, _) if self.any_lost() => "Export finished with errors.".into(),
+            (None, _) if self.good.absent != 0 => {
+                "Export finished. No damaged files, but some good ones are not here yet.".into()
+            }
             (None, _) if self.good.left_out != 0 => {
                 "Export finished. There is nothing to rescue.".into()
             }
@@ -101,6 +108,14 @@ impl Ending {
                 "files have no checksums, so damage in them cannot be noticed.",
             );
         }
+        if self.good.noted != 0 {
+            text += "\n  ";
+            text += &count(
+                self.good.noted,
+                "copied file has a note, see above",
+                "copied files have a note, see above",
+            );
+        }
         let disk_missing = matches!(state, State::DiskMissing(..));
         self.lost(disk_missing, &mut text);
         if self.good.left_out != 0 {
@@ -110,6 +125,14 @@ impl Ending {
                 self.good.left_out,
                 "good file left out: --rescue --all copies it too",
                 files,
+            );
+        }
+        if self.good.absent != 0 {
+            text += "\n  ";
+            text += &count(
+                self.good.absent,
+                "of these is not in this folder from an export before",
+                "of these are not in this folder from an export before",
             );
         }
         if self.too_large != 0 {
@@ -371,6 +394,13 @@ mod tests {
             "Export finished. There is nothing to rescue.\n  \
              1 good file left out: --rescue --all copies it too"
         );
+        (end.good.left_out, end.good.absent) = (3, 2);
+        assert_eq!(
+            end.text(State::Healthy, ""),
+            "Export finished. No damaged files, but some good ones are not here yet.\n  \
+             3 good files left out: --rescue --all copies them too\n  \
+             2 of these are not in this folder from an export before"
+        );
     }
 
     #[test]
@@ -410,7 +440,7 @@ mod tests {
                 copied: 7,
                 links: 0,
                 unchecked: 2,
-                left_out: 0,
+                ..Good::default()
             },
             ..Ending::default()
         };

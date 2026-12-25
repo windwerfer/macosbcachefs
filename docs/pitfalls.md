@@ -4,6 +4,15 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
 
 ## Engine and macOS
 
+- **Finder writes a `.DS_Store` into any folder whose window is open,** also into the target of a running export. It must not
+  count as "this folder is not empty", nor be replaced: `FINDERS` in `crates/bcm/src/export.rs`.
+- **A name or label of an image can hold what a terminal obeys** (colours, its title, text over other text). Our own messages
+  escape names; the engine's log does not. Everything on stderr passes `crates/bcm/src/stderr.rs`, so write there only with
+  the usual `eprint!` or `io::stderr()`; text for stdout that the engine made goes through `names::printable()`.
+- **An inode looked up through the key cache can be an old one:** on a disk that was not shut down and has a snapshot, a
+  change made shortly before the snapshot is in the journal under the snapshot above, and the cache looks only at the exact
+  place. `bcm` does not replay the journal into the btrees, so it takes every inode with `newest_inode()` in `engine.rs`;
+  `tests/read_only.rs` refuses the other ways. Subvolumes are looked up through the cache too: their keys have no snapshot.
 - **Error numbers differ between Linux and macOS** (`EAGAIN` is 35 here, 11 on Linux; 35 is `EDEADLK` on
   Linux), and the compiler cannot notice a mix-up. The engine expects Linux's, so our layer translates. Make an engine error
   from a `std` or `rustix` error with `?` or `Errno::from`, which use the one table, `os/macos_user/errno.rs`;
