@@ -126,6 +126,44 @@ def cut(pattern, text):
     return "".join(line for line in text.splitlines(True) if not pattern or not re.search(pattern, line))
 
 
+def write(path, text, mode="w"):
+    with open(path, mode, encoding="utf-8") as f:
+        f.write(text)
+
+
+def append_to_all(folder, text):
+    for name in os.listdir(folder):
+        write(os.path.join(folder, name), text, "a")
+
+
+def rename(path, name):
+    os.replace(path, os.path.join(os.path.dirname(path), name.encode()))
+
+
+def unlink_unseen(path):
+    """The folder keeps its time."""
+    folder = os.path.dirname(path)
+    time_ns = os.stat(folder).st_mtime_ns
+    os.unlink(path)
+    os.utime(folder, ns=(time_ns, time_ns))
+
+
+# What a lie can do to the exported tree: [step, path in the tree ("" is the tree), and what the function takes]
+STEPS = {
+    "append": lambda path, text: write(path, text, "a"),
+    "append to all": append_to_all,
+    "chmod": os.chmod,
+    "mkdir": os.mkdir,
+    "mkfifo": os.mkfifo,
+    "rename": rename,
+    "symlink": lambda path, target: os.symlink(target, path),
+    "touch": os.utime,
+    "unlink": os.unlink,
+    "unlink unseen": unlink_unseen,
+    "write": write,
+}
+
+
 def main():
     command, args = sys.argv[1], [a for a in sys.argv[2:] if a not in ("-R", "--rescue")]
     if "--rescue" in sys.argv:
@@ -146,8 +184,8 @@ def main():
                 text = cut(lie["unlisted"], f.read())
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
-        if "tree" in lie:  # Python, with the export's folder as d
-            exec(lie["tree"], {"os": os, "d": last})
+        for step, path, *rest in lie.get("tree", []):
+            STEPS[step](os.path.join(os.fsencode(last), unescape(path)).rstrip(b"/"), *rest)
         if "write" in lie:
             with open(first, "ab") as f:
                 f.write(b"!")

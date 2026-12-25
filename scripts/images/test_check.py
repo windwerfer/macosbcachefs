@@ -154,37 +154,36 @@ LIES = [
     ("an unknown exit code", "v1.40-plain", {"command": "subvolumes", "code": 101}, "crash: v1.40-plain: subvolumes"),
 ]
 
-READONLY = "p = d + '/modes/readonly'; os.chmod(p, 0o644); "
+READONLY = ["chmod", "modes/readonly", 0o644]  # a step, as all in "tree": STEPS in fake_bcm.py
 EXPORT_LIES = [
     ("exit code", "v1.40-plain", {"code": 3}, "export: exit 3 instead of 0"),
-    ("a file is missing, in silence", "v1.40-plain", {"tree": READONLY + "os.unlink(p)"},
+    ("a file is missing, in silence", "v1.40-plain", {"tree": [READONLY, ["unlink", "modes/readonly"]]},
      "missing without a word: modes/readonly"),
-    ("a file is missing", "v1.40-plain", {"tree": READONLY + "os.unlink(p)", "code": 7, "err": "no room for /modes/readonly"},
+    ("a file is missing", "v1.40-plain", {"tree": [READONLY, ["unlink", "modes/readonly"]], "code": 7, "err": "no room for /modes/readonly"},
      "wrong answer: v1.40-plain: export: missing modes/readonly"),
-    ("a file too many", "v1.40-plain", {"tree": "open(d + '/more', 'w').close()"}, "export: only in bcm: more"),
-    ("content", "v1.40-plain", {"tree": READONLY + "open(p, 'w').write('rw\\n')"}, "modes/readonly: sha256 image"),
-    ("size", "v1.40-plain", {"tree": READONLY + "open(p, 'a').write('x')"}, "modes/readonly: size image 3, bcm 4"),
-    ("mode", "v1.40-plain", {"tree": READONLY}, "modes/readonly: perm image 0444, bcm 0644"),
-    ("time", "v1.40-plain", {"tree": READONLY + "os.utime(p)"}, "modes/readonly: mtime image"),
-    ("a directory's time", "v1.40-plain", {"tree": "os.utime(d + '/modes')"}, "export: modes: mtime image"),
+    ("a file too many", "v1.40-plain", {"tree": [["write", "more", ""]]}, "export: only in bcm: more"),
+    ("content", "v1.40-plain", {"tree": [READONLY, ["write", "modes/readonly", "rw\n"]]}, "modes/readonly: sha256 image"),
+    ("size", "v1.40-plain", {"tree": [READONLY, ["append", "modes/readonly", "x"]]}, "modes/readonly: size image 3, bcm 4"),
+    ("mode", "v1.40-plain", {"tree": [READONLY]}, "modes/readonly: perm image 0444, bcm 0644"),
+    ("time", "v1.40-plain", {"tree": [READONLY, ["touch", "modes/readonly"]]}, "modes/readonly: mtime image"),
+    ("a directory's time", "v1.40-plain", {"tree": [["touch", "modes"]]}, "export: modes: mtime image"),
     ("a link's target", "v1.40-plain",
-     {"tree": "p = d + '/links/dangling'; os.unlink(p); os.symlink('else', p)"}, "links/dangling: target image"),
+     {"tree": [["unlink", "links/dangling"], ["symlink", "links/dangling", "else"]]}, "links/dangling: target image"),
     ("a pipe is not counted", "v1.40-plain", {"err": ""}, "export: 0 special files counted, not 1"),
-    ("a pipe is copied", "v1.40-plain", {"tree": "os.mkfifo(d + '/special-fifo')"},
+    ("a pipe is copied", "v1.40-plain", {"tree": [["mkfifo", "special-fifo"]]},
      "expectation: v1.40-plain: export: did not occur, so correct or remove its line in expected.tsv: missing special-fifo"),
-    ("a refused image", "future-major", {"tree": "os.mkdir(d); open(d + '/x', 'w').close()"}, "refusal: export wrote files"),
+    ("a refused image", "future-major", {"tree": [["mkdir", ""], ["write", "x", ""]]}, "refusal: export wrote files"),
     ("a damaged image: success", "damaged-dirent", {"code": 0}, "export: exit 0 instead of 6"),
     ("a damaged image: silence", "damaged-dirent", {"err": ""}, "export: the damaged /mixed/ghost is not named"),
-    ("an unclean image: content", "unclean", {"tree": "[open(os.path.join(d, 'd1', n), 'a').write('x') for n in "
-                                                    "os.listdir(d + '/d1')]"}, "sha256 image"),
+    ("an unclean image: content", "unclean", {"tree": [["append to all", "d1", "x"]]}, "sha256 image"),
     ("a write to the image", "v1.40-plain", {"write": 1}, "image changed: v1.40-plain: export: v1.40-plain.img"),
     ("planned damage: success", "wrong-entries", {"code": 0}, "export: exit 0 instead of 6"),
-    ("planned damage: a damaged file is there", "cut-off", {"tree": "open(d + '/cut/inserted.bin', 'w').close()"},
+    ("planned damage: a damaged file is there", "cut-off", {"tree": [["write", "cut/inserted.bin", ""]]},
      "in expected.tsv: missing cut/inserted.bin"),
     ("planned damage: a wrong entry is followed", "wrong-entries",
-     {"tree": "open(d + '/names/to-folder/inside.txt', 'w').close()"}, "only in bcm: names/to-folder/inside.txt"),
+     {"tree": [["write", "names/to-folder/inside.txt", ""]]}, "only in bcm: names/to-folder/inside.txt"),
     ("planned damage: silence", "wrong-entries", {"err": "4 special files left out", "unlisted": "."}, "missing without a word: text/gone"),
-    ("a damaged node: a file of it is there", "damaged-inodes", {"tree": "open(d + '/many/d07/f03.txt', 'w').close()"},
+    ("a damaged node: a file of it is there", "damaged-inodes", {"tree": [["write", "many/d07/f03.txt", ""]]},
      "only in bcm: many/d07/f03.txt"),
     ("a damaged node: a file of it is not named", "damaged-inodes", {"err": "inodes; 4 special files left out", "unlisted": "."},
      "missing without a word: many/d06/f48.txt"),
@@ -215,26 +214,26 @@ EXPORT_LIES = [
     ("the number of links", "symlinks", {"unsaid": "links copied"}, "export: links copied: 0 in the last words"),
     ("a note about a good file", "v1.40-plain", {"more": "bcm: note: /modes/readonly: x\n"}, "export: a note about a good file"),
     ("a damaged node: a good file is missing", "damaged-inodes",
-     {"tree": "p = d + '/many/d05'; t = os.stat(p).st_mtime_ns; os.unlink(p + '/f00.txt'); os.utime(p, ns=(t, t))"},
+     {"tree": [["unlink unseen", "many/d05/f00.txt"]]},
      "export: missing many/d05/f00.txt"),
 ]
 RESCUE_LIES = [
     ("a healthy image: exit code", "trust", {"code": 6}, "rescue: exit 6 instead of 0"),
-    ("a healthy image: a file is saved", "trust", {"tree": "open(d + '/x.incomplete', 'w').write('x')"},
+    ("a healthy image: a file is saved", "trust", {"tree": [["write", "x.incomplete", "x"]]},
      "rescue: x.incomplete: other data"),
     ("success", "cut-off", {"code": 0}, "rescue: exit 0 instead of 6"),
-    ("one is not saved", "wrong-entries", {"tree": "os.unlink(d + '/links/a/lost.incomplete')"},
+    ("one is not saved", "wrong-entries", {"tree": [["unlink", "links/a/lost.incomplete"]]},
      "in expected.tsv: links/a/lost.incomplete: the data of links/a/lost"),
-    ("other data", "cut-off-clean", {"tree": "open(d + '/cut/inserted.bin.incomplete', 'a').write('x')"},
+    ("other data", "cut-off-clean", {"tree": [["append", "cut/inserted.bin.incomplete", "x"]]},
      "rescue: cut/inserted.bin.incomplete: other data"),
-    ("the name of a good file", "cut-off", {"tree": "os.rename(d + '/cut/inserted.bin.incomplete', d + '/cut/inserted.bin')"},
+    ("the name of a good file", "cut-off", {"tree": [["rename", "cut/inserted.bin.incomplete", "inserted.bin"]]},
      "rescue: cut/inserted.bin: the data of cut/inserted.bin"),
     ("silence", "cut-off", {"err": "", "unlisted": "."}, "saved without a word: cut/inserted.bin.incomplete"),
-    ("an empty folder", "cut-off", {"tree": "os.mkdir(d + '/names')"}, "rescue: an empty folder: names"),
-    ("a file of a damaged node is not saved", "damaged-inodes", {"tree": "os.unlink(d + '/many/d07/f03.unverified.txt')"},
+    ("an empty folder", "cut-off", {"tree": [["mkdir", "names"]]}, "rescue: an empty folder: names"),
+    ("a file of a damaged node is not saved", "damaged-inodes", {"tree": [["unlink", "many/d07/f03.unverified.txt"]]},
      "rescue: not saved: many/d07/f03.txt"),
     ("a file of a damaged node has another's data", "damaged-inodes",
-     {"tree": "p = d + '/many/d07/f0%d.unverified.txt'; os.replace(p % 3, p % 4)"},
+     {"tree": [["rename", "many/d07/f03.unverified.txt", "f04.unverified.txt"]]},
      "rescue: many/d07/f04.unverified.txt: the data of many/d07/f03.txt"),
     ("a folder of a damaged node is not named", "damaged-inodes", {"unsaid": "/many/d08: ", "unlisted": "/many/d08: "},
      "rescue: does not name as folder not verified: many/d08"),
@@ -544,10 +543,8 @@ class Test(unittest.TestCase):
 
     def test_a_mac(self):
         """What a Mac's volume does not take (expected.tsv), on a stand-in that leaves it out."""
-        left_out = {"command": "export", "code": 7, "tree":
-                    "b = os.fsencode(d) + b'/n/'; t = os.stat(b).st_mtime_ns; "
-                    "[os.unlink(b + n) for n in (b'bad-utf8-\\xff\\xfe', b'trunc-\\xe2\\x82', b'Readme')]; "
-                    "os.utime(b, ns=(t, t))",
+        left_out = {"command": "export", "code": 7, "tree": [
+                        ["unlink unseen", "n/" + name] for name in (r"bad-utf8-\xff\xfe", r"trunc-\xe2\x82", "Readme")],
                     "err": "left out: /n/bad-utf8-\\xff\\xfe /n/trunc-\\xe2\\x82 /n/Readme\n  20 files copied\n"}
         row = ("--row", "names", "--export")
         volume = [key[2] for key in check.read_expected(os.path.join(HERE, "expected.tsv"), "macos") if key[0] == "*"]
