@@ -7,11 +7,12 @@
 
 use bcachefs_kernel::format::{Btree, CsumType, JsetEntryType, Sb, SbFieldExt};
 use bcachefs_kernel::fs::{Fs, FsFlag};
+use bcachefs_kernel::init::dev::SbHandle;
 use bcachefs_kernel::journal::read::entry_type;
 use bcachefs_kernel::journal::seq_blacklist_format::SbFieldJournalSeqBlacklist;
 use bcachefs_kernel::opts::OptsGiven;
 use bcachefs_kernel::os::rcu;
-use bcachefs_kernel::sb::io::{SbHandle, read_super_silent};
+use bcachefs_kernel::sb::io::read_super_silent;
 use bcachefs_kernel::sb::members::sb_member;
 use bcachefs_kernel::sb::members_format::MemberErrorType;
 use std::cell::Cell;
