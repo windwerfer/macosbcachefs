@@ -3,29 +3,28 @@
 Current state only, at most 60 lines. History is in the [devlog](docs/agents/devlog.md).
 
 ## State
-- Goal 0 is finished. Goal 1: the macOS layer (`patches/`, 14) runs on real Macs and is reviewed; the points are fixed.
-- Goal 2: the reader `bcm` is on `main`: show-super, list, cat, export to a Mac's disk, damage checks. It is reviewed and the
-  points are fixed; it passed its tests and 22 real images on Linux, macOS 15 Intel and macOS 26 Apple Silicon
-  ([works](docs/works.md)). Open gates: see [ROADMAP](ROADMAP.md).
-- `damaged-images` (here) and `trust-rows` (in a worktree of `bcachefs-test-images`, not pushed): five more images, with the
-  damage that `trust.rs` looks for. All passed with the reader from before its review; with the present one they still
-  have to run: `scripts/images/bundle.sh small --export`, then each check switched off once.
-- `check-tidy` (on top of `damaged-images`): the points of SonarCloud's first scan of `main`, all in the scripts that check the
-  images; `scripts/images/test-check.sh` has still to pass on its last commit, "WIP".
-- `main` was pushed at b20c1fa: `quality.yml` run 51735336155 passed; of `ci.yml` run 51735336081 the Linux jobs passed, the four
-  Macs were still running. SonarCloud's gate is red until `check-tidy` is in (ten points in test scripts, coverage 79.2 %).
+- `main` on GitHub is b20c1fa: goals 0 and 1, and the reader `bcm` of goal 2. `ci.yml` run 51735336081 passed on four kinds of Mac,
+  `quality.yml` too; SonarCloud's gate is red for points in test scripts, which `hostile-images` settles.
+- `goal2` (2d6b72c, ahead of `main`): the RCU's own tests in the Mac's build, a guard for that, `test-macos.sh --stress`, all test
+  images for `main`. Compiled for both Macs, not run on one.
+- `hostile-images` (a5e1b63, holds `damaged-images`, and `goal2` but for its last commit): the images with chosen damage (27 rows
+  passed), `check.sh --hostile` for random damage, the points of SonarCloud. Needs the generator's commit on GitHub.
+- `nfs-trial` (db0147e, on `goal2`): the first experiment of goal 3, `bcm mount` over NFS. Never compiled.
+- `rcu-both`, not for `main`: the stress test on one Apple Silicon Mac, first without a fence. It is pushed as `stress/rcu-both`; the
+  runs before it found no free computer.
 - What a worker compiles runs on the cloud computer: push its branch as `cloud/NAME` (a `test/` branch first), give the job.
 
 ## Exact next step
-1. Read `ci.yml` run 51735336081 and record it in works.md.
-2. Read the two local runs: `/var/tmp/macbcachefs/tmp/trust-bundle.log` with `/var/tmp/macbcachefs/mutants/*.log` (each check
-   switched off once: all six have to turn red), and `test-check.sh` on `check-tidy`; if none is there, run them again.
-3. Merge `check-tidy` into `damaged-images`. The generator's commit goes to GitHub (ask the owner), then the pin in
-   `TEST_IMAGES`, in the same push as the merge into `main`. Then look at SonarCloud again.
-4. The open gates of goal 2: choose the profile, images with flipped bits, a release build.
-5. The RCU stress test on Apple Silicon (G19).
+1. Read the cloud's reports: job 15 (random damage in bulk at aee9a11; four failures in the row `unclean` so far: check first
+   whether the state read there is a newer one than the recorded truth, with right contents), then job 16 (`nfs-trial` and
+   `hostile-images` compiled).
+2. Read the run of `stress/rcu-both` and close G19, or push it again if no computer was free.
+3. `goal2` as `test/goal2` on two Macs once, then `main`; look at the first run with all test images.
+4. The generator's commit to GitHub (ask the owner), the pin in `TEST_IMAGES`, then `hostile-images` into `main`.
+5. `nfs-trial`: fix what the compiler says, then once as `mount/nfs` on one Mac. After it the FSKit experiment.
 
 ## Open questions to the owner
 1. The program's name: `bcm`, as proposed?
 2. May the new damaged images go to the public `bcachefs-test-images`?
 3. Needed only for tests on the owner's own Macs: the exact macOS version, and access over SSH.
+4. May the mount trial use `sudo` on GitHub's Mac, to try the refusal of another user (G36 on `nfs-trial`)?
