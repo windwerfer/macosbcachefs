@@ -23,9 +23,9 @@ Assisted-by: Claude Opus 5.6 via Claude Code (implementation)
  fs/util/prompt.rs              |  1 +
  os/linux_user/shim/build.rs    | 10 ++++
  os/linux_user/workqueue.rs     |  1 +
- os/macos_user/mod.rs           | 92 ++++++++++++++++++++++++++++++++++
- os/macos_user/shim_bindings.rs | 73 +++++++++++++++++++++++++++
- 9 files changed, 188 insertions(+), 6 deletions(-)
+ os/macos_user/mod.rs           | 94 ++++++++++++++++++++++++++++++++++
+ os/macos_user/shim_bindings.rs | 73 ++++++++++++++++++++++++++
+ 9 files changed, 190 insertions(+), 6 deletions(-)
  create mode 100644 os/macos_user/mod.rs
  create mode 100644 os/macos_user/shim_bindings.rs
 
@@ -146,10 +146,10 @@ index 3e7367f3c24fcf7ace0962d20a3a67ef7e347560..7992945e8f54af6581ce3d19e4194bdd
  pub use queues::{delayed_work, work_struct};
 diff --git a/os/macos_user/mod.rs b/os/macos_user/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7b0c10dfdf612c6e20436f0f460d5e0bbf10f254
+index 0000000000000000000000000000000000000000..7ecc9c407e4a2b155a4a68812e83b49f4ffd185a
 --- /dev/null
 +++ b/os/macos_user/mod.rs
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,94 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +//! The OS port for userspace on macOS, read-only: linux_user's modules, and
@@ -242,6 +242,8 @@ index 0000000000000000000000000000000000000000..7b0c10dfdf612c6e20436f0f460d5e0b
 +// The struct, which InodeInfo lays out; userspace has no VFS for it
 +#[path = "../vfs_inode.rs"]
 +pub mod vfs_inode;
++#[cfg(test)]
++mod urcu_tests;
 diff --git a/os/macos_user/shim_bindings.rs b/os/macos_user/shim_bindings.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..6de8fb077d5eb6b47ea086ae2f5d69c81d465b91

@@ -102,6 +102,18 @@ if [[ "${1:-}" = --stress ]]; then
   echo "test-macos: ok: the RCU stress test of $(engine_git describe --always --dirty) on macOS $macos, $target"
   exit 0
 fi
+# Every test of the macOS layer has to be in what runs here: the RCU's were in Linux's test build alone for a while.
+harness=(--list)
+listed=$(run_tests "$ENGINE" --lib -p bcachefs-errno -p bcachefs-futex -p bcachefs-kernel) ||
+  die "FAILED: the engine's tests do not build"
+harness=(--test-threads=1)
+missing=
+while read -r name; do
+  grep -q "\(^\|::\)$name: test\$" <<< "$listed" || missing="$missing $name"
+done < <(awk '/cfg\(target_os = "linux"\)/ {linux = 1} /^ *#\[test\]/ {test = 1}
+  /^ *(fn|mod) / {if (test && !linux) {sub(/^ *fn /, ""); sub(/\(.*/, ""); print}; test = linux = 0}' \
+  "$ENGINE"/os/macos_user/*.rs)
+[[ -z "$missing" ]] || die "FAILED: tests in os/macos_user that a Mac does not build:$missing"
 failed=
 run_tests "$ENGINE" --lib -p bcachefs-errno -p bcachefs-futex -p bcachefs-kernel || failed="the engine's tests"
 run_tests "$ROOT/crates" --workspace --lib --test '*' || failed="${failed:+$failed and }the reader's tests"

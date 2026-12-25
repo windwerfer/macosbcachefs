@@ -61,6 +61,9 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
 
 ## Testing on Macs
 
+- **A test file can be missing from the Mac's build without a word:** `portable.rs` brings tests into Linux's build, and those of the RCU
+  were nowhere else. `scripts/test-macos.sh` now fails if a test in `os/macos_user/` is not in what it runs.
+- **A name that selects no test passes,** and `! COMMAND` is also true when the build fails: look for the line that proves it.
 - **The owner's Macs are Intel machines patched with OpenCore Legacy Patcher**, which can relax system
   security. A mount that works there may be refused on a normal Mac.
 - **macOS 26 is the last version for Intel.** Most users will have Apple Silicon, which we can only test in
