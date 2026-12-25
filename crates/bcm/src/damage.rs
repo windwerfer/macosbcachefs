@@ -292,10 +292,11 @@ impl Watch {
         self.superblocks.unchecked
     }
 
-    /// What is wrong with the superblocks alone, for a filesystem that was not started.
-    pub fn superblock_damage(&self) -> Option<Damage> {
+    /// What is wrong with the superblocks alone, for a filesystem that was not started,
+    /// of which so many of so many @devices were @given.
+    pub fn superblock_damage(&self, (given, devices): (usize, usize)) -> Option<Damage> {
         self.superblocks.differ.then(|| Damage {
-            cause: Cause::Damaged { marked: false },
+            cause: cause(given, devices, false, true),
             found: Found {
                 superblock: true,
                 ..Found::default()
@@ -785,12 +786,12 @@ mod tests {
     #[test]
     fn copies_of_a_superblock_that_differ_are_damage() {
         let mut w = watch();
-        assert_eq!(w.superblock_damage(), None);
+        assert_eq!(w.superblock_damage((1, 1)), None);
         w.superblocks.unchecked = true;
         assert!(w.unchecked_superblock());
-        assert_eq!(w.superblock_damage(), None);
+        assert_eq!(w.superblock_damage((1, 1)), None);
         w.superblocks.differ = true;
-        let damage = w.superblock_damage().unwrap();
+        let damage = w.superblock_damage((1, 1)).unwrap();
         assert_eq!(damage.state(), State::Damaged);
         assert!(damage.hides_names().is_some());
         let said = damage.to_string();
@@ -799,6 +800,11 @@ mod tests {
             said.ends_with(" (Damaged: the superblock: its copies differ)"),
             "{said}"
         );
+
+        let said = w.superblock_damage((1, 2)).unwrap().to_string();
+        assert!(said.starts_with("a device of this filesystem is missing (1 of 2 found): "));
+        assert!(said.contains("Give all its image files together"), "{said}");
+        assert!(said.ends_with("its copies differ)"), "{said}");
     }
 
     #[test]

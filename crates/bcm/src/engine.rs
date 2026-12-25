@@ -206,7 +206,7 @@ impl Image {
 
     /// What the superblocks show alone, which is all that open_super() reads.
     pub fn superblock_damage(&self) -> Option<Damage> {
-        self.watch.superblock_damage()
+        self.watch.superblock_damage(devices_given(&self.fs))
     }
 
     /// What to say of the image though nothing of it is known to be lost.
