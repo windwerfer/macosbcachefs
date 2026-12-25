@@ -49,6 +49,22 @@ SYSTEM = "macos" if sys.platform == "darwin" else "linux"  # the WHEN of expecte
 COMPOSED, DECOMPOSED = "\u00e9".encode(), "e\u0301".encode()  # two spellings of one letter
 SPECIAL = "pcbs"  # the kinds an export leaves out, and counts
 NOT_READ = re.compile(rb"^bcm: not read: /(.*?): ", re.M)
+# a line of an export that names something: on stderr, or without "bcm: " in the list of what is not there
+NAMED = re.compile(rb"^(?:bcm: )?(not read|not verified|not written|left out|too large|not supported|note): /(.*?): (.*)$", re.M)
+FOLDER_ONLY = b"the mode and the time of this folder may be wrong"  # said of a folder that is made with all in it
+MAX_NAMED = 100  # lines of a kind on stderr (crates/bcm/src/report.rs); the list has them all
+# The numbers in the last words of an export (crates/bcm/src/ending.rs), each left out if it is 0
+COUNTS = {
+    "files copied": rb"(\d+) files? copied",
+    "links copied": rb"(\d+) links? copied",
+    "damaged files skipped": rb"(\d+) damaged files? skipped",
+    "damaged files saved": rb"(\d+) damaged files? saved as NAME\.incomplete",
+    "unverified files skipped": rb"(\d+) files? skipped that cannot be verified",
+    "unverified files saved": rb"(\d+) files? saved with \.unverified in",
+    "folders that may hold more": rb"(\d+) folders? that may hold more",
+    "folders not verified": rb"(\d+) folders? whose mode and time cannot be verified",
+    "good files left out": rb"(\d+) good files? left out",
+}
 DELETED = re.compile(rb"^(\d+ (?:\S+,)?deleted \d+ \d+) .*$", re.M)  # its path is only a remark
 SPECIAL_COUNT = re.compile(rb"\b(\d+) special files? ")
 
@@ -251,11 +267,12 @@ def read_expected(path, system):
         for line in f:
             if line.startswith("#"):
                 continue
-            when, several, command, difference, reason = line.rstrip("\n").split("\t")
+            when, several, commands, difference, reason = line.rstrip("\n").split("\t")
             if when not in ("any", "macos") or not reason:
                 raise ValueError("%s: not a line of it: %r" % (path, line))
             if when in ("any", system):
-                out.update({(row, command, difference): reason for row in several.split(",")})
+                out.update({(row, command, difference): reason for row in several.split(",")
+                            for command in commands.split(",")})
     return out
 
 
@@ -367,6 +384,11 @@ def names(text, path):
     return b"/" + path in plain
 
 
+def named(text):
+    """{(what is said, path)} of the lines of an export's @text that name something."""
+    return {("folder not verified" if FOLDER_ONLY in why else what.decode(), path) for what, path, why in NAMED.findall(text)}
+
+
 def below(path, top):
     return path.startswith(top + b"/")
 
@@ -431,6 +453,7 @@ class Row:
         self.exports = export
         self.hashes = [image["sha256"] for image in self.entry["images"]]
         self.in_node = self.same_node()
+        self.exported = None  # what an export gave: the numbers of files and links, and of folders that may lack something
         self.listing = None  # what `list -R` gave, for the parts after it
 
     def same_node(self):
@@ -656,7 +679,7 @@ class Row:
         else:
             truth, got = self.readable(got)
             truth = {p: dict(e, mtime=self.listing[p]["mtime"]) if p in self.listing else e for p, e in truth.items()}
-        for path in [p for p in self.in_node if truth[p]["kind"] != "d"]:  # left out, as nobody can verify them
+        for path in sorted(p for p in self.in_node if truth[p]["kind"] != "d"):  # left out, as nobody can verify them
             del truth[path]
             if not names(a.err + lists, path):
                 self.differs("export", "missing without a word: " + esc(path))
@@ -673,7 +696,53 @@ class Row:
         counted = sum(int(n) for n in SPECIAL_COUNT.findall(a.err))
         if counted != special:
             self.differs("export", "%d special files counted, not %d" % (counted, special))
+        kinds = collections.Counter(e["kind"] for e in got.values())
+        counts = {"files copied": kinds["f"], "links copied": kinds["l"]}
+        if self.name in RESCUED:
+            says = self.named("export", a.err, lists)
+            folders = sum(what == "not read" and got.get(p, {}).get("kind") == "d" for what, p in says)
+            self.exported = kinds["f"] + kinds["l"], folders
+            counts.update(self.lost(says, folders, []))
+        elif "unclean" not in self.flags and any(what == "note" for what, _ in named(a.err)):
+            self.differs("export", "a note about a good file", ": " + tail(a.err))
+        self.counted("export", a.err, counts)
         self.said("export", a.err + lists)
+
+    def named(self, command, err, lists):
+        """What an export of one of RESCUED names, on stderr and in its list: the same in both, and exactly what is
+        expected. In a damaged node that is all in it, the folders with the remark on their mode and time."""
+        said, in_list = named(err), named(lists)
+        both = said | in_list
+        many = {what for what, n in collections.Counter(what for what, _ in both).items() if n > MAX_NAMED}
+        silent = {(what, p) for what, p in both - said if what not in many}
+        for where, lacking in (("on stderr", silent), ("in the list", both - in_list if self.damaged else ())):
+            for what, path in sorted(lacking):
+                self.differs(command, "%s: %s: not %s" % (what, esc(path), where))
+        want = {("folder not verified" if self.truth[p]["kind"] == "d" else "not verified", p) for p in self.in_node}
+        if command == "export":
+            want |= {("not supported", p) for p, e in self.truth.items() if e["kind"] in SPECIAL}
+        for what, path in sorted(want - both):
+            self.differs(command, "does not name as %s: %s" % (what, esc(path)))
+        for what, path in sorted(both - want):
+            self.differs(command, "%s: %s" % (what, path.decode("utf-8", "replace")))
+        return both
+
+    @staticmethod
+    def lost(says, folders, saved):
+        """The numbers that go with what an export @says, @folders of which may hold more, and the names it @saved."""
+        kinds = collections.Counter(what for what, _ in says)
+        incomplete = sum(p.endswith(b".incomplete") for p in saved)
+        unchecked = len(saved) - incomplete
+        return {"damaged files skipped": kinds["not read"] - folders - incomplete, "damaged files saved": incomplete,
+                "unverified files skipped": kinds["not verified"] - unchecked, "unverified files saved": unchecked,
+                "folders that may hold more": folders, "folders not verified": kinds["folder not verified"]}
+
+    def counted(self, command, err, counts):
+        """That the last words give these @counts."""
+        for what, n in counts.items():
+            said = sum(int(k) for k in re.findall(COUNTS[what], err))
+            if said != n:
+                self.differs(command, "%s: %d in the last words, not %d" % (what, said, n))
 
     def rescue(self):
         """What export --rescue saved into an empty folder: only what is not known to be good, each file under a name
@@ -703,6 +772,11 @@ class Row:
         for path in sorted(p for p, e in got.items() if e["kind"] == "d" and not any(below(q, p) for q in saved)):
             self.differs("rescue", "an empty folder: " + esc(path))
         self.said("rescue", a.err + lists)
+        says = self.named("rescue", a.err, lists)
+        if self.exported:
+            good, folders = self.exported
+            self.counted("rescue", a.err, dict(self.lost(says, folders, list(saved)), **{
+                "files copied": 0, "links copied": 0, "good files left out": good}))
 
     def locked(self):
         """Without the passphrase, or with a wrong one, nothing opens; no message holds the right one."""

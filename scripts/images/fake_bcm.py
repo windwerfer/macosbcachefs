@@ -25,8 +25,9 @@ def unescape(text):
 
 
 def export(entries, out):
-    """The @entries made in @out; a pipe is only counted."""
-    pipes, dirs = 0, []
+    """The @entries made in @out; a pipe is only named and counted."""
+    pipes, dirs = [], []
+    files, links = (sum(e["kind"] == kind for e in entries) for kind in "fl")
     for e in [{"path": "", "kind": "d", "perm": 0o755, "mtime": "1.0"}] + entries:
         path = os.path.join(os.fsencode(out), unescape(e["path"]))
         if e["kind"] == "d":
@@ -37,13 +38,35 @@ def export(entries, out):
         elif e["kind"] == "l":
             os.symlink(unescape(e["target"]), path)
         else:
-            pipes += 1
+            pipes.append(e["path"])
             continue
         if e["kind"] != "d":
             stamp(path, e)
     for path, e in reversed(dirs):
         stamp(path, e)
-    return "%d special file%s left out\n" % (pipes, "" if pipes == 1 else "s") if pipes else ""
+    said = "".join("bcm: not supported: /%s: a special file\n" % p for p in pipes)
+    for n, what in ((files, "file%s copied"), (links, "link%s copied"), (len(pipes), "special file%s left out")):
+        said += "  %d %s\n" % (n, what % ("" if n == 1 else "s")) if n else ""
+    return said
+
+
+def write_list(out, text):
+    """The list of what is not there: all @text names, without `bcm: `."""
+    lines = [line[5:] for line in text.splitlines(True) if re.match("bcm: not (read|verified|supported): /", line)]
+    if any(not line.startswith("not supported") for line in lines):
+        with open(os.path.join(out, "bcm-skipped.txt"), "w", encoding="utf-8") as f:
+            f.writelines(lines)
+
+
+def in_short(text):
+    """@text with no more than 100 lines about files of one kind."""
+    seen, out = {}, []
+    for line in text.splitlines(True):
+        what = "folder" if "of this folder" in line else line[:12]
+        seen[what] = seen.get(what, 0) + (line[:9] == "bcm: not ")
+        if seen[what] <= 100:
+            out.append(line)
+    return "".join(out)
 
 
 def stamp(path, e):
@@ -73,9 +96,13 @@ def answer(command, args, secret):
     if command == "subvolumes":
         return code, row["subvolumes"].encode(), says
     if command == "export":
-        return code, b"", says + row["says_export"] + export(row["export"] or row["entries"], args[0])
+        text = says + row["says_export"] + export(row["export"] or row["entries"], args[0])
+        write_list(args[0], text)
+        return code, b"", in_short(text)
     if command == "rescue":
-        return code, b"", row["saved"] + export(row["rescue"], args[0])
+        export(row["rescue"], args[0])
+        write_list(args[0], row["saved"])
+        return code, b"", in_short(row["saved"])
     if args[0] in row["cats"]:
         code, sha = row["cats"][args[0]]
         if not sha:
@@ -92,6 +119,13 @@ def answer(command, args, secret):
     return 5, b"", "not found"
 
 
+def cut(pattern, text):
+    """@text without its lines that hold @pattern; of one that begins with `;` only the match goes."""
+    if pattern and pattern.startswith(";"):
+        return re.sub(pattern, "", text)
+    return "".join(line for line in text.splitlines(True) if not pattern or not re.search(pattern, line))
+
+
 def main():
     command, args = sys.argv[1], [a for a in sys.argv[2:] if a not in ("-R", "--rescue")]
     if "--rescue" in sys.argv:
@@ -105,6 +139,13 @@ def main():
         if "out" in lie:
             out = re.sub(lie["out"][0].encode(), lie["out"][1].encode(), out, count=1, flags=re.S | re.M)
         err = lie.get("err", err)
+        err = cut(lie.get("unsaid"), err) + lie.get("more", "")
+        if "unlisted" in lie:
+            path = os.path.join(last, "bcm-skipped.txt")
+            with open(path, encoding="utf-8") as f:
+                text = cut(lie["unlisted"], f.read())
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
         if "tree" in lie:  # Python, with the export's folder as d
             exec(lie["tree"], {"os": os, "d": last})
         if "write" in lie:

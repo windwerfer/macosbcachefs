@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -36,6 +37,11 @@ SUBVOLUMES = {
     "trust": "1 - 0 0 /\n2 - 0 1 /vols/a\n3 - 0 2 /vols/a/in-renamed\n4 ro,snapshot 2 1 /snaps/of-a\n"
              "5 - 0 1 /vols/renamed\n6 deleted 0 0 (a remark)\n7 snapshot 0 1 /snaps/of-gone\n"
              "8 ro,snapshot,deleted 6 0 (a remark)\n"}
+LAST_WORDS = {
+    "parts": "damaged file* saved as NAME.incomplete", "skipped": "damaged file* skipped",
+    "unsure_parts": "file* saved with .unverified in the name", "unsure": "file* skipped that cannot be verified",
+    "doubted": "folder* that may hold more files than were found",
+    "folders": "folder* whose mode and time cannot be verified", "left_out": "good file* left out: --rescue --all"}
 # The row trust with its damage, as a right answer has it. What `list` refuses, and what `cat` is asked there:
 REFUSED = ["names/to-file", "names/to-folder", "names/to-subvolume", "kinds/file-as-folder", "kinds/file-as-link",
            "kinds/folder-as-file", "kinds/link-as-file", "links/a/lost", "text/gone", "text/longer"]
@@ -46,7 +52,8 @@ CUT = ["cut/truncated.bin", "cut/inserted.bin", "cut/collapsed.bin"]
 SAVED = [("names/to-file.incomplete", "names/good.txt"), ("kinds/file-as-folder.incomplete", "kinds/file-as-folder"),
          ("kinds/file-as-link.incomplete", "kinds/file-as-link"), ("links/a/lost.incomplete", "links/a/lost"),
          ("kinds/folder-as-file/inside.unverified.txt", "kinds/folder-as-file/inside.txt")]
-NODE = ["many/d06/f48.txt", "many/d06/f49.txt", "many/d07"] + ["many/d07/f%02d.txt" % i for i in range(50)]
+NODE = ["many/d06/f48.txt", "many/d06/f49.txt"] + [
+    p for d in ("07", "08", "09") for p in ["many/d" + d] + ["many/d%s/f%02d.txt" % (d, i) for i in range(50)]]
 
 # (what is tried, row, the lie, the failure it must give). Together they try each comparison of check.py.
 LIES = [
@@ -176,11 +183,37 @@ EXPORT_LIES = [
      "in expected.tsv: missing cut/inserted.bin"),
     ("planned damage: a wrong entry is followed", "wrong-entries",
      {"tree": "open(d + '/names/to-folder/inside.txt', 'w').close()"}, "only in bcm: names/to-folder/inside.txt"),
-    ("planned damage: silence", "wrong-entries", {"err": "4 special files left out"}, "missing without a word: text/gone"),
+    ("planned damage: silence", "wrong-entries", {"err": "4 special files left out", "unlisted": "."}, "missing without a word: text/gone"),
     ("a damaged node: a file of it is there", "damaged-inodes", {"tree": "open(d + '/many/d07/f03.txt', 'w').close()"},
      "only in bcm: many/d07/f03.txt"),
-    ("a damaged node: a file of it is not named", "damaged-inodes", {"err": "inodes; 4 special files left out"},
+    ("a damaged node: a file of it is not named", "damaged-inodes", {"err": "inodes; 4 special files left out", "unlisted": "."},
      "missing without a word: many/d06/f48.txt"),
+    ("a damaged node: a folder is not named", "damaged-inodes", {"unsaid": "/many/d08: ", "unlisted": "/many/d08: "},
+     "export: does not name as folder not verified: many/d08"),
+    ("a damaged node: a folder is not in the list", "damaged-inodes", {"unlisted": "/many/d08: "},
+     "export: folder not verified: many/d08: not in the list"),
+    ("a damaged node: a folder is not on stderr", "damaged-inodes", {"unsaid": "/many/d08: "},
+     "export: folder not verified: many/d08: not on stderr"),
+    ("a damaged node: the remark on a folder is missing", "damaged-inodes",
+     {"unsaid": "; the mode[^\n]*", "unlisted": "; the mode[^\n]*"}, "does not name as folder not verified: many/d07"),
+    ("a damaged node: a good folder is named", "damaged-inodes",
+     {"more": "bcm: not verified: /many/d05: x; the mode and the time of this folder may be wrong\n"},
+     "wrong answer: damaged-inodes: export: folder not verified: many/d05"),
+    ("a damaged node: the number of folders", "damaged-inodes", {"unsaid": "3 folders whose"},
+     "export: folders not verified: 0 in the last words, not 3"),
+    ("a damaged node: a file is not in the list", "damaged-inodes", {"unlisted": "/many/d09/f49.txt: "},
+     "export: does not name as not verified: many/d09/f49.txt"),
+    ("planned damage: another verdict", "wrong-entries",
+     {"unsaid": "not read: /links/a/lost: ", "more": "bcm: not verified: /links/a/lost: x\n"},
+     "wrong answer: wrong-entries: export: not verified: links/a/lost"),
+    ("planned damage: the number of files", "cut-off", {"unsaid": "3 damaged files"},
+     "export: damaged files skipped: 0 in the last words, not 3"),
+    ("a healthy image: a file is named", "trust", {"more": "bcm: not read: /names/good.txt: x\n"},
+     "wrong answer: trust: export: not read: names/good.txt"),
+    ("a special file is not named", "trust", {"unsaid": "/nodes/char: "}, "does not name as not supported: nodes/char"),
+    ("the number of files", "v1.40-plain", {"unsaid": "files copied"}, "export: files copied: 0 in the last words"),
+    ("the number of links", "symlinks", {"unsaid": "links copied"}, "export: links copied: 0 in the last words"),
+    ("a note about a good file", "v1.40-plain", {"more": "bcm: note: /modes/readonly: x\n"}, "export: a note about a good file"),
     ("a damaged node: a good file is missing", "damaged-inodes",
      {"tree": "p = d + '/many/d05'; t = os.stat(p).st_mtime_ns; os.unlink(p + '/f00.txt'); os.utime(p, ns=(t, t))"},
      "export: missing many/d05/f00.txt"),
@@ -196,13 +229,21 @@ RESCUE_LIES = [
      "rescue: cut/inserted.bin.incomplete: other data"),
     ("the name of a good file", "cut-off", {"tree": "os.rename(d + '/cut/inserted.bin.incomplete', d + '/cut/inserted.bin')"},
      "rescue: cut/inserted.bin: the data of cut/inserted.bin"),
-    ("silence", "cut-off", {"err": ""}, "saved without a word: cut/inserted.bin.incomplete"),
+    ("silence", "cut-off", {"err": "", "unlisted": "."}, "saved without a word: cut/inserted.bin.incomplete"),
     ("an empty folder", "cut-off", {"tree": "os.mkdir(d + '/names')"}, "rescue: an empty folder: names"),
     ("a file of a damaged node is not saved", "damaged-inodes", {"tree": "os.unlink(d + '/many/d07/f03.unverified.txt')"},
      "rescue: not saved: many/d07/f03.txt"),
     ("a file of a damaged node has another's data", "damaged-inodes",
      {"tree": "p = d + '/many/d07/f0%d.unverified.txt'; os.replace(p % 3, p % 4)"},
      "rescue: many/d07/f04.unverified.txt: the data of many/d07/f03.txt"),
+    ("a folder of a damaged node is not named", "damaged-inodes", {"unsaid": "/many/d08: ", "unlisted": "/many/d08: "},
+     "rescue: does not name as folder not verified: many/d08"),
+    ("one is not in the list", "cut-off", {"unlisted": "/cut/inserted.bin: "},
+     "rescue: not read: cut/inserted.bin: not in the list"),
+    ("the number of what is saved", "cut-off", {"unsaid": "3 damaged files"},
+     "rescue: damaged files saved: 0 in the last words, not 3"),
+    ("the number of what is left out", "trust", {"unsaid": "good files left out"},
+     "rescue: good files left out: 0 in the last words"),
     ("a write to the image", "trust", {"write": 1}, "image changed: trust: export: trust.img"),
 ]
 
@@ -320,7 +361,8 @@ class Test(unittest.TestCase):
             "refusal": refusal and [refusal[0], refusal[1].decode()],
             "casefold": name == "casefold",
             "subvolumes": SUBVOLUMES.get(name, "1 - 0 0 /\n"),
-            "cats": {}, "export": None, "rescue": [], "says_export": "", "saved": "",
+            "cats": {}, "export": None, "rescue": [], "says_export": "",
+            "saved": "  %d good files left out\n" % sum(e["kind"] in "fl" for e in entries),
             "listing": "".join("%s %04o %d %s %s%s\n" % (e["kind"], e["perm"], e["size"], e["mtime"], e["path"],
                                                          " -> " + e["target"] if e["kind"] == "l" else "") for e in entries),
         }, **planned)))
@@ -335,30 +377,46 @@ class Test(unittest.TestCase):
             heads = sorted({n[:i] for n, _ in names for i, c in enumerate(n) if c == "/"})
             return [dict(LOST, path=h) for h in heads] + [dict(by[of], path=n) for n, of in names]
 
-        def lines(names, why):
-            return "".join("bcm: %s: /%s: %s\n" % (why, n, "damaged") for n in names)
+        def lines(names, what, why="damaged", part=None):
+            return "".join("bcm: %s: /%s: %s%s\n" % (what, n, why, "; the rest is in " + os.path.basename(part[n])
+                                                     if part and n in part else "") for n in names)
+
+        def last(**counts):
+            """The last words, in the order of ending.rs."""
+            return "".join("  %d %s\n" % (counts[k], text.replace("*", "" if counts[k] == 1 else "s"))
+                           for k, text in LAST_WORDS.items() if counts.get(k))
+
+        def good(left):
+            return sum(e["kind"] in "fl" for e in left)
 
         if name == "wrong-entries":
-            gone = REFUSED + ["kinds/folder-as-file/inside.txt", "links/b/lost"]
-            left = [e for e in entries if e["path"] not in gone]
+            inside = ["kinds/folder-as-file/inside.txt"]
+            left = [e for e in entries if e["path"] not in REFUSED + inside + ["links/b/lost"]]
             folders = [dict(LOST, path=p) for p in ("names/to-folder", "names/to-subvolume", "kinds/folder-as-file")]
-            says = lines(REFUSED, "not read")
-            return {"entries": left, "says": says, "export": left + folders, "rescue": saved(SAVED),
-                    "says_export": lines(["kinds/folder-as-file/inside.txt"], "not verified"),
-                    "saved": says + "".join("the rest is in %s\n" % os.path.basename(n) for n, _ in SAVED),
+            part = {re.sub(r"\.(incomplete|unverified)", "", n): n for n, _ in SAVED}
+            return {"entries": left, "says": lines(REFUSED, "not read"), "export": left + folders, "rescue": saved(SAVED),
+                    "says_export": lines(inside, "not verified") + last(skipped=7, doubted=3, unsure=1),
+                    "saved": lines(REFUSED, "not read", part=part) + lines(inside, "not verified", part=part) +
+                    last(parts=4, skipped=3, unsure_parts=1, doubted=3, left_out=good(left)),
                     "cats": dict({p: [6, None] for p in REFUSED_CATS}, **{"links/b/lost": [5, None]})}
         if name == "damaged-inodes":
             by["many/d07"]["perm"] = 0o754
             files = [p for p in NODE if by[p]["kind"] == "f"]
-            names = [(p.replace(".txt", ".unverified.txt"), p) for p in files]
-            says = lines(files, "not verified") + "btrees: inodes\n"
-            return {"says": "btrees: inodes\n", "says_export": lines(files, "not verified"),
-                    "export": [e for e in entries if e["path"] not in files], "rescue": saved(names),
-                    "saved": says + "".join("the rest is in %s\n" % os.path.basename(n) for n, _ in names),
+            left = [e for e in entries if e["path"] not in files]
+            part = {p: p.replace(".txt", ".unverified.txt") for p in files}
+            folders = lines([p for p in NODE if p not in files], "not verified",
+                            "damaged (inodes); the mode and the time of this folder may be wrong")
+            inodes = "btrees: inodes\n"
+            return {"says": inodes, "export": left, "rescue": saved([(n, p) for p, n in part.items()]),
+                    "says_export": folders + lines(files, "not verified") + last(unsure=len(files), folders=3),
+                    "saved": inodes + folders + lines(files, "not verified", part=part) +
+                    last(unsure_parts=len(files), folders=3, left_out=good(left)),
                     "cats": {p: [6, by[p]["sha256"]] for p in files}}
         left = [e for e in entries if e["path"] not in CUT]
-        return {"entries": left, "says": lines(CUT, "not read"), "rescue": saved([(p + ".incomplete", p) for p in CUT]),
-                "saved": lines(CUT, "not read") + "".join("in %s.incomplete\n" % os.path.basename(p) for p in CUT),
+        part = {p: p + ".incomplete" for p in CUT}
+        return {"entries": left, "says": lines(CUT, "not read"), "rescue": saved([(n, p) for p, n in part.items()]),
+                "says_export": last(skipped=3),
+                "saved": lines(CUT, "not read", part=part) + last(parts=3, left_out=good(left)),
                 "cats": {p: [6, by[p]["sha256"]] for p in CUT}}
 
     def setUp(self):
@@ -490,7 +548,7 @@ class Test(unittest.TestCase):
                     "b = os.fsencode(d) + b'/n/'; t = os.stat(b).st_mtime_ns; "
                     "[os.unlink(b + n) for n in (b'bad-utf8-\\xff\\xfe', b'trunc-\\xe2\\x82', b'Readme')]; "
                     "os.utime(b, ns=(t, t))",
-                    "err": "left out: /n/bad-utf8-\\xff\\xfe /n/trunc-\\xe2\\x82 /n/Readme\n"}
+                    "err": "left out: /n/bad-utf8-\\xff\\xfe /n/trunc-\\xe2\\x82 /n/Readme\n  20 files copied\n"}
         row = ("--row", "names", "--export")
         volume = [key[2] for key in check.read_expected(os.path.join(HERE, "expected.tsv"), "macos") if key[0] == "*"]
         self.assertEqual(len(volume), 4)
@@ -504,7 +562,7 @@ class Test(unittest.TestCase):
                     self.assertIn("the volume exported to: " + line, out)
                 self.lie()
                 self.assert_fails("names: export: did not occur", self.check_quickly(*row))
-                self.lie(dict(left_out, err=""))
+                self.lie(dict(left_out, err="  20 files copied\n"))
                 self.assert_fails("missing without a word: n/Readme", self.check_quickly(*row))
             self.lie(left_out)
             for line in volume:  # each guess about the volume, when it is wrong

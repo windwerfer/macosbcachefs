@@ -41,3 +41,5 @@ One short entry per finished piece of work, append-only, oldest first.
 - 2026-12-25, goal 2: the points of a review of the reader fixed: the newest state of an inode after a snapshot, names given only
   to whole files, errors of the close, notes for a wrong count and a missing disk, escaped text on stderr, a limit of memory,
   advice to rescue before a repair ([choices](choices.md), [G21 to G25](../gaps.md)). Not compiled or run yet.
+- 2026-12-25, goal 2: the images with damage were made and `bcm` passed them; one of its checks could be switched off unnoticed, so
+  the image check now compares what an export names and counts, on stderr and in its list ([works](../works.md)).

@@ -3,6 +3,19 @@
 Only what ran, with command, machine and date.
 
 
+## Images with damage made for the reader's checks (2026-12-25)
+
+The Linux dev container, debug build, at 1610f2b, images made there by `bcachefs-test-images` at 65a0461:
+
+- **`scripts/images/bundle.sh small --export`**: exit 0, 27 rows, 509 runs of `bcm`, no failure at the first try;
+  `scripts/images/test-check.sh` passed, and the fixture's own tests, 13 and 8.
+- **Each check of `bcm` switched off, one at a time,** then `check.py check-bundle` on the five rows of `trust`: red without the
+  check of wrong entries, of the remembered name, of the kind, of changes cut off, and of a link's target.
+- **One stayed green:** a folder whose own inode is in the damaged node was not named, and no test noticed. The
+  comparison of what an export names was added for that ([test images](test-images.md)). With it that program is red on
+  `damaged-inodes` only, export and rescue, and the unchanged one is green on all 27 rows,
+  509 runs.
+
 ## The futex test that hung (2026-12-25)
 
 A cloud computer, Ubuntu 24.04, 4 processors, at 0590d63, `turns_lose_no_wake` alone, its old form and the present one:
@@ -46,8 +59,7 @@ A cloud computer, Ubuntu 24.04, 4 processors, Rust 1.100.0, debug build, at 5cfd
 - **Unit tests** at 61361a3: `bcm` 150, `read_only` 2, `bcm-core` 21 passed; at 9914a81 86.38 % of the lines of `crates/`
   covered by them. `cargo audit` and `cargo deny` pass.
 
-**Not proved** by this: damage made for the checks of `trust.rs`; any image on a Mac, which has run since
-([above](#real-images-on-macs-2026-12-25)).
+**Not proved** by this: damage made for the checks of `trust.rs`, and any image on a Mac; both have run since (above).
 
 ## The reader's tests and the RCU stress test on Linux (2026-12-24)
 
