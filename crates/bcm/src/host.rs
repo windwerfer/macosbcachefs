@@ -7,7 +7,8 @@ use crate::out::Out;
 use bcm_core::sparse::SparseFile;
 use rustix::fs::{
     AtFlags, Mode, OFlags, RenameFlags, Stat, Timespec, Timestamps, UTIME_OMIT, fchmod, fstat,
-    futimens, mkdirat, openat, renameat, renameat_with, statat, symlinkat, unlinkat, utimensat,
+    fsync, futimens, mkdirat, openat, renameat, renameat_with, statat, symlinkat, unlinkat,
+    utimensat,
 };
 use rustix::io::Errno;
 use std::fs::File;
@@ -41,6 +42,9 @@ fn single(name: &[u8]) -> io::Result<&[u8]> {
     }
 }
 
+/// What a file system answers to a call that it does not have.
+const CANNOT: [Errno; 4] = [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS];
+
 /// The calls that make something in the open directory @at: the system's, or a
 /// test's. None goes past a name that is there, or follows a link.
 pub trait Host {
@@ -72,15 +76,26 @@ pub trait Host {
         let (from, to) = (single(from)?, single(to)?);
         match renameat_with(at, from, at, to, RenameFlags::NOREPLACE) {
             // not every file system can do both in one step
-            Err(e) if [Errno::INVAL, Errno::NOTSUP, Errno::NOSYS].contains(&e) => {
-                match statat(at, to, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(_) => Err(Errno::EXIST.into()),
-                    Err(Errno::NOENT) => Ok(renameat(at, from, at, to)?),
-                    Err(e) => Err(e.into()),
-                }
-            }
+            Err(e) if CANNOT.contains(&e) => match statat(at, to, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => Err(Errno::EXIST.into()),
+                Err(Errno::NOENT) => Ok(renameat(at, from, at, to)?),
+                Err(e) => Err(e.into()),
+            },
             done => Ok(done?),
         }
+    }
+
+    /// @file, all of it written, closed. An error is one of an earlier write: some
+    /// file systems, above all those of a network, tell it only now. With @wait it
+    /// comes also from a disk that takes the data later, for which this then waits.
+    fn close(&self, file: File, wait: bool) -> io::Result<()> {
+        if wait {
+            match fsync(&file) {
+                Err(e) if CANNOT.contains(&e) => {}
+                done => done?,
+            }
+        }
+        Ok(nix::unistd::close(file)?)
     }
 
     fn remove(&self, at: BorrowedFd<'_>, name: &[u8]) -> io::Result<()> {

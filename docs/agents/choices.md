@@ -2,6 +2,10 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: `bcm export` closes every file with a checked `close()` before it gets its name: a share on a network tells
+  there that it is full. For files over 1 MiB it also waits with a plain `fsync()`, not `sync_all()`, which on macOS empties
+  the disk's own cache too (`F_FULLFSYNC`). Small files are not waited for: that costs a trip to the disk for each
+  ([G21](../gaps.md)). `close()` comes from `nix` (MIT), which the engine's lockfile has: `rustix` has it only as `unsafe`.
 - 2026-12-25: Every exported file, however small, is written as `NAME.incomplete` and renamed when it is whole, at the price of
   a rename each: a killed export must not leave a short `photo.jpg`. Where the target takes no such name the part is
   `bcm-1.tmp`, which never stays; so nothing is written under its own name any more, and nothing is read twice.

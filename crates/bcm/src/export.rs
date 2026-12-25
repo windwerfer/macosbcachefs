@@ -701,8 +701,13 @@ impl<'a> Export<'a> {
                 false => Ok(()),
             }
         });
-        let f = match f {
-            Ok(f) => f,
+        let done = f.and_then(|f| {
+            self.file_made(e, &f, report);
+            // a small file is not worth the wait for a disk
+            self.target.close(f, size > self.img.piece())
+        });
+        match done {
+            Ok(()) => {}
             Err(_) if worthless(&lost) => {
                 return Err(bad(&lost, |why| gone(self.target, at, not_kept(why))));
             }
@@ -716,9 +721,7 @@ impl<'a> Export<'a> {
                 return Err(bad(&lost, |why| gone(self.target, at, no_room(why))));
             }
             Err(why) => return Err(Failed::Host(removed(self.target, at, why))),
-        };
-        self.file_made(e, &f, report);
-        drop(f);
+        }
         if let Some(verdict) = lost.verdict() {
             let told = self.unverified(e, to, place, verdict);
             return Err(Failed::Bad(verdict, true, lost.kept(size, &told)));
@@ -887,8 +890,9 @@ impl<'a> Export<'a> {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 out => out.map_err(said)?,
             };
-            return match written(out, |out| out.write(text.as_bytes())) {
-                Ok(_) => Ok(name),
+            let list = written(out, |out| out.write(text.as_bytes()));
+            return match list.and_then(|f| self.target.close(f, true)) {
+                Ok(()) => Ok(name),
                 Err(e) => Err(said(removed(self.target, &spot, e))),
             };
         }
@@ -2073,6 +2077,48 @@ mod tests {
             assert_eq!(lines[3], "  1 damaged file skipped");
             assert_eq!(lines.len(), 6);
         }
+    }
+
+    /// The system, but that a file of these many bytes shows only when it is closed
+    /// that it was not stored; and whether that of each file was waited for.
+    struct TellsLate(u64, io::ErrorKind, RefCell<Vec<bool>>);
+
+    impl Host for TellsLate {
+        fn close(&self, file: File, wait: bool) -> io::Result<()> {
+            self.2.borrow_mut().push(wait);
+            match file.metadata()?.len() == self.0 {
+                true => Err(self.1.into()),
+                false => System.close(file, wait),
+            }
+        }
+    }
+
+    #[test]
+    fn an_error_that_comes_only_with_the_close_is_not_lost() {
+        let large = data(2 * PIECE);
+        let img = TestTree::new()
+            .file("a", b"1")
+            .file("b", &large)
+            .file("z", b"four");
+        for (size, name) in [(4, "z"), (large.len() as u64, "b")] {
+            let to = Scratch::new("late");
+            let late = TellsLate(size, io::ErrorKind::Other, RefCell::default());
+            let (code, said) = exported_by(&late, &img, &to);
+            assert_eq!(code, 3, "{said}");
+            assert!(said.contains(&format!("bcm: not written: /{name}: ")));
+            let mut want = vec!["a", "b", "bcm-skipped.txt", "z"];
+            want.retain(|n| *n != name);
+            assert_eq!(to.holds(), want);
+            assert_eq!(*late.2.borrow(), [false, true, false, true]);
+        }
+
+        // a full one ends the export, as when a write says so
+        let to = Scratch::new("late-full");
+        let late = TellsLate(1, io::ErrorKind::StorageFull, RefCell::default());
+        let (code, said) = exported_by(&late, &img, &to);
+        assert_eq!(code, 3, "{said}");
+        assert!(said.contains("Export stopped at /a: "), "{said}");
+        assert_eq!(to.holds(), [""; 0]);
     }
 
     #[test]
