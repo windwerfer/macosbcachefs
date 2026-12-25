@@ -37,7 +37,8 @@ them. A bundle holds answers only if every check passed when it was made; withou
 
 After **every run** of `bcm` each image file must have the SHA-256 it had before. A run has a time limit
 (`--limit`, 120 seconds), a pipe as its stdin, and may not write a file over 256 MiB. An exit code that `bcm` does not define
-is a crash. Images are unpacked one row at a time and read in blocks.
+is a crash. How often `bcm` was run for each command is recorded too: if a check is left out elsewhere, that
+fails. The number depends on the images, as the killed `format` leaves another number of files each time. Images are unpacked one row at a time and read in blocks.
 
 ## Export
 
@@ -45,9 +46,13 @@ is a crash. Images are unpacked one row at a time and read in blocks.
 too: the row `unclean` needs the content recorded.
 
 Differences that are right are in `scripts/images/expected.tsv`, by hand and by row: pipes, which are left out and counted; on
-APFS names that are not UTF-8, the second of two names that differ in case, and a link target that is too long. Any
+a Mac names that are not UTF-8, the second of two names that differ in case, and a link target that is too long. Any
 other entry left out must be named on stderr or in the list. Any other difference fails, and so does an expected
-one that no longer occurs. Mode bits above 0777 and a link's own mode are not compared.
+one that does not occur.
+
+The file also says how a Mac's volume treats such names. The check tries that itself, without `bcm`, prints what it found
+("the volume exported to: ..."; on GitHub a notice of the run) and fails where the file is wrong. A volume that heeds case
+fails for that reason: use the default kind. Nothing of this has been seen on a Mac yet ([G18](gaps.md)). Mode bits above 0777 and a link's own mode are not compared.
 
 ## Adding a row
 

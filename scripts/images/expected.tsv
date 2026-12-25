@@ -1,17 +1,26 @@
-# Where bcm's answer may differ from the image's truth, and why. check.py fails on any other difference, and on a line
-# here that no longer occurs. Tab-separated; WHEN is what the volume that is exported to does (check.py tries it):
-#   any            always
-#   refuses-bytes  refuses a name that is not UTF-8 (APFS)
-#   ignores-case   takes names that differ only in case for one (APFS, unless formatted otherwise)
-#   short-links    refuses a link target of 4095 bytes (macOS: 1023 at most)
+# Where bcm's answer may differ from the image's truth, and why. Written by hand from the rules of the export, never
+# from an answer. check.py fails on any other difference, and on a line here that does not occur. Tab-separated.
+# WHEN is any, or macos: the default volume of a Mac, APFS that ignores case.
+#
+# The lines "* volume" say how that volume differs from Linux's; the other macos lines follow from them. They are what is
+# expected from documentation, NOT YET SEEN ON A MAC: which error a name that is not UTF-8 gives, that two spellings
+# of one letter are one name, that a name comes back as it was given, and the error for a long link target. check.py --export
+# tries each and prints what it finds, so its first run on a Mac settles them; a wrong line fails.
+#
+# The row casefold has no line: no two of its names are the same without case, and its letters beyond ASCII are composed.
+# If a Mac gave names back decomposed, that row would fail.
 # WHEN	ROW	COMMAND	DIFFERENCE	REASON
+macos	*	volume	a name that is not UTF-8: refused with EILSEQ	APFS holds names as UTF-8
+macos	*	volume	README and Readme: one name	APFS ignores case, unless formatted otherwise
+macos	*	volume	composed and decomposed: one name	APFS ignores normalisation
+macos	*	volume	a link target of 4095 bytes: refused with ENAMETOOLONG	PATH_MAX is 1024
 any	v1.40-plain	export	missing special-fifo	a FIFO is not copied
 any	multi-2dev	export	missing special-fifo	a FIFO is not copied
 any	encrypted	export	missing special-fifo	a FIFO is not copied
 any	future-minor-ok	export	missing special-fifo	a FIFO is not copied
-refuses-bytes	names	export	missing n/bad-utf8-\xff\xfe	the name is not UTF-8
-refuses-bytes	names	export	missing n/trunc-\xe2\x82	the name is not UTF-8
-ignores-case	names	export	missing n/Readme	the same name as README, which comes first
-refuses-bytes,ignores-case	names	export	exit 7	names were left out
-short-links	symlinks	export	missing symlinks/long-target	its target is too long
-short-links	symlinks	export	exit 7	a link was left out
+macos	names	export	missing n/bad-utf8-\xff\xfe	the name is not UTF-8
+macos	names	export	missing n/trunc-\xe2\x82	the name is not UTF-8
+macos	names	export	missing n/Readme	the same name as README, which comes first
+macos	names	export	exit 7	names were left out
+macos	symlinks	export	missing symlinks/long-target	its target is too long
+macos	symlinks	export	exit 7	a link was left out

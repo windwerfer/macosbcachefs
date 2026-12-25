@@ -21,4 +21,4 @@ Known shortfalls. Numbers are never reused; a closed gap keeps its line.
 | G15 | A wrong entry that leads to a file which remembers no name, because the one it remembered was removed, cannot be told from a right one: the image holds nothing against it | open |
 | G16 | A snapshot taken while a truncate, insert or collapse was running can hold the half-done state; the unfinished operation names only the subvolume it ran in, so the copy in the snapshot is not reported | open |
 | G17 | The checks of `trust.rs` have unit tests only; none has run on an image yet | open |
-| G18 | `export` is checked on real images only with `--export` ([test images](test-images.md)); that step has run with a stand-in only | open, goal 2 |
+| G18 | What APFS does with names that are not UTF-8, with two spellings of one letter and with long link targets is written in `scripts/images/expected.tsv` from documentation; the [test images](test-images.md) have not been checked on a Mac | open until the first green Mac jobs of `ci.yml` with the images |

@@ -13,6 +13,7 @@ The manifests are read by the modules of bcachefs-test-images, which scripts/ima
 
 import argparse
 import collections
+import errno
 import gzip
 import hashlib
 import json
@@ -44,6 +45,8 @@ IMAGE = "{image}"  # stands for a row's image files in a command
 LOST_FOUND = b"lost+found"  # the root's: format makes it, so no manifest has it
 SKIPPED = re.compile(rb"bcm-skipped(-\d+)?\.txt")  # the list of what an export left out
 LISTED = ("kind", "perm", "size", "mtime", "target")  # what a listing says of an entry
+SYSTEM = "macos" if sys.platform == "darwin" else "linux"  # the WHEN of expected.tsv
+COMPOSED, DECOMPOSED = "\u00e9".encode(), "e\u0301".encode()  # two spellings of one letter
 SPECIAL = "pcbs"  # the kinds an export leaves out, and counts
 SPECIAL_COUNT = re.compile(rb"\b(\d+) special files? ")
 
@@ -173,7 +176,7 @@ class Report:
         """The counts and the failures, printed; the exit code."""
         for key in sorted(set(self.expected) - self.met):
             if key[:2] in self.asked:
-                self.fail("expectation", key[0], key[1], "no longer occurs, so remove it from expected.tsv: " + key[2])
+                self.fail("expectation", key[0], key[1], "did not occur, so correct or remove its line in expected.tsv: " + key[2])
         for kind, text in self.failures[:MAX_SHOWN]:
             print("FAIL: %s: %s" % (kind, text))
         if len(self.failures) > MAX_SHOWN:
@@ -187,36 +190,64 @@ class Report:
         return 1 if self.failures else 0
 
 
-def volume_kinds(directory):
-    """The WHENs of expected.tsv that hold for the volume of @directory."""
-    kinds = {"any"}
-    with tempfile.TemporaryDirectory(dir=directory) as d:
-        open(os.path.join(d, "case"), "wb").close()
-        if os.path.exists(os.path.join(d, "CASE")):
-            kinds.add("ignores-case")
-        try:
-            open(os.path.join(os.fsencode(d), b"\xff"), "wb").close()
-        except OSError:
-            kinds.add("refuses-bytes")
-        try:
-            os.symlink("d" * 4095, os.path.join(d, "link"))
-        except OSError:
-            kinds.add("short-links")
-    return kinds
+def volume(directory):
+    """How the volume of @directory treats names and links otherwise than Linux's do: a line for each."""
+    found = []
+
+    def make(what, name, target=None):
+        """The names in a new directory after @name was made there: a file, or a link to @target."""
+        with tempfile.TemporaryDirectory(dir=directory) as d:
+            path = os.path.join(os.fsencode(d), name)
+            try:
+                if target:
+                    os.symlink(target, path)
+                else:
+                    open(path, "wb").close()
+            except OSError as e:
+                found.append("%s: refused with %s" % (what, errno.errorcode.get(e.errno, e.errno)))
+                return
+            there = os.listdir(os.fsencode(d))
+            if there != [name]:
+                found.append("%s: comes back as %s" % (what, " ".join(map(esc, there))))
+
+    def one_name(what, first, second):
+        with tempfile.TemporaryDirectory(dir=directory) as d:
+            open(os.path.join(os.fsencode(d), first), "wb").close()
+            if os.path.lexists(os.path.join(os.fsencode(d), second)):
+                found.append("%s: one name" % what)
+
+    make("a name that is not UTF-8", b"not\xfftext")
+    make("a composed name", COMPOSED)
+    make("a decomposed name", DECOMPOSED)
+    make("a link target of 4095 bytes", b"link", b"d" * 4095)
+    one_name("README and Readme", b"README", b"Readme")
+    one_name("composed and decomposed", COMPOSED, DECOMPOSED)
+    return found
 
 
-def read_expected(path, kinds):
-    """(row, command, difference) -> reason, of the lines whose WHEN is one of @kinds."""
+def check_volume(directory, report):
+    """That the volume behaves as expected.tsv takes for granted; what it does is shown in any case."""
+    found = volume(directory)
+    for line in found or ["as Linux's do"]:
+        print("the volume exported to: %s" % line)
+        if os.environ.get("GITHUB_ACTIONS"):
+            print("::notice::the volume exported to: %s" % line)
+    for line in found:
+        report.differs("*", "volume", line)
+    report.complete("*", "volume")
+
+
+def read_expected(path, system):
+    """(row, command, difference) -> reason, of the lines for any system and for @system."""
     out = {}
     with open(path, encoding="ascii") as f:
         for line in f:
             if line.startswith("#"):
                 continue
             when, row, command, difference, reason = line.rstrip("\n").split("\t")
-            unknown = set(when.split(",")) - {"any", "ignores-case", "refuses-bytes", "short-links"}
-            if unknown or not reason:
+            if when not in ("any", "macos") or not reason:
                 raise ValueError("%s: not a line of it: %r" % (path, line))
-            if kinds & set(when.split(",")):
+            if when in ("any", system):
                 out[row, command, difference] = reason
     return out
 
@@ -317,6 +348,9 @@ def exported(directory):
         with open(os.path.join(os.fsencode(directory), path), "rb") as f:
             lists += f.read()
         del entries[path]
+    for e in entries.values():
+        if e["kind"] == "l":  # the host's own: 0777 on Linux, 0777 less the umask on a Mac
+            e["perm"] = 0o777
     return entries, lists
 
 
@@ -331,9 +365,9 @@ def below(path, top):
 
 
 def spread(items, most):
-    """At most @most of @items, evenly spread."""
-    step = max(1, -(-len(items) // most))
-    return items[::step]
+    """@most of @items, evenly spread; all of them if there are no more."""
+    n = min(most, len(items))
+    return [items[i * len(items) // n] for i in range(n)]
 
 
 def subvolumes(ops):
@@ -402,7 +436,7 @@ class Row:
     def run(self):
         """Every check that fits the row."""
         if self.name in REFUSED:
-            parts = [("refusal", self.refusal)]
+            parts = [("refusal", self.refusal)] + ([("export", self.refused_export)] if self.exports else [])
         else:
             self.truth = self.bundle.truth(self.name)
             if self.name in DAMAGED or any(f.startswith("fixture=") for f in self.flags):
@@ -418,15 +452,29 @@ class Row:
                 parts.append(("passphrase", self.locked))
             if len(self.images) > 1:
                 parts.append(("one image", self.one_image))
+        runs = {}
         for command, check in parts:
+            before, runs[command] = self.reader.asked, None
             try:
                 check()
                 self.report.complete(self.name, command)
+                runs[command] = self.reader.asked - before
             except Crash as e:
                 self.report.fail("crash", self.name, command, str(e))
             except Hang as e:
                 self.report.fail("hang", self.name, command, "%s; the rest of this row was not asked" % e)
                 raise
+        self.nothing_left_out(runs)
+
+    def nothing_left_out(self, runs):
+        """That each command of the record was run as often as there: @runs, None for one that crashed."""
+        want = self.linux("runs", runs)
+        for command in sorted(set(want) | set(runs)):
+            if command == "export" and not (self.exports and command in want):
+                continue  # switched off, here or there
+            if runs.get(command, 0) not in (None, want.get(command, 0)):
+                self.differs("runs", "%s: %d runs of bcm, on Linux %d" % (command, runs.get(command, 0),
+                                                                       want.get(command, 0)))
 
     def show_super(self):
         """The text of upstream's program for each image file, but for its last part, which describes the host's
@@ -569,20 +617,25 @@ class Row:
                 self.differs("one image", "%s alone: exit %d" % (os.path.basename(image), a.code), ", on Linux %d" % want)
 
     def refusal(self):
-        code, message = REFUSED[self.name]
-        out = os.path.join(self.directory, "export")
-        commands = [["list", "-R", IMAGE], ["subvolumes", IMAGE], ["cat", IMAGE, "files/size-1.bin"]]
-        for args in commands + ([["export", IMAGE, out]] if self.exports else []):
-            a = self.ask(*args)
-            if a.code != code or message not in a.err or a.out:
-                self.differs("refusal", "%s: exit %d" % (args[0], a.code),
-                             ", want %d and %r: %s" % (code, message.decode(), tail(a.err)))
-        if os.path.exists(out) and exported(out)[0]:
-            self.differs("refusal", "export wrote files")
+        for args in (["list", "-R", IMAGE], ["subvolumes", IMAGE], ["cat", IMAGE, "files/size-1.bin"]):
+            self.refused(*args)
         a = self.ask("show-super", IMAGE)
         got = [a.code, a.out.decode("latin-1")]
         if got != self.linux("show-super", got):
             self.differs("refusal", "show-super: not as on Linux: exit %d" % a.code)
+
+    def refused(self, *args):
+        code, message = REFUSED[self.name]
+        a = self.ask(*args)
+        if a.code != code or message not in a.err or a.out:
+            self.differs("refusal", "%s: exit %d" % (args[0], a.code),
+                         ", want %d and %r: %s" % (code, message.decode(), tail(a.err)))
+
+    def refused_export(self):
+        out = os.path.join(self.directory, "export")
+        self.refused("export", IMAGE, out)
+        if os.path.exists(out) and exported(out)[0]:
+            self.differs("refusal", "export wrote files")
 
 
 def first_difference(want, got):
@@ -596,13 +649,15 @@ def first_difference(want, got):
 def check(options, upstream=None):
     """Every row of the bundle; with @upstream, upstream's program, the answers are recorded in it."""
     with tempfile.TemporaryDirectory(prefix="images.") as work:
-        report = Report(read_expected(os.path.join(HERE, "expected.tsv"), volume_kinds(work)))
+        report = Report(read_expected(os.path.join(HERE, "expected.tsv"), SYSTEM))
         bundle = Bundle(options.bundle, upstream is not None)
         only = getattr(options, "row", [])
         unknown = set(only) - set(bundle.rows)
         if unknown:
             raise BadBundle("no such row: %s" % ", ".join(sorted(unknown)))
         chosen = [r for r in bundle.rows if not only or r in only]
+        if options.export:
+            check_volume(work, report)
         reader = Reader(os.path.abspath(options.bcm), options.limit)
         print("%s: %s" % (options.command, reader.ask(["version"]).out.decode().strip()), flush=True)
         hung = 0

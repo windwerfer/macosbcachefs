@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -113,7 +114,7 @@ EXPORT_LIES = [
      {"tree": "p = d + '/links/dangling'; os.unlink(p); os.symlink('else', p)"}, "links/dangling: target image"),
     ("a pipe is not counted", "v1.40-plain", {"err": ""}, "export: 0 special files counted, not 1"),
     ("a pipe is copied", "v1.40-plain", {"tree": "os.mkfifo(d + '/special-fifo')"},
-     "expectation: v1.40-plain: export: no longer occurs, so remove it from expected.tsv: missing special-fifo"),
+     "expectation: v1.40-plain: export: did not occur, so correct or remove its line in expected.tsv: missing special-fifo"),
     ("a refused image", "future-major", {"tree": "os.mkdir(d); open(d + '/x', 'w').close()"}, "refusal: export wrote files"),
     ("a damaged image: success", "damaged-dirent", {"code": 0}, "export: exit 0 instead of 6"),
     ("a damaged image: silence", "damaged-dirent", {"err": ""}, "export: the damaged /mixed/ghost is not named"),
@@ -163,6 +164,12 @@ class Test(unittest.TestCase):
         with mock.patch.object(check, "BTI", cls.bti):
             cls.made = run("bundle", cls.bundle, cls.program, cls.upstream, "--profile", "windi-bundle", "--add-row",
                            "symlinks", "--fixture-bin", "/fixture", "--export", "--limit", LIMIT)
+        # The same with one cat for each row: enough, and quick, where cat tells the truth.
+        cls.quick = os.path.join(cls.dir, "quick")
+        shutil.copytree(cls.bundle, cls.quick)
+        with mock.patch.object(check, "CATS", 1), contextlib.redirect_stdout(io.StringIO()):
+            check.check(types.SimpleNamespace(command="bundle", bundle=cls.quick, bcm=cls.program, limit=int(LIMIT),
+                                              export=True), cls.upstream)
 
     @staticmethod
     def write(path, text, mode=0o644):
@@ -237,6 +244,10 @@ class Test(unittest.TestCase):
     def check(self, *args):
         return run("check-bundle", self.bundle, self.program, "--limit", LIMIT, *args)
 
+    def check_quickly(self, *args):
+        with mock.patch.object(check, "CATS", 1):
+            return run("check-bundle", self.quick, self.program, "--limit", LIMIT, *args)
+
     def assert_fails(self, text, result):
         code, out = result
         self.assertEqual(code, 1, out)
@@ -276,16 +287,14 @@ class Test(unittest.TestCase):
         for what, row, lie, failure in LIES:
             with self.subTest(what):
                 self.lie(lie)
-                # one file is enough where cat tells the truth
-                with mock.patch.object(check, "CATS", check.CATS if lie["command"] == "cat" else 1):
-                    self.assert_fails(failure, self.check("--row", row))
+                self.assert_fails(failure, (self.check if lie["command"] == "cat" else self.check_quickly)("--row", row))
 
     def test_each_wrong_export_is_found(self):
         for what, row, lie, failure in EXPORT_LIES:
-            with self.subTest(what), mock.patch.object(check, "CATS", 1):
+            with self.subTest(what):
                 self.lie(dict(lie, command="export"))
-                self.assert_fails(failure, self.check("--row", row, "--export"))
-                self.assertEqual(self.check("--row", row)[0], 0, "export ran without --export")
+                self.assert_fails(failure, self.check_quickly("--row", row, "--export"))
+                self.assertEqual(self.check_quickly("--row", row)[0], 0, "export ran without --export")
 
     def test_hang(self):
         self.lie({"command": "subvolumes", "hang": 1})
@@ -339,23 +348,75 @@ class Test(unittest.TestCase):
                 self.doCleanups()
         self.assert_fails("no such row", self.check("--row", "nothing"))
 
-    def test_expected_differences(self):
+    def test_a_mac(self):
         """What a Mac's volume does not take (expected.tsv), on a stand-in that leaves it out."""
         left_out = {"command": "export", "code": 7, "tree":
                     "b = os.fsencode(d) + b'/n/'; t = os.stat(b).st_mtime_ns; "
                     "[os.unlink(b + n) for n in (b'bad-utf8-\\xff\\xfe', b'trunc-\\xe2\\x82', b'Readme')]; "
                     "os.utime(b, ns=(t, t))",
                     "err": "left out: /n/bad-utf8-\\xff\\xfe /n/trunc-\\xe2\\x82 /n/Readme\n"}
-        mac = {"any", "ignores-case", "refuses-bytes", "short-links"}
+        row = ("--row", "names", "--export")
+        volume = [key[2] for key in check.read_expected(os.path.join(HERE, "expected.tsv"), "macos") if key[0] == "*"]
+        self.assertEqual(len(volume), 4)
         self.lie(left_out)
-        self.assert_fails("missing n/Readme", self.check("--row", "names", "--export"))
-        with mock.patch.object(check, "volume_kinds", return_value=mac):
-            code, out = self.check("--row", "names", "--export")
-            self.assertEqual(code, 0, out)
-            self.lie()
-            self.assert_fails("no longer occurs", self.check("--row", "names", "--export"))
-            self.lie(dict(left_out, err=""))
-            self.assert_fails("missing without a word: n/Readme", self.check("--row", "names", "--export"))
+        self.assert_fails("missing n/Readme", self.check_quickly(*row))
+        with mock.patch.object(check, "SYSTEM", "macos"):
+            with mock.patch.object(check, "volume", return_value=volume):
+                code, out = self.check_quickly(*row)
+                self.assertEqual(code, 0, out)
+                for line in volume:
+                    self.assertIn("the volume exported to: " + line, out)
+                self.lie()
+                self.assert_fails("names: export: did not occur", self.check_quickly(*row))
+                self.lie(dict(left_out, err=""))
+                self.assert_fails("missing without a word: n/Readme", self.check_quickly(*row))
+            self.lie(left_out)
+            for line in volume:  # each guess about the volume, when it is wrong
+                other = line.partition(": ")[0] + ": something else"
+                with mock.patch.object(check, "volume", return_value=[other if v == line else v for v in volume]):
+                    self.assert_fails("wrong answer: *: volume: " + other, self.check_quickly(*row))
+                with mock.patch.object(check, "volume", return_value=[v for v in volume if v != line]):
+                    self.assert_fails("expectation: *: volume: did not occur", self.check_quickly(*row))
+            self.assertEqual(self.check_quickly("--row", "names")[0], 0, "the volume was tried without --export")
+
+    def test_volume(self):
+        """What is found out about a volume, on stand-ins for the system calls."""
+        self.assertEqual(check.volume(self.dir), [])
+        make, there = open, os.path.lexists
+
+        def refuses_bytes(path, *args, **kwargs):
+            if b"\xff" in os.fsencode(path):
+                raise OSError(check.errno.EILSEQ, "")
+            return make(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", refuses_bytes):
+            self.assertEqual(check.volume(self.dir), ["a name that is not UTF-8: refused with EILSEQ"])
+        with mock.patch.object(check.os, "symlink", side_effect=OSError(check.errno.ENAMETOOLONG, "")):
+            self.assertEqual(check.volume(self.dir), ["a link target of 4095 bytes: refused with ENAMETOOLONG"])
+        with mock.patch.object(check.os.path, "lexists", lambda p: there(p) or b"Readme" in os.fsencode(p)):
+            self.assertEqual(check.volume(self.dir), ["README and Readme: one name"])
+        listed = os.listdir
+        with mock.patch.object(check.os, "listdir", lambda d: [
+                n.replace(check.COMPOSED, check.DECOMPOSED) if isinstance(n, bytes) else n for n in listed(d)]):
+            self.assertEqual(check.volume(self.dir), ["a composed name: comes back as e\\xcc\\x81"])
+
+    def test_nothing_is_left_out(self):
+        """A check that is not made here, but was when the bundle was made."""
+        with mock.patch.object(check, "CATS", 3):
+            self.assert_fails("runs: cat: 4 runs of bcm, on Linux", self.check("--row", "v1.40-plain"))
+        with mock.patch.object(check.Row, "locked", lambda row: None):
+            self.assert_fails("runs: passphrase: 0 runs of bcm, on Linux 2", self.check("--row", "encrypted"))
+
+    def test_spread(self):
+        for n in (0, 1, 39, 40, 41, 79, 1000):
+            got = check.spread(list(range(n)), 40)
+            self.assertEqual(len(set(got)), min(n, 40))
+            self.assertEqual(got, sorted(got))
+
+    def test_a_link_has_the_mode_of_the_host(self):
+        entry = {"kind": "l", "perm": 0o755, "size": 1, "mtime": "1.0", "sha256": "-", "target": b"x"}
+        with mock.patch.object(check.manifest, "manifest", return_value={b"l": entry}):
+            self.assertEqual(check.exported(self.dir)[0][b"l"]["perm"], 0o777)
 
     def test_output_has_a_limit(self):
         self.lie({"command": "subvolumes", "out": [r"\Z", "x" * 4096]})
