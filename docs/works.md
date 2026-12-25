@@ -130,7 +130,8 @@ GitHub's computers, `ci.yml` run 51669181983 at 0bc2e65, and 51669550224 (a test
   the reader that is not on `main` yet.
 - **`scripts/build-linux.sh`** on Ubuntu 24.04: exit 0; errno 4, futex 8, engine library 162, `bcachefs` binary 58,
   documentation tests 7.
-- This covers `patches/0001` to `0014`: the futex, clocks, RCU, start-up constructor, reads of image files, error numbers.
+- This covers `patches/0001` to `0014`: the futex, clocks, start-up constructor, reads of image files, error numbers. The RCU was
+  only used by the engine in these runs: its own tests were not in a Mac's build until later (corrected 2026-12-25).
 
 **Not proved:** a raw disk, a passphrase at a terminal, macOS 15 on Apple Silicon (that job was
 cancelled), the RCU stress test. Images have been read on Macs since ([above](#real-images-on-macs-2026-12-25)).
