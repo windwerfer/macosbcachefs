@@ -43,3 +43,5 @@ One short entry per finished piece of work, append-only, oldest first.
   advice to rescue before a repair ([choices](choices.md), [G21 to G25](../gaps.md)). Not compiled or run yet.
 - 2026-12-25, goal 2: the images with damage were made and `bcm` passed them; one of its checks could be switched off unnoticed, so
   the image check now compares what an export names and counts, on stderr and in its list ([works](../works.md)).
+- 2026-12-25, goal 2: the reader after its review ran on Linux and on macOS 15 Intel and 26 Apple Silicon, tests and images
+  ([works](../works.md)); goal 2 goes to `main`. Open in its gates: the profile, flipped bits, a release build.
