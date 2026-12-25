@@ -68,7 +68,7 @@ if one is missing a note says so, as the others can be an old state. Paths insid
 are /-separated; write a byte as \\xHH and a backslash as \\\\.
 Exit codes: 0 ok, 2 usage, 3 host I/O, 4 image refused, 5 not found, 6 read error,
 or the image is damaged and files may be missing or wrong in what was read (stderr says
-so), 7 export left out a name that the target does not take, 8 over the output limit:
+so; also for a path that is not found, if the damage can be why), 7 export left out a name that the target does not take, 8 over the output limit:
 nothing written, or more files and folders than bcm holds in memory (some millions):
 export or list the directories one at a time.
 If several apply: that of the error that ended the command early; else 3, a file that

@@ -78,6 +78,21 @@ fn matters(btree: Btree, devices: u32, clean: bool) -> bool {
     }
 }
 
+/// Whether losing keys of @btree can hide a name, or make a path lead elsewhere:
+/// all but what only the data of files is found by. One this version doesn't know
+/// can.
+fn leads_to_names(btree: Btree) -> bool {
+    !matches!(
+        btree,
+        Btree::extents
+            | Btree::reflink
+            | Btree::stripes
+            | Btree::alloc
+            | Btree::bucket_gens
+            | Btree::logged_ops
+    )
+}
+
 /// @btree's bit in a set of them; one past the last bit has the last, which
 /// is no known btree's.
 fn bit(btree: Btree) -> u64 {
@@ -335,6 +350,7 @@ impl Watch {
                 .into_iter()
                 .any(|f| fs.flags.get(f)),
             btrees: lost.iter().map(|b| b.to_string()).collect(),
+            names: lost.iter().any(|&b| leads_to_names(b)),
         };
         if !found.any() {
             return nothing_lost(given, devices, unread);
@@ -484,6 +500,8 @@ struct Found {
     other: bool,
     /// The btrees that lost data.
     btrees: Vec<String>,
+    /// A name can be lost by that of the btrees.
+    names: bool,
 }
 
 impl Found {
@@ -494,6 +512,11 @@ impl Found {
             || self.failed_reads != 0
             || self.other
             || !self.btrees.is_empty()
+    }
+
+    /// Whether it can be why a name is not found.
+    fn hides_names(&self) -> bool {
+        self.names || self.superblock || self.repaired || self.journal != 0 || self.other
     }
 }
 
@@ -621,6 +644,14 @@ impl Damage {
         }
     }
 
+    /// What to say of a name that was not found, if this can be why.
+    pub fn hides_names(&self) -> Option<&'static str> {
+        self.found.hides_names().then_some(match self.cause {
+            Cause::DeviceMissing(..) => "the name may be on the missing disk",
+            _ => "the name may be lost by the damage",
+        })
+    }
+
     #[cfg(test)]
     pub fn of_a_missing_device() -> Self {
         Damage {
@@ -635,6 +666,7 @@ impl Damage {
             cause: Cause::Damaged { marked: false },
             found: Found {
                 btrees: btrees.iter().map(|&b| b.to_owned()).collect(),
+                names: btrees.iter().any(|&b| b != Btree::extents.to_string()),
                 ..Found::default()
             },
         }
@@ -709,6 +741,45 @@ mod tests {
     }
 
     #[test]
+    fn only_what_finds_the_data_of_files_hides_no_name() {
+        for b in [
+            Btree::inodes,
+            Btree::dirents,
+            Btree::subvolumes,
+            Btree::snapshots,
+            Btree(63),
+        ] {
+            assert!(leads_to_names(b), "{b}");
+        }
+        for b in [Btree::extents, Btree::reflink, Btree::logged_ops] {
+            assert!(!leads_to_names(b), "{b}");
+        }
+        assert_eq!(Damage::of_btrees(&["extents"]).hides_names(), None);
+        assert_eq!(Damage::of_a_missing_device().hides_names(), None);
+        let lost = Damage::of_btrees(&["extents", "dirents"]);
+        assert!(lost.hides_names().unwrap().contains("lost by the damage"));
+        let elsewhere = Damage {
+            cause: Cause::DeviceMissing(1, 2),
+            ..lost
+        };
+        assert!(elsewhere.hides_names().unwrap().contains("missing disk"));
+        let found = |repaired, journal, other| Found {
+            repaired,
+            journal,
+            other,
+            ..Found::default()
+        };
+        assert!(!found(false, 0, false).hides_names());
+        for found in [
+            found(true, 0, false),
+            found(false, 1, false),
+            found(false, 0, true),
+        ] {
+            assert!(found.hides_names(), "{found}");
+        }
+    }
+
+    #[test]
     fn copies_of_a_superblock_that_differ_are_damage() {
         let mut w = watch();
         assert_eq!(w.superblock_damage(), None);
@@ -718,6 +789,7 @@ mod tests {
         w.superblocks.differ = true;
         let damage = w.superblock_damage().unwrap();
         assert_eq!(damage.state(), State::Damaged);
+        assert!(damage.hides_names().is_some());
         let said = damage.to_string();
         assert!(said.starts_with("the image is damaged: "), "{said}");
         assert!(

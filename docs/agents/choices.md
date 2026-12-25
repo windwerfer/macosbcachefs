@@ -2,6 +2,9 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: A path that is not found gives exit code 6 if anything a path is looked up through is known to be damaged,
+  anywhere in the image: the four btrees of names, inodes, subvolumes and snapshots, the journal or the superblock. Whether it is
+  the very node is not asked: a wrong 6 on a damaged image costs less than a wrong 5. Damage to the data alone leaves it 5.
 - 2026-12-25: `bcm` compares the copies of a superblock only if that has no checksum: with one, `fs/` refuses a damaged copy
   itself. Copies that differ make every file of an export "not verified": the fields hold what all times and sizes are
   counted in. Each copy is read through `fs/`'s own option `sb`, so no upstream file changes ([G37](../gaps.md)).

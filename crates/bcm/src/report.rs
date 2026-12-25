@@ -367,8 +367,16 @@ impl<'a> Report<'a> {
     /// The end of a command that came to @done on an image with @damage, or else
     /// with @notes. All there is to say is said,
     /// but for the last, which is its error; its class is that of @done, else
-    /// of what was not written, else of what was not read, else of a name.
+    /// of what was not written, else of what was not read, else of a name. But a name
+    /// that was not found is one not read, if the damage can be why.
     pub fn end(&mut self, done: Result<()>, damage: Option<Damage>, notes: Notes) -> Result<()> {
+        let hidden = damage.as_ref().and_then(Damage::hides_names);
+        let done = done.map_err(|e| match hidden {
+            Some(why) if e.class == Class::NotFound => {
+                Error::new(Class::Read, format!("{}: {why}", e.msg))
+            }
+            _ => e,
+        });
         if damage.is_none() {
             self.notes(notes);
         }
@@ -439,8 +447,26 @@ mod tests {
 
         let missing = || Error::new(Class::NotFound, "/a: no such file or directory");
         let (r, said) = end(Err(missing()), true, false);
-        assert_eq!(r, Err(missing()));
+        let e = r.unwrap_err();
+        assert_eq!(e.class, Class::Read);
+        assert_eq!(
+            e.msg,
+            "/a: no such file or directory: the name may be lost by the damage"
+        );
         assert!(said.starts_with("bcm: the image is damaged"));
+    }
+
+    #[test]
+    fn a_name_not_found_is_an_error_of_the_image_only_if_that_can_be_why() {
+        let missing = || Error::new(Class::NotFound, "/a: no such file or directory");
+        for damage in [None, Some(Damage::of_btrees(&["extents"]))] {
+            let mut err = Vec::new();
+            let r = Report::new(&mut err).end(Err(missing()), damage, Notes::default());
+            assert_eq!(r, Err(missing()));
+        }
+        let other = Error::new(Class::HostIo, "standard output: full");
+        let (r, _) = end(Err(other), true, false);
+        assert_eq!(r.unwrap_err().class, Class::HostIo);
     }
 
     #[test]

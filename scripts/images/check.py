@@ -672,7 +672,9 @@ class Row:
                 for other in {name.upper(), name.lower()} - {name}:
                     self.cat_one(other.encode(), files[path])
         a = self.ask("cat", IMAGE, "/no such/file", keep=False)
-        if self.code("cat", a, NOT_FOUND) and a.size:
+        # with the damaged node met on the way nobody can tell, as in planned_cats()
+        want = READ if self.name == IN_NODE and a.code == READ else NOT_FOUND
+        if self.code("cat", a, want) and a.size:
             self.differs("cat", "output for a file that is not there")
 
     def planned_cats(self, files):

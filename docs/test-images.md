@@ -28,7 +28,7 @@ them. A bundle holds answers only if every check passed when it was made; withou
 | Command | Check |
 |---|---|
 | `list -R` | each entry's kind, mode, size, time and link target; the whole text as on Linux |
-| `cat` | the hash of up to 40 files a row (5 if encrypted, 10 of `trust`); a path that is not there; in the row `casefold`, other cases |
+| `cat` | the hash of up to 40 files a row (5 if encrypted, 10 of `trust`); a path that is not there: exit code 5, in the row `damaged-inodes` also 6; in the row `casefold`, other cases |
 | `subvolumes` | the text that follows from the generator's operations |
 | `show-super` | upstream's text, but for the part about the host's disk |
 | `export`, only with `--export` | everything it wrote, compared with the manifest: next section |
