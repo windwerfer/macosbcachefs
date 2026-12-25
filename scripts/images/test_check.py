@@ -560,13 +560,15 @@ class Test(unittest.TestCase):
                 self.lie(dict(lie, command="subvolumes", memory=300))
                 self.assert_fails("memory: v1.40-plain: subvolumes: subvolumes", self.check_quickly("--row", "v1.40-plain"))
 
-    def attack(self, *args):
-        """hostile.py; the images of the tests have no superblock to tell where the journal is."""
-        with mock.patch.object(hostile, "journal", return_value=[(0, check.BLOCK)]):
+    def attack(self, *args, unchecked=False):
+        """hostile.py; the images of the tests have no superblock to tell where the journal is, or whether it has a
+        checksum."""
+        with mock.patch.object(hostile, "journal", return_value=[(0, check.BLOCK)]), \
+                mock.patch.object(hostile, "no_checksum", return_value=unchecked):
             return run(self.bundle, self.program, "--limit", LIMIT, *args, program=hostile)
 
-    def attack_once(self, row, *args):
-        return self.attack("--row", row, "--variant", "flip-00-block0", *args)
+    def attack_once(self, row, *args, **how):
+        return self.attack("--row", row, "--variant", "flip-00-block0", *args, **how)
 
     def test_hostile_truth_passes(self):
         code, out = self.attack("--row", "v1.40-plain", "--jobs", "2")
@@ -615,6 +617,21 @@ class Test(unittest.TestCase):
         self.lie({"command": "list", "out": [r"\Z", "f 0644 1 1.000000000 more\n"]})
         self.assert_fails("1 entries are not right", self.attack_once("unclean"))
 
+    def test_a_superblock_without_a_checksum(self):
+        """Another field is no failure only if there is no checksum, and bcm says so."""
+        lie = {"command": "show-super", "out": ["Field 7: value", "Field 7: x"]}
+        note = dict(lie, more="bcm: %s, so\n" % hostile.NO_CHECKSUM.decode())
+        self.lie(note)
+        code, out = self.attack_once("v1.40-plain", unchecked=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("not decided: %s: 1 times in 1 variants" % hostile.UNCHECKED, out)
+        self.assertIn("undecided 1", out)
+        self.assert_fails("not the superblock: line 8", self.attack_once("v1.40-plain"))
+        self.lie(lie)
+        self.assert_fails("not the superblock: line 8", self.attack_once("v1.40-plain", unchecked=True))
+        self.lie(note, {"command": "list", "out": [r"^" + FIRST, ""]})
+        self.assert_fails("1 entries are not right", self.attack_once("v1.40-plain", unchecked=True))
+
     def test_hostile_limits(self):
         self.lie({"command": "list", "hang": 1})
         code, out = self.attack("--row", "v1.40-plain", "--limit", "1")
@@ -654,7 +671,7 @@ class Test(unittest.TestCase):
         self.assertFalse(hostile.holds(image, hostile.blocks(image, ("flip", [8 * check.BLOCK]))))
 
     def test_where_the_journal_is(self):
-        """The runs of journal_v2 and the buckets of the older field, by a superblock made here."""
+        """The runs of journal_v2 and the buckets of the older field, by a superblock made here; and its checksum."""
         sb, pack_into = hostile.superblock, hostile.struct.pack_into
         for field, want in ((9, [(10 * 4096, 12 * 4096)]), (0, [(10 * 4096, 11 * 4096), (2 * 4096, 3 * 4096)])):
             data = bytearray(3 * 4096)
@@ -667,6 +684,11 @@ class Test(unittest.TestCase):
             with open(path, "wb") as f:
                 f.write(data)
             self.assertEqual(hostile.journal(path), want)
+            self.assertTrue(hostile.no_checksum(path))
+            data[sb.SB_OFFSET + sb.SB_FLAGS0] = sb.CSUM_CRC32C_NONZERO << 2 | 3
+            with open(path, "wb") as f:
+                f.write(data)
+            self.assertFalse(hostile.no_checksum(path))
         self.assertTrue(hostile.touches(("truncate", 5), [(0, 6)]))
         self.assertFalse(hostile.touches(("truncate", 6), [(0, 6)]))
         self.assertTrue(hostile.touches(("flip", [99, 47]), [(5, 6)]))

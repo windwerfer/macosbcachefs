@@ -20,11 +20,18 @@ const MAX_NAMED: u64 = 100;
 const TORN: &str = "note: the last changes before a crash or power cut were incomplete and are \
                     left out; this is the state just before them.";
 
+/// The bits of a superblock without a checksum may be wrong, and only copies of it that
+/// differ show that.
+const UNCHECKED_SUPERBLOCK: &str = "note: the superblock has no checksum, so nothing vouches \
+                                    for what it says: a damaged field cannot be told from a \
+                                    right one.";
+
 /// What is no error, but to be said.
 #[derive(Debug, Default)]
 pub struct Notes {
     /// The journal's newest entry was left out, as after a power cut.
     pub torn: bool,
+    pub unchecked_superblock: bool,
     /// Not all disks were given: the words for that.
     pub missing: Option<String>,
 }
@@ -345,9 +352,12 @@ impl<'a> Report<'a> {
     }
 
     /// What there is to say of an image that is not known to be damaged.
-    pub fn notes(&mut self, notes: Notes) {
+    fn notes(&mut self, notes: Notes) {
         if notes.torn {
             self.say(TORN);
+        }
+        if notes.unchecked_superblock {
+            self.say(UNCHECKED_SUPERBLOCK);
         }
         if let Some(missing) = notes.missing {
             self.say(missing);
@@ -431,6 +441,19 @@ mod tests {
         let (r, said) = end(Err(missing()), true, false);
         assert_eq!(r, Err(missing()));
         assert!(said.starts_with("bcm: the image is damaged"));
+    }
+
+    #[test]
+    fn a_superblock_without_a_checksum_is_a_note() {
+        let notes = Notes {
+            unchecked_superblock: true,
+            ..Notes::default()
+        };
+        let mut err = Vec::new();
+        assert_eq!(Report::new(&mut err).end(Ok(()), None, notes), Ok(()));
+        let said = String::from_utf8(err).unwrap();
+        assert!(said.starts_with("bcm: note: the superblock has no checksum, so nothing vouches "));
+        assert_eq!(said.lines().count(), 1, "{said}");
     }
 
     const GOOD: Good = Good {
@@ -598,8 +621,8 @@ mod tests {
             let mut err = Vec::new();
             let damage = damaged.then(Damage::of_a_missing_device);
             let notes = Notes {
-                torn: false,
                 missing: Some("note: one is missing".into()),
+                ..Notes::default()
             };
             let r = Report::new(&mut err).end(Ok(()), damage, notes);
             assert_eq!(r.is_err(), damaged);
@@ -626,7 +649,7 @@ mod tests {
             let good = damage.is_none();
             let notes = Notes {
                 torn,
-                missing: None,
+                ..Notes::default()
             };
             let r = Report::new(&mut err).end(Ok(()), damage, notes);
             assert_eq!(r.is_ok(), good);

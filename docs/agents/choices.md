@@ -2,6 +2,9 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: `bcm` compares the copies of a superblock only if that has no checksum: with one, `fs/` refuses a damaged copy
+  itself. Copies that differ make every file of an export "not verified": the fields hold what all times and sizes are
+  counted in. Each copy is read through `fs/`'s own option `sb`, so no upstream file changes ([G37](../gaps.md)).
 - 2026-12-25: `hostile.py` is a program of its own beside `check.py`, whose reader and bundle it uses, and an option of `check.sh`:
   it judges by other rules, and needs nothing built or recorded that is not there. A copy is compared with the image and its
   changed bits after every run of `bcm`, not hashed: that is quicker, and says the same.

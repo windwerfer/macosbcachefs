@@ -101,6 +101,7 @@ the export did not give and two that it gave. **A failure is:**
 | Counted | Why |
 |---|---|
 | an older state, with and without a word from `bcm` | Only in the row `unclean`, only if the damage is in the journal, and only if the exit code is 0, or 5 from `cat`: a journal without its last entries looks as if they had never been written. A file may be missing or shorter there; one that never was in the row, or has its full size and other data, is a failure. The journal of a filesystem that was shut down cleanly is not read, so in all other rows any other state is a failure |
+| another line of `show-super`, exit code 0 | Only for an image file whose superblock has no checksum, and only if `bcm` says so: [G37](gaps.md) |
 | other data in a file with a note, exit code 0 | [G22](gaps.md) |
 | something missing, or another line in a listing, with only the exit code to say so | exit code 6 is for the whole image; how much more `bcm` could name is not known here |
 | other data under a name with `.unverified` | the name says that nobody could check it |

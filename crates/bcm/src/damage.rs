@@ -5,13 +5,13 @@
 //! state is read here, so that no command ends well with an answer that may be
 //! wrong.
 
-use bcachefs_kernel::format::{Btree, JsetEntryType, SbFieldExt};
+use bcachefs_kernel::format::{Btree, CsumType, JsetEntryType, SbFieldExt};
 use bcachefs_kernel::fs::{Fs, FsFlag};
 use bcachefs_kernel::journal::read::entry_type;
 use bcachefs_kernel::journal::seq_blacklist_format::SbFieldJournalSeqBlacklist;
 use bcachefs_kernel::opts::OptsGiven;
 use bcachefs_kernel::os::rcu;
-use bcachefs_kernel::sb::io::read_super_silent;
+use bcachefs_kernel::sb::io::{SbHandle, read_super_silent};
 use bcachefs_kernel::sb::members::sb_member;
 use bcachefs_kernel::sb::members_format::MemberErrorType;
 use std::cell::Cell;
@@ -128,8 +128,55 @@ fn gap(newest: u64, above: Vec<u64>, unused: impl FnOnce() -> Vec<Range<u64>>) -
     missing(found().collect()) && missing(found().chain(unused()).collect())
 }
 
+/// What the superblocks without a checksum are worth. Of those with one, `fs/` refuses
+/// a damaged copy itself.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Superblocks {
+    /// There is one.
+    unchecked: bool,
+    /// Two copies of one, equally new, do not say the same.
+    differ: bool,
+}
+
+impl Superblocks {
+    /// Of @devs, as they are read with @opts.
+    fn new(devs: &[CString], opts: &OptsGiven) -> Self {
+        let mut found = Superblocks::default();
+        for dev in devs {
+            let Ok(newest) = read_super_silent(dev, &mut opts.clone()) else {
+                continue;
+            };
+            if newest.sb().csum_type() == CsumType::none {
+                found.unchecked = true;
+                found.differ |= copies_differ(dev, opts, &newest);
+            }
+        }
+        found
+    }
+}
+
+/// Whether a copy of @newest, the superblock taken of @dev, has the same sequence
+/// number and other contents: each write raises the number and writes all copies. One
+/// that cannot be read is passed over, as the open does.
+fn copies_differ(dev: &CString, opts: &OptsGiven, newest: &SbHandle) -> bool {
+    let layout = &newest.sb().layout;
+    let copies = layout.sb_offset.iter().take(layout.nr_superblocks.into());
+    copies.map(|at| at.get()).any(|at| {
+        let mut opts = opts.clone();
+        opts.set_sb(at);
+        read_super_silent(dev, &mut opts).is_ok_and(|mut copy| {
+            let same_age = copy.sb().seq.get() == newest.sb().seq.get();
+            // these two are each copy's own
+            copy.sb_mut().offset = newest.sb().offset;
+            copy.sb_mut().csum = newest.sb().csum;
+            same_age && copy.sb_bytes() != newest.sb_bytes()
+        })
+    })
+}
+
 /// Follows what one open filesystem loses.
 pub struct Watch {
+    superblocks: Superblocks,
     /// Opening the filesystem repaired something no btree's loss explains.
     repaired: bool,
     journal: Journal,
@@ -166,6 +213,7 @@ impl Watch {
         let explained = fs.flags.get(FsFlag::clean_recovery)
             && (0..BTREES).any(|b| fs.btree_lost_data(Btree(b)));
         let watch = Watch {
+            superblocks: Superblocks::new(devs, opts),
             repaired: fs.flags.get(FsFlag::errors_fixed) && !explained,
             journal: journal(fs, devs, opts),
             rootless: rootless(fs),
@@ -209,6 +257,22 @@ impl Watch {
         self.journal.torn
     }
 
+    /// Whether a superblock has no checksum: what it says may be wrong.
+    pub fn unchecked_superblock(&self) -> bool {
+        self.superblocks.unchecked
+    }
+
+    /// What is wrong with the superblocks alone, for a filesystem that was not started.
+    pub fn superblock_damage(&self) -> Option<Damage> {
+        self.superblocks.differ.then(|| Damage {
+            cause: Cause::Damaged { marked: false },
+            found: Found {
+                superblock: true,
+                ..Found::default()
+            },
+        })
+    }
+
     fn look(&self, fs: &Fs) {
         let rcu = rcu::read_lock();
         for (_, b) in fs.btree.cache.nodes.items_from(0, &rcu) {
@@ -227,8 +291,8 @@ impl Watch {
     }
 
     /// Whether something is lost that cannot be tied to single files, so that
-    /// none can be trusted: a btree that all depend on or without its root, or
-    /// what the journal replayed. Data marked as lost before this open is not
+    /// none can be trusted: a btree that all depend on or without its root, what
+    /// the journal replayed, or the superblock. Data marked as lost before this open is not
     /// that: every node in use may be good.
     pub fn untied(&self, fs: &Fs) -> bool {
         let of_all = |b: Btree| {
@@ -238,6 +302,7 @@ impl Watch {
             root || extents || node || fs.btree.cache.roots.error(b.0).is_some()
         };
         self.repaired
+            || self.superblocks.differ
             || self.journal.unverified != 0
             || fs.flags.get(FsFlag::topology_error)
             || (0..BTREES)
@@ -262,6 +327,7 @@ impl Watch {
             .filter(|&b| matters_to(fs, b) && (fs.btree_lost_data(b) || lost_now(b)))
             .collect();
         let found = Found {
+            superblock: self.superblocks.differ,
             repaired: self.repaired,
             journal: self.journal.unverified,
             failed_reads: failed_since(&self.failed_before, &failed_reads(fs)),
@@ -275,7 +341,8 @@ impl Watch {
         }
         let marked = marked(devs, opts);
         let earlier = |b: &Btree| marked & bit(*b) != 0;
-        let new = found.repaired
+        let new = found.superblock
+            || found.repaired
             || found.journal != 0
             || found.failed_reads != 0
             || found.other
@@ -405,6 +472,8 @@ fn gone(made_up: u64, keys: u64, nodes: u64) -> u64 {
 /// What was found, for the line that names it.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Found {
+    /// The copies of a superblock without a checksum do not say the same.
+    superblock: bool,
     /// The open repaired something no btree's loss explains.
     repaired: bool,
     /// Journal entries replayed with a wrong checksum.
@@ -419,7 +488,8 @@ struct Found {
 
 impl Found {
     fn any(&self) -> bool {
-        self.repaired
+        self.superblock
+            || self.repaired
             || self.journal != 0
             || self.failed_reads != 0
             || self.other
@@ -430,6 +500,9 @@ impl Found {
 impl fmt::Display for Found {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut parts = Vec::new();
+        if self.superblock {
+            parts.push("the superblock: its copies differ".to_owned());
+        }
         if self.repaired {
             parts.push("the journal or a btree root, see above".to_owned());
         }
@@ -636,6 +709,24 @@ mod tests {
     }
 
     #[test]
+    fn copies_of_a_superblock_that_differ_are_damage() {
+        let mut w = watch();
+        assert_eq!(w.superblock_damage(), None);
+        w.superblocks.unchecked = true;
+        assert!(w.unchecked_superblock());
+        assert_eq!(w.superblock_damage(), None);
+        w.superblocks.differ = true;
+        let damage = w.superblock_damage().unwrap();
+        assert_eq!(damage.state(), State::Damaged);
+        let said = damage.to_string();
+        assert!(said.starts_with("the image is damaged: "), "{said}");
+        assert!(
+            said.ends_with(" (Damaged: the superblock: its copies differ)"),
+            "{said}"
+        );
+    }
+
+    #[test]
     fn cut_off_changes_matter_unless_it_was_shut_down_cleanly() {
         assert!(matters(Btree::logged_ops, 1, false));
         assert!(!matters(Btree::logged_ops, 1, true));
@@ -709,6 +800,7 @@ mod tests {
 
     fn watch() -> Watch {
         Watch {
+            superblocks: Superblocks::default(),
             repaired: false,
             journal: Journal::default(),
             rootless: 0,

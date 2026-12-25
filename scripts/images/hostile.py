@@ -31,6 +31,7 @@ DEFAULT = ("unclean",)  # for every push: its journal is replayed, and it is qui
 CATS = 2  # files that an export did not give, and as many that it gave, read by cat
 SAYS_DAMAGE = (check.OPEN, check.READ)  # the exit codes that say that the image is damaged, or not to be read
 TOO_BIG, NAME = 8, 7  # a size past the limit; a name that the target does not take
+NO_CHECKSUM = b"note: the superblock has no checksum"  # crates/bcm/src/report.rs
 ZEROES = bytes(check.BLOCK)
 NOTE, FOLDER = "note", "folder not verified"
 SAID = re.compile(rb"^(?:bcm: )?(not read|not verified|not written|left out|too large|not supported|note): /(.*)$", re.M)
@@ -43,6 +44,7 @@ NOTED = "exit 0, other data in a file with a note (G22)"
 UNNAMED = "export: missing, and only the exit code says so"
 LISTED = "list: another entry, and only the exit code says so"
 UNVERIFIED = "rescue: other data under a name with .unverified"
+UNCHECKED = "show-super: another field, and bcm says that the superblock has no checksum"
 LIMITED = "the size it claims is past the limit of the output"
 
 Task = collections.namedtuple("Task", "number seed name how")  # number: which image file of the row is damaged
@@ -106,6 +108,12 @@ def journal(path):
     return [(start * bucket, (start + n) * bucket) for start, n in runs if n]
 
 
+def no_checksum(path):
+    """Whether the superblock of the image @path has no checksum."""
+    with open(path, "rb") as f:
+        return superblock.csum_type(f.read(superblock.SB_OFFSET + superblock.SB_FIELDS), superblock.SB_OFFSET) == 0
+
+
 def touches(how, ranges):
     """Whether the change @how is in one of the byte @ranges."""
     if how[0] == "truncate":
@@ -157,6 +165,7 @@ class Target:
         self.subvolumes = check.subvolumes(bundle.read(entry["ops"]) if entry["ops"] else b"")
         entries = check.without_lost_found(check.listed(self.listing))
         self.truth = {p: dict(e, sha256=data.get(p, "-")) for p, e in entries.items()}
+        self.unchecked = [no_checksum(path) for path in self.images]
         self.journals = [journal(path) for path in self.images] if self.unclean else []
 
     def tasks(self, seeds):
@@ -234,7 +243,8 @@ class Attack:
         except check.Hang as e:
             self.fail("hang", "run", str(e))
         if not self.failures:
-            verdict = ("undecided" if self.undecided[OLDER] or self.undecided[NOTED] else "right" if not any(self.codes) else
+            verdict = ("undecided" if any(self.undecided[what] for what in (OLDER, NOTED, UNCHECKED)) else
+                       "right" if not any(self.codes) else
                        "refused" if set(self.codes) <= {check.OK, check.OPEN} else "damage said")
         return Result(self.task, verdict, self.failures, self.undecided, self.example, self.reader.asked,
                       self.reader.peak)
@@ -254,8 +264,13 @@ class Attack:
 
     def super(self):
         a = self.ask("show-super", "show-super", check.IMAGE)
-        if a and a.code == check.OK and a.out != self.target.super:
-            self.wrong("show-super", a, "not the superblock" + check.first_difference(self.target.super, a.out))
+        if not a or a.code != check.OK or a.out == self.target.super:
+            return
+        difference = check.first_difference(self.target.super, a.out)
+        if self.target.unchecked[self.task.number] and NO_CHECKSUM in a.err:
+            self.count(UNCHECKED, "show-super", difference.lstrip(": "))
+        else:
+            self.wrong("show-super", a, "not the superblock" + difference)
 
     def list(self):
         a = self.ask("list", "list", "-R", check.IMAGE)

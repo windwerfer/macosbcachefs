@@ -184,9 +184,10 @@ impl Image {
             }
             e
         };
+        let as_opened = opts.clone();
         let fs = OpenFs::open(devs.iter().map(|d| d.as_c_str()), &mut opts, key.as_ref())
             .map_err(not_opened)?;
-        let watch = Watch::new(&fs, &devs, &read_only_opts());
+        let watch = Watch::new(&fs, &devs, &as_opened);
         Ok(Image {
             fs,
             devs,
@@ -206,11 +207,17 @@ impl Image {
             .damage(&self.fs, &self.devs, &read_only_opts(), unread)
     }
 
+    /// What the superblocks show alone, which is all that open_super() reads.
+    pub fn superblock_damage(&self) -> Option<Damage> {
+        self.watch.superblock_damage()
+    }
+
     /// What to say of the image though nothing of it is known to be lost.
     pub fn notes(&self) -> Notes {
         let (given, devices) = devices_given(&self.fs);
         Notes {
             torn: self.watch.torn(),
+            unchecked_superblock: self.watch.unchecked_superblock(),
             missing: not_all_given(given, devices),
         }
     }
