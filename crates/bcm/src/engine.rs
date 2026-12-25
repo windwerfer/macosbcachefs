@@ -683,29 +683,32 @@ impl Tree for Image {
     }
 
     fn evidence(&self, (inum, bi): File<'_>) -> Evidence {
-        let mut keys = vec![
-            (
-                Btree::inodes,
-                spos(0, inum.inum, 0)..=spos(0, inum.inum, u32::MAX),
-            ),
-            (
-                Btree::extents,
-                spos(inum.inum, 0, 0)..=spos(inum.inum, u64::MAX, u32::MAX),
-            ),
-        ];
+        let mut keys = vec![(
+            Btree::extents,
+            spos(inum.inum, 0, 0)..=spos(inum.inum, u64::MAX, u32::MAX),
+        )];
         let (doubt, unchecked) = self.extents(inum, bi, &mut keys);
-        let index = if self.watch.untied(self.fs()) {
-            Some(ALL.to_owned())
-        } else {
+        let index = self.inode_evidence(inum).index.or_else(|| {
             let bad = |k: &&(Btree, _)| origin::damaged(self.fs(), k.0, &k.1);
             keys.iter().find(bad).map(|k| k.0.to_string())
-        };
+        });
         let extents = Evidence {
             index,
             unchecked,
             ..Evidence::of_the_extents(doubt, self.damaged())
         };
         extents.and(self.cut_off(inum))
+    }
+
+    fn inode_evidence(&self, file: SubvolInum) -> Evidence {
+        let inode = spos(0, file.inum, 0)..=spos(0, file.inum, u32::MAX);
+        if self.watch.untied(self.fs()) {
+            Evidence::of_the_index(ALL)
+        } else if origin::damaged(self.fs(), Btree::inodes, &inode) {
+            Evidence::of_the_index(&Btree::inodes.to_string())
+        } else {
+            Evidence::default()
+        }
     }
 
     fn names_back(&self, (dir, dir_u): File<'_>, name: &[u8]) -> Evidence {

@@ -199,13 +199,15 @@ fn list(
         let line = entry(img, leaf(path).to_vec(), inum, &bi);
         let line = line.map_err(|e| of(path, e))?.line();
         write_out(out, format!("{line}\n").as_bytes())?;
-        return whole(img, inum, &bi).map_err(|e| of(path, e));
+        let sure = whole(img, inum, &bi).and_then(|()| img.inode_evidence(inum).refused());
+        return sure.map_err(|e| of(path, e));
     }
     walk(img, path, (inum, bi), recursive, report, &mut |e| {
         e.entry.refused()?;
         let line = entry(img, e.path.clone(), e.inum, &e.inode)?.line();
         write_out(out, format!("{line}\n").as_bytes())?;
-        whole(img, e.inum, &e.inode)
+        whole(img, e.inum, &e.inode)?;
+        Ok(img.inode_evidence(e.inum))
     })
 }
 
@@ -448,6 +450,35 @@ mod tests {
             assert_eq!((e.class, &out[..]), (Class::Read, &b"12"[..]));
             assert_eq!(e.msg, format!("/f: {index} ({what})"));
         }
+    }
+
+    #[test]
+    fn an_entry_whose_inode_nobody_can_verify_is_listed_and_named() {
+        let img = TestTree::new()
+            .dir("d")
+            .unverified("d")
+            .file("d/f", b"1")
+            .unverified_by("d/f", doubt::ALL)
+            .file("data", b"1")
+            .unverified_by("data", "extents")
+            .file("good", b"1");
+        let (code, paths, said) = listed(&img);
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(paths, ["d", "data", "good", "d/f"]);
+        let why = "the index that leads to it is damaged, or not all of it could be read";
+        let want = [
+            format!("bcm: not verified: /d: {why} (inodes)"),
+            format!("bcm: not verified: /d/f: {why} (all of it)"),
+            "bcm: listed, but not verified, in all: 2. Size, mode and time may be wrong.".into(),
+        ];
+        assert_eq!(said.lines().collect::<Vec<_>>(), want);
+
+        let path = [b"d".to_vec(), b"f".to_vec()];
+        let mut out = Vec::new();
+        let (code, said) = ended(|report| list(&img, &path, false, &mut out, report));
+        assert_eq!(code, 6, "{said}");
+        assert!(out.ends_with(b"f\n"));
+        assert_eq!(said, format!("bcm: /d/f: {why} (all of it)\n"));
     }
 
     #[test]

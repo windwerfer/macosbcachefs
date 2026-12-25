@@ -139,7 +139,9 @@ fn planned(img: &dyn Tree, path: &[Vec<u8>], report: &mut Report<'_>) -> Result<
     }
     let mut plan = Plan::new((top, &top_u), img.memory());
     report.keep();
-    let read = walk(img, path, (top, top_u), true, report, &mut |e| plan.add(e));
+    let read = walk(img, path, (top, top_u), true, report, &mut |e| {
+        plan.add(e).map(|()| Evidence::default())
+    });
     read.map_err(|e| match e.class {
         Class::TooBig => of(path, Error::new(e.class, e.msg + "; nothing was written")),
         _ => e,

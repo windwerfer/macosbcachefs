@@ -53,7 +53,7 @@ are that image with one kind of damage:
 |---|---|
 | `wrong-entries` | entries that lead to another file, folder or subvolume; entries of another type than their inode; a lost name of a hard link; a symlink without its data, and one shorter than its inode says |
 | `cut-off`, `cut-off-clean` | files of which a truncate, an insert or a collapse was begun; without and with a clean shutdown. A fourth file, whose insert was finished, is right |
-| `damaged-inodes` | one bit in a btree node of the inodes: the mode of one folder. Everything with its inode in that node cannot be verified |
+| `damaged-inodes` | one bit in a btree node of the inodes: the mode of one folder. Everything with its inode in that node cannot be verified; `list` has to name it, the first 100, and nothing else |
 
 There **every** difference from `trust` is a line of `scripts/images/expected.tsv`, by hand from the generator's ops: what
 `list -R` names and leaves out, what `cat` refuses, what `export` leaves out and `--rescue` saves. All else must be right, with
@@ -103,7 +103,7 @@ the export did not give and two that it gave. **A failure is:**
 | an older state, with and without a word from `bcm` | Only in the row `unclean`, only if the damage is in the journal, and only if the exit code is 0, or 5 from `cat`: a journal without its last entries looks as if they had never been written. A file may be missing or shorter there; one that never was in the row, or has its full size and other data, is a failure. The journal of a filesystem that was shut down cleanly is not read, so in all other rows any other state is a failure. With a journal of which nothing is left the btrees can also hold a newer state: `bcm` knows of that damage, and has to name each file and folder that is not right |
 | another line of `show-super`, exit code 0 | Only for an image file whose superblock has no checksum, and only if `bcm` says so: [G37](gaps.md) |
 | other data in a file with a note, exit code 0 | [G22](gaps.md) |
-| something missing, or another line in a listing, with only the exit code to say so | exit code 6 is for the whole image; how much more `bcm` could name is not known here |
+| something missing, or another line in a listing, with only the exit code to say so | exit code 6 is for the whole image; how much more `bcm` could name is not known here. `list` names an entry whose inode it cannot verify, but only the first 100: such a line is not counted |
 | other data under a name with `.unverified` | the name says that nobody could check it |
 | a size past the output limit | exit code 8: the size may be right |
 

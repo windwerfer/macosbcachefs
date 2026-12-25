@@ -2,6 +2,9 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: `bcm list` names each entry whose inode nobody can verify, by what `export` asks too: the nodes that lead to the
+  inode, and damage that is tied to no file. It prints the line all the same. That is one more look at those nodes for each entry,
+  on a sound image too: a cheaper test first could miss a node whose damage is seen only when it is read.
 - 2026-12-25: A path that is not found gives exit code 6 if anything a path is looked up through is known to be damaged,
   anywhere in the image: the four btrees of names, inodes, subvolumes and snapshots, the journal or the superblock. Whether it is
   the very node is not asked: a wrong 6 on a damaged image costs less than a wrong 5. Damage to the data alone leaves it 5.

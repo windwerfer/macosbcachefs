@@ -52,3 +52,7 @@ One short entry per finished piece of work, append-only, oldest first.
 - 2026-12-25, goal 1: the RCU stress test passed on Apple Silicon, and fails there without its fence ([works](../works.md)).
 - 2026-12-25, goal 1: nine fixes for damaged images from the sibling ports, `patches/0015` to `0023`, and `0004` in its newer
   form; built and tested on Linux, not yet run on a Mac ([works](../works.md)).
+- 2026-12-25, goal 2: what the damaged copies showed in `bcm`: a superblock without a checksum is said, a name that damage may hide
+  is no "not found", an export that could read nothing has last words, `list` names what it cannot verify, and `export` a folder
+  with a wrong entry below a doubted one ([choices](choices.md), [G37](../gaps.md)). `hostile.py` follows. Only the tests of the
+  image check ran; the reader is not compiled yet.

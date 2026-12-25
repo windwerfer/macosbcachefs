@@ -294,8 +294,9 @@ class Attack:
                 self.wrong("list", a, "%d entries are not right%s" % (
                     len(other), check.first_difference(self.target.listing, text)))
         else:
+            says = spoken(a.err)
             for path in other:
-                if path in got:
+                if path in got and not says.get(path, set()) - {NOTE}:
                     self.count(LISTED, "list", esc(path))
 
     def subvolumes(self):

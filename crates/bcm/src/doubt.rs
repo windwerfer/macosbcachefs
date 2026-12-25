@@ -177,14 +177,16 @@ impl Evidence {
         why
     }
 
+    /// All reasons in one, for a command that does not ask for missing disks.
+    pub fn why(&self) -> String {
+        self.reasons("damaged, or not all of it could be read")
+            .join("; ")
+    }
+
     /// An error, if there is anything.
     pub fn refused(&self) -> Result<()> {
         match self.verdict() {
-            Some(_) => Err(Error::new(
-                Class::Read,
-                self.reasons("damaged, or not all of it could be read")
-                    .join("; "),
-            )),
+            Some(_) => Err(Error::new(Class::Read, self.why())),
             None => Ok(()),
         }
     }

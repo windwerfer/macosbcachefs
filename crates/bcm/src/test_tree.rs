@@ -445,6 +445,12 @@ impl Tree for TestTree {
         .and(self.cut_off(file.0))
     }
 
+    fn inode_evidence(&self, file: SubvolInum) -> Evidence {
+        let index = self.nodes[&file.inum].unverified;
+        let of_it = index.map(Evidence::of_the_index);
+        of_it.filter(Evidence::of_the_inodes).unwrap_or_default()
+    }
+
     fn names_back(&self, dir: Inode<'_>, name: &[u8]) -> Evidence {
         let mut entries = self.nodes[&dir.0.inum].entries.iter();
         let inum = entries.find(|e| e.0 == name).map(|e| e.1);

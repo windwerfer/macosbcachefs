@@ -413,6 +413,12 @@ impl<'a> Report<'a> {
                     self.unread
                 ));
             }
+            if self.unverified != 0 {
+                words.push(format!(
+                    "listed, but not verified, in all: {}. Size, mode and time may be wrong.",
+                    self.unverified
+                ));
+            }
             words.extend(damage);
             words.extend(done.err().map(|e| e.msg));
         }

@@ -132,7 +132,7 @@ mod tests {
         ended(|report| {
             walk(img, &[], top, true, report, &mut |e| {
                 paths.push(e.path.clone());
-                plan.add(e)
+                plan.add(e).map(|()| Evidence::default())
             })
         });
         plan.count();

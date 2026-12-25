@@ -64,6 +64,10 @@ pub trait Tree {
     /// Why @file cannot be trusted though all of it could be read.
     fn evidence(&self, file: File<'_>) -> Evidence;
 
+    /// Whether the part of the index that holds the inode of @file is damaged: its
+    /// size, mode and time may be wrong then.
+    fn inode_evidence(&self, file: SubvolInum) -> Evidence;
+
     /// What there is against the entry @name of directory @dir: whether what it
     /// leads to knows of it (trust.rs).
     fn names_back(&self, dir: File<'_>, name: &[u8]) -> Evidence;
@@ -321,7 +325,8 @@ impl Folders {
 
 /// Every entry below the directory @top, at path @at, given to @visit: depth
 /// first in byte order. One that cannot be read, or that @visit cannot, is
-/// noted in @report and the walk goes on; but there is none without @top. Each
+/// noted in @report and the walk goes on; but there is none without @top. So is one
+/// that was given though nobody can verify it, for which @visit gives the reasons. Each
 /// directory is entered once: one reached twice is damage, not a reason to loop.
 /// One with something against its entry, which is for @visit to say, is entered
 /// last, and only if no other entry led to it.
@@ -333,7 +338,7 @@ pub fn walk(
     top: (SubvolInum, InodeUnpacked),
     recursive: bool,
     report: &mut Report<'_>,
-    visit: &mut dyn FnMut(&Entry) -> Result<()>,
+    visit: &mut dyn FnMut(&Entry) -> Result<Evidence>,
 ) -> Result<()> {
     let mut folders = Folders {
         seen: HashSet::from([(top.0.subvol, top.0.inum)]),
@@ -358,7 +363,7 @@ pub fn walk(
         for listed in entries {
             let path = join(&dir.path, &listed.name);
             let shown = below(at, &path);
-            let mut folder = false;
+            let (mut folder, mut unsure) = (false, Evidence::default());
             let found = child(img, (dir.inum, &dir.inode), dir.nth, &listed, path);
             let visited = found.and_then(|e| {
                 folder = e.kind == Kind::Dir;
@@ -370,7 +375,7 @@ pub fn walk(
                     ));
                 }
                 nth += 1;
-                visit(&e)?;
+                unsure = visit(&e)?;
                 if !recursive || !folder {
                     return Ok(());
                 }
@@ -394,6 +399,9 @@ pub fn walk(
                 }
                 Ok(())
             });
+            if let Some(verdict) = unsure.verdict() {
+                report.bad_file(&shown, verdict, false, unsure.why());
+            }
             report.past_unread(&shown, visited, folder)?;
         }
         folders.stack.extend(subdirs.into_iter().rev());

@@ -93,7 +93,7 @@ def answer(command, args, secret):
         return REFUSED, b"", "wrong passphrase"
     code, says = row["code"], row["says"]
     if command == "list":
-        return code, row["listing"].encode(), says
+        return code, row["listing"].encode(), in_short(says + row["says_list"])
     if command == "subvolumes":
         return code, row["subvolumes"].encode(), says
     if command == "export":

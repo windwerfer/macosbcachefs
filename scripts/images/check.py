@@ -633,7 +633,17 @@ class Row:
         if self.name in PLANNED:
             for path in sorted(set(NOT_READ.findall(a.err))):
                 self.differs("list", "not read: " + path.decode())
+        self.unverified_entries(a.err)
         self.said("list", a.err)
+
+    def unverified_entries(self, err):
+        """That a listing names what has its inode in the damaged node, all of it or as many as it names, and nothing else."""
+        got = {path for what, path in named(err) if what == "not verified"}
+        for path in sorted(got - self.in_node):
+            self.differs("list", "not verified: " + path.decode("utf-8", "replace"))
+        want = min(len(self.in_node), MAX_NAMED)
+        if len(got & self.in_node) != want:
+            self.differs("list", "%d entries in the damaged node are named, not %d" % (len(got & self.in_node), want))
 
     def readable(self, got):
         """What the row must give, and @got, without what may be there or not: in a damaged row the unreadable

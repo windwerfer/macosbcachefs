@@ -31,10 +31,11 @@ zero blocks sparse where the host can. It never overwrites
 a file: one that is there already ends it, and so does a full disk.
 
 What a damaged image does not give is left out: list and export name it on
-stderr (the first 100) and exit with 6. Export ends with how many files it copied
-and how many it skipped, and lists those in bcm-skipped.txt in dir (at most
-16 MiB; bcm-skipped-2.txt and so on if the image or dir has that name). If it
-stopped early (a full disk), it says where: what comes after that is not listed.
+stderr (the first 100) and exit with 6. List also names there what it prints but
+cannot verify. Export ends with how many files it copied and how many it
+skipped, and lists those in bcm-skipped.txt in dir (at most 16 MiB;
+bcm-skipped-2.txt and so on if the image or dir has that name). If it stopped
+early (a full disk), it says where: what comes after that is not listed.
 It skips two kinds. A damaged file: its data cannot all be read, or is known not
 to be all. And a file that cannot be verified: it reads well, but the index that
 leads to it is damaged, so nobody can tell whether it is right; probably it is.
