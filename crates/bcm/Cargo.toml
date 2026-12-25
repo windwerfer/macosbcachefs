@@ -3,7 +3,7 @@
 [package]
 name = "bcm"
 version = "0.1.0"
-description = "macosbcachefs image reader: show-super, list, cat and export on a bcachefs image file, read-only"
+description = "macosbcachefs image reader: show-super, list, cat, export and mount on a bcachefs image file, read-only"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,9 +13,9 @@ publish = false
 [dependencies]
 bcachefs-kernel = { path = "../../bcachefs-tools/fs" }
 bcm-core = { path = "../bcm-core" }
-# close() with its error, which neither std nor rustix gives without `unsafe`
-nix = { version = "0.31.3", default-features = false }
-rustix = { version = "1.1.4", features = ["fs", "stdio"] }
+# close() with its error, and waiting for a signal, which neither std nor rustix gives without `unsafe`
+nix = { version = "0.31.3", default-features = false, features = ["signal"] }
+rustix = { version = "1.1.4", features = ["fs", "process", "stdio"] }
 zeroize = "1"
 
 [lints]
