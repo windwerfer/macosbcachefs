@@ -307,6 +307,15 @@ HOSTILE_TRUTHS = [
      "not decided: %s: 2 times in 1 variants, first in: v1.40-plain, image 0" % hostile.UNNAMED),
     ("a listing with exit 6", "v1.40-plain", [{"command": "list", "code": 6, "err": "x", "out": ["-> nowhere", "-> x"]}],
      "not decided: " + hostile.LISTED),
+    ("an entry is missing in a listing with exit 6", "v1.40-plain",
+     [{"command": "list", "code": 6, "err": "x", "out": [r"^" + FIRST, ""]}],
+     "not decided: %s: 1 times in 1 variants" % hostile.UNLISTED),
+    ("a missing entry of a listing is named", "v1.40-plain",
+     [{"command": "list", "code": 6, "err": "bcm: not read: /modes: x\n", "out": [r"^" + FIRST, ""]}], "of memory: damage said 1"),
+    ("other data under a name that says so", "v1.40-plain",
+     [{"command": "rescue", "code": 6, "err": ENDED,
+       "tree": [["mkdir", "modes"], ["write", "modes/readonly.unverified", "x"]],
+       "more": "bcm: not verified: /modes/readonly: x\n"}], "not decided: " + hostile.UNVERIFIED),
     ("a wrong entry of a listing is named", "v1.40-plain",
      [{"command": "list", "code": 6, "err": "bcm: not verified: /modes/readonly: x\n",
        "out": [r"0444(?= " + FIRST + ")", "0445"]}], "of memory: damage said 1"),
@@ -607,6 +616,10 @@ class Test(unittest.TestCase):
                 code, out = self.attack_once(row)
                 self.assertEqual(code, 0, out)
                 self.assertIn(text, out)
+                recipe = any("not decided: " + what in out for what in hostile.RECIPES + (hostile.NOTED,))
+                self.assertEqual("recipes: " in out, recipe, out)
+                if text.startswith("of memory"):
+                    self.assertNotIn("not decided", out)
 
     def test_an_older_state(self):
         """Right only where the journal is damaged, and not with a file that never was."""

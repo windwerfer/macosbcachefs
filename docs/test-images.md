@@ -107,7 +107,7 @@ the export did not give and two that it gave. **A failure is:**
 | other data under a name with `.unverified` | the name says that nobody could check it |
 | a size past the output limit | exit code 8: the size may be right |
 
-A failure and an older state are printed with a **recipe**: row, number of the image file, seed, variant, and the size or the
+A failure, an older state, a note, and what only the exit code or a name with `.unverified` tells are printed with a **recipe**: row, number of the image file, seed, variant, and the size or the
 bits. `--row ROW --seed SEED --variant NAME` makes it again, **on the same bundle only**: `format` gives each new bundle other
 images, so keep the bundle of a failure. The size and bits alone are enough to change a copy of the image by hand.
 

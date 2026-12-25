@@ -44,10 +44,12 @@ OLDER_SAID = "an older state, and bcm says so"
 OLDER = "an older state without a word: the damage is in the journal"
 NOTED = "exit 0, other data in a file with a note (G22)"
 UNNAMED = "export: missing, and only the exit code says so"
+UNLISTED = "list: missing, and only the exit code says so"
 LISTED = "list: another entry, and only the exit code says so"
 UNVERIFIED = "rescue: other data under a name with .unverified"
 UNCHECKED = "show-super: another field, and bcm says that the superblock has no checksum"
 LIMITED = "the size it claims is past the limit of the output"
+RECIPES = (UNNAMED, UNLISTED, LISTED, UNVERIFIED)  # said to be damaged, but worth a look
 
 Task = collections.namedtuple("Task", "number seed name how")  # number: which image file of the row is damaged
 Result = collections.namedtuple("Result", "task verdict failures undecided example runs peak")
@@ -311,10 +313,13 @@ class Attack:
             if other or not self.may_be_older:
                 self.wrong("list", a, "%d entries are not right%s" % (
                     len(other), check.first_difference(self.target.listing, text)))
-        else:
+        elif a.code == check.READ:
             says = spoken(a.err)
             for path in other:
-                if path in got and not says.get(path, set()) - {NOTE}:
+                if path not in got:
+                    if not missing_is_said(says, path):
+                        self.count(UNLISTED, "list", esc(path))
+                elif not says.get(path, set()) - {NOTE}:
                     self.count(LISTED, "list", esc(path))
 
     def subvolumes(self):
@@ -443,7 +448,7 @@ class Tally:
         self.hung += any(kind == "hang" for kind, _, _ in r.failures)
         for what, n in r.undecided.items():
             self.undecided[what].append((n, "%s: %s" % (name, r.example[what])))
-        if r.failures or r.verdict == "undecided":
+        if r.failures or r.verdict == "undecided" or any(r.undecided[what] for what in RECIPES):
             self.recipes.append("%s\t%d\t%s\t%s" % (target.name, r.task.number, r.task.seed,
                                                     hostile.line(r.task.name, r.task.how).rstrip("\n")))
 
