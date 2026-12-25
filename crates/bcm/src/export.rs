@@ -198,8 +198,9 @@ enum Failed<'a> {
     Host(io::Error),
     /// The host does not take its name, or has it already for another entry: why.
     Name(String),
-    /// It is good, and good files are not wanted.
-    LeftOut,
+    /// It is good, and good files are not wanted; whether the target has it from an
+    /// export before.
+    LeftOut(bool),
     /// There is no room for it in the output limit: why.
     TooLarge(String),
     /// It is whole, but under the name of a part, this one.
@@ -289,7 +290,10 @@ impl<'a> Export<'a> {
         match why {
             Failed::Above => {}
             Failed::Folder(dir, why) => return self.failed(dir, *why, report),
-            Failed::LeftOut => self.files.left_out += 1,
+            Failed::LeftOut(there) => {
+                self.files.left_out += 1;
+                self.files.absent += u64::from(!there);
+            }
             Failed::TooLarge(why) => report.too_large(&path, why),
             Failed::Bad(verdict, kept, why) => {
                 if kept {
@@ -408,6 +412,26 @@ impl<'a> Export<'a> {
         }
     }
 
+    /// What to say of the good file or link @e where only the others are saved: an
+    /// export before gave it, unless the target does not take its name, or has it
+    /// already for another entry.
+    fn good_one(&mut self, e: &'a Planned) -> Failed<'a> {
+        if self.folder(e.above) != Folder::There {
+            return Failed::LeftOut(false);
+        }
+        let Ok(spot) = self.spot(e) else {
+            return Failed::LeftOut(false);
+        };
+        match self.target.id(spot.dir.as_fd(), &spot.name) {
+            Ok(id) => match self.enter(e, id) {
+                Ok(()) => Failed::LeftOut(true),
+                Err(why) => why,
+            },
+            Err(why) if refuses_name(&why) => self.refused(&spot, why),
+            Err(_) => Failed::LeftOut(false),
+        }
+    }
+
     /// The directory with this @id is @e's, unless it is another's.
     fn enter(&mut self, e: &'a Planned, id: Id) -> Done<'a, ()> {
         match self.ours.get(&id) {
@@ -511,7 +535,7 @@ impl<'a> Export<'a> {
             }
         };
         match lost.verdict() {
-            None if !self.how.good() => return Err(Failed::LeftOut),
+            None if !self.how.good() => return Err(self.good_one(e)),
             None => {}
             Some(Verdict::Unverified) if self.how.rescue => {
                 return Err(self.save_link(e, &to, &lost, report));
@@ -631,7 +655,7 @@ impl<'a> Export<'a> {
     fn file(&mut self, e: &'a Planned, report: &mut Report<'_>) -> Done<'a, Evidence> {
         if !self.how.good() {
             if !self.to_rescue(e) {
-                return Err(Failed::LeftOut);
+                return Err(self.good_one(e));
             }
             let size = e.inode.bi_size;
             if size > self.room {
@@ -2890,6 +2914,56 @@ mod tests {
         }
         assert_eq!(code, 3, "{said}");
         assert!(said.contains("allow writing to its folder, or export with --rescue --all"));
+    }
+
+    #[test]
+    fn a_rescue_names_again_what_an_export_before_left_out_for_its_name() {
+        const ONLY: How = How {
+            all: false,
+            ..RESCUE
+        };
+        let long = "n".repeat(256);
+        let img = TestTree::new()
+            .file("README", b"first")
+            .file("Readme", b"second")
+            .file("a", b"1")
+            .file(&long, b"1");
+        let to = Scratch::new("left-out-before");
+        assert_eq!(exported_by(&AppleLike, &img, &to).0, 7);
+        let (code, said) = ended(|report| export(&img, &AppleLike, &[], &to.0, ONLY, report));
+        assert_eq!(code, 7, "{said}");
+        assert!(said.contains("bcm: left out: /Readme: "), "{said}");
+        assert!(
+            said.contains(&format!("bcm: left out: /{long}: ")),
+            "{said}"
+        );
+        assert!(!said.contains("nothing to rescue"), "{said}");
+        assert!(said.contains("\n  2 good files left out: "), "{said}");
+
+        let img = TestTree::new().file("a", b"1").dir("d").file("d/b", b"2");
+        let to = Scratch::new("nothing-before");
+        for (before, last) in [
+            (
+                false,
+                "2 of these are not in this folder from an export before",
+            ),
+            (
+                true,
+                "2 good files left out: --rescue --all copies them too",
+            ),
+        ] {
+            if before {
+                exported(&img, &to);
+            }
+            let (code, said) = ended(|report| export(&img, &System, &[], &to.0, ONLY, report));
+            assert_eq!(code, 0, "{said}");
+            assert_eq!(
+                said.contains("There is nothing to rescue."),
+                before,
+                "{said}"
+            );
+            assert!(said.trim_end().ends_with(last), "{said}");
+        }
     }
 
     #[test]

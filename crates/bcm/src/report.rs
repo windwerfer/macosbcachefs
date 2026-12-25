@@ -439,6 +439,7 @@ mod tests {
         unchecked: 0,
         noted: 0,
         left_out: 0,
+        absent: 0,
     };
 
     /// An export's list, and all it said, that met what @met notes.

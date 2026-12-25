@@ -2,6 +2,9 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: `bcm export --rescue` alone looks for each good file in the target: one whose name the target does not take, or holds
+  for another's, is named again with exit code 7, and those that are not there are counted, exit code 0, as a rescue into a
+  folder of its own is no error. "There is nothing to rescue" is said only if all good files are there.
 - 2026-12-25: `bcm export` holds each entry with its own name and the number of its directory, not with its path, and at most 4 GiB
   of them: a deep or invented tree must not take all memory of a Mac, and a real one of some millions of files still goes
   through ([G23](../gaps.md)). The names beside a file are read from the image again when they are needed.
