@@ -44,7 +44,7 @@ names: a damaged file is NAME.incomplete, each part at its place, zeroes for wha
 could not be read; one that cannot be verified is photo.unverified.jpg. The exit
 code stays 6. bcm repairs nothing: copy a dying disk with ddrescue first, then
 give bcm the copy.
-A large file that export was writing when it was killed is NAME.incomplete too.
+The file that export was writing when it was killed is NAME.incomplete too.
 
 Export gives files and directories their permissions and the time of their last
 change, but not their owner, nor setuid, setgid and sticky. Symlinks are written as

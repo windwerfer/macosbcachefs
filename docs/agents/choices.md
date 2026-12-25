@@ -2,6 +2,9 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-25: Every exported file, however small, is written as `NAME.incomplete` and renamed when it is whole, at the price of
+  a rename each: a killed export must not leave a short `photo.jpg`. Where the target takes no such name the part is
+  `bcm-1.tmp`, which never stays; so nothing is written under its own name any more, and nothing is read twice.
 - 2026-12-25: The test images are made in CI's Linux engine job, which has the engine built already, and the Macs check them
   with the `bcm` that `test-macos.sh` built. All rows run on every Mac until a run shows that the time matters.
 - 2026-12-25: What a Mac's volume does is written down by hand and tried, not found out and accepted: a wrong guess fails.
