@@ -13,7 +13,7 @@ use bcm_core::error::{self, Class, Error};
 use bcm_core::listing::Kind;
 use bcm_core::names::{escape, shorten};
 use bcm_core::rpc::{AUTH_SYS, Call, NoCall, Reader, Refusal, Writer};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 const PROGRAM: u32 = 100_003;
@@ -44,6 +44,8 @@ const LISTINGS: usize = 4;
 const PIECES: usize = 4;
 /// The most files, or names, of which is kept what became of them.
 const MAX_KNOWN: usize = 1 << 16;
+/// The most inodes kept.
+const MAX_INODES: usize = 1 << 13;
 
 /// nfsstat3; mountstat3 has the same numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +137,8 @@ pub struct Server<'a, 'e> {
     good: HashSet<SubvolInum>,
     /// What was refused and reported: files and directories, and names in them.
     refused: HashSet<(SubvolInum, Option<Vec<u8>>)>,
+    /// As the image has them: almost every call needs that of its file.
+    inodes: HashMap<SubvolInum, InodeUnpacked>,
     listings: VecDeque<(SubvolInum, Rc<Listing>)>,
     pieces: VecDeque<(SubvolInum, u64, Rc<Vec<u8>>)>,
     unmounted: bool,
@@ -155,6 +159,7 @@ impl<'a, 'e> Server<'a, 'e> {
             damaged: false,
             good: HashSet::new(),
             refused: HashSet::new(),
+            inodes: HashMap::new(),
             listings: VecDeque::new(),
             pieces: VecDeque::new(),
             unmounted: false,
@@ -349,8 +354,22 @@ impl<'a, 'e> Server<'a, 'e> {
     }
 
     fn inode(&mut self, inum: SubvolInum) -> Result<InodeUnpacked, Status> {
+        if let Some(bi) = self.inodes.get(&inum) {
+            return Ok(*bi);
+        }
         let img = self.img;
-        img.inode(inum).map_err(|e| self.refuse(inum, None, &e.msg))
+        let read = img.inode(inum);
+        let bi = read.map_err(|e| self.refuse(inum, None, &e.msg))?;
+        self.keep(inum, bi);
+        Ok(bi)
+    }
+
+    /// Only the inode: what there is against its file is asked for each time.
+    fn keep(&mut self, inum: SubvolInum, bi: InodeUnpacked) {
+        if self.inodes.len() >= MAX_INODES {
+            self.inodes.clear();
+        }
+        self.inodes.insert(inum, bi);
     }
 
     /// The attributes of @file (fattr3), unless they may be wrong.
@@ -415,7 +434,11 @@ impl<'a, 'e> Server<'a, 'e> {
             img.names_back(dir, name).refused()?;
             Ok(Some((inum, bi)))
         };
-        found().map_err(|e| self.refuse(dir.0, Some(name), &e.msg))
+        let found = found().map_err(|e| self.refuse(dir.0, Some(name), &e.msg))?;
+        if let Some((inum, bi)) = found {
+            self.keep(inum, bi);
+        }
+        Ok(found)
     }
 
     fn lookup(&mut self, dir: File<'_>, name: &[u8], out: &mut Writer) -> Result<(), Status> {
@@ -1148,6 +1171,21 @@ mod tests {
         assert_eq!(code, 7, "{said}");
         assert_eq!(said.matches("bcm: left out: inode 1:").count(), 1, "{said}");
         assert!(said.ends_with("bcm: left out, in all: 1\n"), "{said}");
+    }
+
+    #[test]
+    fn the_inode_of_a_file_is_read_once() {
+        let img = tree();
+        served(&img, |c| {
+            let f = c.at("d/f");
+            let before = img.inodes_read();
+            for _ in 0..3 {
+                c.ok(1, &[Bytes(&f)]);
+                c.ok(4, &[Bytes(&f), N(READ)]);
+                c.read(&f, 0, 5);
+            }
+            assert_eq!(img.inodes_read(), before);
+        });
     }
 
     #[test]

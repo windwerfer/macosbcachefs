@@ -66,6 +66,7 @@ pub struct TestTree {
     /// The entries that their inodes do not know, by directory and name.
     wrong: HashSet<(u64, Vec<u8>)>,
     reads: Cell<u64>,
+    inodes_read: Cell<u64>,
     /// What cuts() says, if not the truth.
     cuts: Option<Vec<u64>>,
     memory: u64,
@@ -85,6 +86,7 @@ impl TestTree {
             disk_missing: false,
             wrong: HashSet::new(),
             reads: Cell::new(0),
+            inodes_read: Cell::new(0),
             cuts: None,
             memory: MAX_MEMORY,
             cut_offs_unread: false,
@@ -241,6 +243,11 @@ impl TestTree {
         self.reads.get()
     }
 
+    /// How many inodes were asked for.
+    pub fn inodes_read(&self) -> u64 {
+        self.inodes_read.get()
+    }
+
     /// A file whose inode says @size, without data.
     pub fn file_of(self, path: &str, size: u64) -> Self {
         let node = Node {
@@ -354,6 +361,7 @@ fn unless(fails: bool, what: &str) -> Result<()> {
 
 impl Tree for TestTree {
     fn inode(&self, inum: SubvolInum) -> Result<InodeUnpacked> {
+        self.inodes_read.set(self.inodes_read.get() + 1);
         let node = self.node(inum)?;
         Ok(InodeUnpacked {
             bi_mode: umode_t(node.mode),

@@ -5,6 +5,8 @@ Engineering choices agents made on their own, dated, newest first, one or two li
 - 2026-12-25: A symlink that macOS's NFS client would cut is refused with `NFS3ERR_NAMETOOLONG`, not with an I/O error, as nothing is damaged;
   APFS says the same of such a target. RFC 1813 does not list it for READLINK, but the client hands the number on. `bcm` ends
   with exit code 7, as an export that leaves such a link out.
+- 2026-12-25: The server of `bcm mount` keeps up to 8192 inodes: almost every call needs that of its file. What there is against a file
+  is still asked for each time. Entries of folders are not kept: whether macOS asks for one twice is to be counted first.
 - 2026-12-25: The first mount experiment is NFS version 3, not 4: its calls stand alone and are few, while 4 needs a state of open files
   and locks. For its locks macOS can be told to keep them itself (`locallocks`).
 - 2026-12-25: It listens on a local socket only, never on TCP ([why](../architecture.md)). Apple's man page does not name that way, so
