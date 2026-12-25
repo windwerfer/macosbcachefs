@@ -189,7 +189,7 @@ fn copies_differ(dev: &CString, opts: &OptsGiven, newest: &SbHandle) -> bool {
     let first = u64::from(Sb::SECTOR);
     let others = copies.map(|at| at.get()).filter(|&at| at != first);
     std::iter::once(first).chain(others).any(|at| {
-        let mut opts = opts.clone();
+        let mut opts = *opts;
         opts.set_sb(at);
         read_super_silent(dev, &mut opts).is_ok_and(|mut copy| {
             let same_age = copy.sb().seq.get() == newest.sb().seq.get();

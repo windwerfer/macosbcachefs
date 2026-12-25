@@ -183,7 +183,7 @@ impl Image {
             }
             e
         };
-        let as_opened = opts.clone();
+        let as_opened = opts;
         let fs = OpenFs::open(devs.iter().map(|d| d.as_c_str()), &mut opts, key.as_ref())
             .map_err(not_opened)?;
         let watch = Watch::new(&fs, &devs, &as_opened);
