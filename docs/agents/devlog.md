@@ -94,3 +94,4 @@ One short entry per finished piece of work, append-only, oldest first.
 - 2026-12-26, goal 2: the look at the journal's buckets ends where only older ones follow ([G55](../gaps.md), [choices](choices.md)); a
   journal with much space never written or discarded is still read bucket by bucket. Only rustfmt ran on it; it is not compiled yet.
 - 2026-12-26, goal 2: a clock set back during the last use no longer hides a lost flush, from a review of these two ([choices](choices.md)). `check.py` no longer calls a rescued link wrong because another one has the same target: that depended on which inodes a new bundle put into the damaged node.
+- 2026-12-26, goal 3: `bcm mount` merged into `main` after its fifth run on macOS 15 Intel passed ([works](../works.md)). Not yet run on Apple Silicon.

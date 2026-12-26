@@ -29,12 +29,22 @@ The cloud computer, Linux x86_64, `bcm` at 4676a8d, debug build unless said othe
 - **A journal of 4096 buckets,** `bcm list -R`, release build, median of five: 0.387 s, before the look at every bucket (d255ea8) 0.242 s. The
   image file was sparse, most buckets holes: it says nothing about a hard disk ([G55](gaps.md)).
 
+## `bcm mount` on a Mac, the fifth run (2026-12-26)
+
+GitHub's computer, `mount-trial.yml` run 51889665872 at f6f8590, with all of `main` in it, **macOS 15.8.3 on Intel**, `scripts/mount-trial.sh`: exit 0, no
+failed check. The check that was wrong in the fourth run is right now; all that the runs below proved holds.
+
+**Slower than before,** each taken once: `bcm export` of 5000 small files 15.3 s (2.9 and 4.4 s in the third and fourth run), `bcm list -R` 1.3 s (0.6 and
+0.2 s). Whether that is `bcm` or the computer is not known ([G56](gaps.md)).
+
+**Not proved:** macOS 26 on Apple Silicon: the job was planned, and GitHub had no such computer free.
+
 ## `bcm mount` on a Mac, the fourth run (2026-12-25)
 
 GitHub's computer, `mount-trial.yml` run 51852987537 at d43cba8, **macOS 15.8.3 on Intel**, `scripts/mount-trial.sh`: **exit 1**, five failed
 checks, all of one kind: `ls` of a name that is not UTF-8, in each folder of the row `casefold`, said "No such file or directory", as it should, and the
 trial did not find these words in the output. The likely cause is `grep` of macOS with the byte 0xff in a UTF-8 locale; the check now uses
-`LC_ALL=C` and **has not run again**. Every other check passed; new:
+`LC_ALL=C` (it passed in the fifth run). Every other check passed; new:
 
 - **A slow disk:** with the server stopped for 20 s during a copy, the copy is right, after 21 s.
 - **`umount -f` from outside** is noticed and said, and a server whose mount is gone leaves another mount at its folder alone.
