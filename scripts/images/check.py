@@ -423,6 +423,11 @@ def plain(text):
     return re.sub(rb"\\x([0-9a-f]{2})|\\\\", lambda m: bytes([int(m[1], 16)]) if m[1] else b"\\", text)
 
 
+def whose(same, own):
+    """Of the files @same, which have equal data, the one that was saved: @own if it is one of them."""
+    return own if own in same else same[0] if same else None
+
+
 def names(text, path):
     """Whether bcm's message @text names @path, escaped as in a listing or not."""
     return b"/" + path in plain(text)
@@ -829,13 +834,13 @@ class Row:
         data = {}
         for path, e in sorted(self.truth.items()):
             if e["kind"] in "fl":
-                data.setdefault((e["kind"], e["sha256"], e["target"]), path)
+                data.setdefault((e["kind"], e["sha256"], e["target"]), []).append(path)
         planned = {unverified(p): p for p in self.in_node if self.truth[p]["kind"] != "d"}
         saved = {p: e for p, e in got.items() if e["kind"] != "d"}
         for path in sorted(set(planned) - set(saved)):
             self.differs("rescue", "not saved: " + esc(planned[path]))
         for path, e in sorted(saved.items()):
-            of = data.get((e["kind"], e["sha256"], e["target"]))
+            of = whose(data.get((e["kind"], e["sha256"], e["target"]), []), planned.get(path))
             if of is None or planned.get(path) != of:
                 self.differs("rescue", "%s: %s" % (esc(path), "other data" if of is None else "the data of " + esc(of)))
             text = a.err + lists
