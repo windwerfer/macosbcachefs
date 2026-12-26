@@ -2,12 +2,19 @@
 
 Only what ran, with command, machine and date.
 
+## All test images on four Macs (2026-12-26)
+
+GitHub's computers, `ci.yml` run 51867034177 at 012cf90, **macOS 15.8.3 and 26.7.3, each on Intel and on Apple Silicon**, debug builds, the same on
+all four: `scripts/test-macos.sh` passed, and `scripts/images/check.sh` on the full bundle: 38 rows, 676 runs of `bcm`, no failure.
+`quality.yml` run 51867034167 passed too.
+
 ## Random damage and the journal, on Linux (2026-12-26)
 
 The cloud computer, Linux x86_64, `bcm` at 4676a8d, debug build unless said otherwise (cloud job 23):
 
 - **`scripts/images/check.sh BUNDLE --hostile --wide --seeds 2 --jobs 3`:** 1536 damaged copies, 10556 runs of `bcm`, no failure. Damage said 626,
   refused 395, right 508, undecided 7; at most 43 MiB of memory. The 24 copies that failed at aee9a11 are right now.
+  A release build gave the same counts, no failure (exit 0).
 - **The full bundle with `--export`:** 38 rows, 676 runs, no failure; no disk that was shut down is called anything else.
 - **The newest flush damaged,** five copies: one flush back, the note, exit 0, and the summary of `bcm export` repeats it.
 - **A journal of 4096 buckets,** `bcm list -R`, release build, median of five: 0.387 s, before the look at every bucket (d255ea8) 0.242 s. The
