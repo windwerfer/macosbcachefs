@@ -18,7 +18,12 @@ Current state only, at most 60 lines. History is in the [devlog](docs/agents/dev
 0. Branch `second-look` (80187a1, worktree `/var/tmp/macbcachefs/journal/wt`), after `winbcachefs`'s review of its reader (`/var/tmp/join/review2.md`): a truncate that was
    cut off is no damage, a wrong count is judged when all files are read, a subvolume without a folder is named. Cloud job 28 compiles and tests it. Then apply
    the drafts `e7.py` (a symlink whose size was cut), then `e3.py` (last words with an old disk, G24), both in `/var/tmp/macbcachefs/tmp/second-look`, not tried;
-   a review, the cloud's wide run, `main`. With `winbcachefs`: is data past a file's end, which nothing explains, damage (6 there) or a note (here)?
+   a review, the cloud's wide run, `main`.
+   In the same branch, so that all systems say the same (rules R1 and R8 of `../bcachefs-shared/reader-behaviour.md`; agreed with `winbcachefs`):
+   - a file whose recorded sector count does not fit its extents is damaged, exit 6, by default not copied, `--rescue` gives it; not if `i_sectors_dirty` is set
+     (the owner, 2026-12-26, in `winbcachefs`'s decisions.md; closes G22);
+   - data past a file's end that no logged operation explains is damage, exit 6; reserved or unwritten space there is sound;
+   - a missing disk is exit 6 in every command, with the words that files may be missing or older; no file is called damaged for it (changes G24).
 1. After the next push of code: look whether macOS 15 on Apple Silicon got a computer; at 7cd27b4 it did not, the other three passed.
 2. Later, once `winbcachefs` has merged its `torn-write`: its check of each bit of a damaged journal header (G28), with its origin named.
 3. `bcm mount` on macOS 26 with Apple Silicon (G34): push `mount/nfs` again when there is a reason; GitHub had none free on 2026-12-26, twice.
