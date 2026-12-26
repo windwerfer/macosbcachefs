@@ -39,7 +39,7 @@ use mount::Mount;
 use report::Report;
 use std::ffi::OsString;
 use std::io::Write;
-use walk::{Tree, below, kind, leaf, mode, of, other_kind, resolve, shown, walk};
+use walk::{Tree, below, kind, leaf, mode, name_unreached, of, other_kind, resolve, shown, walk};
 
 const UPSTREAM: &str = include_str!("../../../UPSTREAM");
 
@@ -183,7 +183,13 @@ fn subvolumes(
 ) -> Result<()> {
     for (id, subvol) in found {
         match subvol {
-            Ok(s) => write_out(out, format!("{}\n", s.line()).as_bytes())?,
+            Ok(s) => {
+                write_out(out, format!("{}\n", s.line()).as_bytes())?;
+                if s.is_unreached() {
+                    let why = "no folder leads to it, so what is in it is in no list and no export";
+                    report.unread(&format!("subvolume {id}"), why);
+                }
+            }
             Err(e) => report.unread(&format!("subvolume {id}"), e),
         }
     }
@@ -213,6 +219,9 @@ fn list(
         write_out(out, format!("{line}\n").as_bytes())?;
         let sure = whole(img, inum, &bi).and_then(|()| img.inode_evidence(inum).refused());
         return sure.map_err(|e| of(path, e));
+    }
+    if recursive && path.is_empty() {
+        name_unreached(img, report);
     }
     walk(img, path, (inum, bi), recursive, report, &mut |e| {
         e.entry.refused()?;
@@ -545,6 +554,44 @@ mod tests {
             said.starts_with("bcm: not read: subvolume 7: its path: EIO\n"),
             "{said}"
         );
+    }
+
+    #[test]
+    fn a_live_subvolume_that_no_folder_leads_to_is_an_error() {
+        let subvol = |id: u32, state, path: &str| {
+            let s = Subvol {
+                id,
+                ro: false,
+                snapshot: true,
+                state,
+                creation_parent: 1,
+                fs_path_parent: 1,
+                path: path.into(),
+            };
+            (u64::from(id), Ok(s))
+        };
+        let live = bcm_core::listing::SubvolState::Live;
+        let deleted = bcm_core::listing::SubvolState::Deleted;
+        for (state, want) in [(live, 6), (deleted, 0)] {
+            let found = vec![subvol(1, live, "/"), subvol(2, state, "(ENOENT)")];
+            let mut out = Vec::new();
+            let (code, said) = ended(|report| subvolumes(found, &mut out, report));
+            assert_eq!(code, want, "{said}");
+            assert_eq!(out.split(|&b| b == b'\n').count(), 3);
+            assert_eq!(said.contains("not read: subvolume 2: no folder"), want != 0);
+        }
+
+        let img = TestTree::new().dir("d").unreached(&[2, 5]);
+        let (code, paths, said) = listed(&img);
+        assert_eq!((code, paths), (6, vec!["d".to_owned()]), "{said}");
+        assert!(said.starts_with("bcm: not read: /: no folder leads to these subvolumes, "));
+        assert!(said.contains(": 2, 5\n"), "{said}");
+        // only the whole tree is said to have all of them
+        for (path, recursive) in [(&[b"d".to_vec()][..], true), (&[], false)] {
+            let list =
+                |report: &mut Report<'_>| list(&img, path, recursive, &mut Vec::new(), report);
+            assert_eq!(ended(list).0, 0);
+        }
     }
 
     #[test]

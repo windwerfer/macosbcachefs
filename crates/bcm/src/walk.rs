@@ -103,6 +103,9 @@ pub trait Tree {
     /// out of place.
     fn cut_off(&self, file: SubvolInum) -> Evidence;
 
+    /// The IDs of the live subvolumes that no folder leads to.
+    fn unreached(&self) -> Result<Vec<u32>>;
+
     /// Whether what the image says of the entries of @dir is damaged: some may
     /// be missing, or lead to something else.
     fn doubtful_names(&self, dir: SubvolInum) -> bool;
@@ -217,6 +220,28 @@ pub fn kind(bi: &InodeUnpacked) -> Result<Kind> {
 /// @e, said of @path.
 pub fn of(path: &[Vec<u8>], e: Error) -> Error {
     Error::new(e.class, format!("{}: {}", shown(path), e.msg))
+}
+
+/// The most subvolumes that name_unreached() names: a hostile image can hold any number.
+const MAX_IDS: usize = 20;
+
+/// The subvolumes that the tree of all of @img lacks, noted in @report.
+pub fn name_unreached(img: &dyn Tree, report: &mut Report<'_>) {
+    let ids = match img.unreached() {
+        Ok(ids) if ids.is_empty() => return,
+        Ok(ids) => ids,
+        Err(e) => return report.unread_folder("/", e),
+    };
+    let named: Vec<_> = ids.iter().take(MAX_IDS).map(u32::to_string).collect();
+    let more = match ids.len() - named.len() {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let named = named.join(", ");
+    report.unread_folder(
+        "/",
+        format_args!("no folder leads to these subvolumes, so they are not in it: {named}{more}"),
+    );
 }
 
 /// An entry walk() came to.

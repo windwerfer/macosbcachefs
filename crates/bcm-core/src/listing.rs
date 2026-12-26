@@ -112,6 +112,12 @@ pub struct Subvol {
 }
 
 impl Subvol {
+    /// Whether it should be in the tree and no folder leads to it. Its path begins with
+    /// upstream's note then, else with a `/`.
+    pub fn is_unreached(&self) -> bool {
+        self.state == SubvolState::Live && !self.path.starts_with(b"/")
+    }
+
     pub fn line(&self) -> String {
         let state = match self.state {
             SubvolState::Live => None,
@@ -214,6 +220,11 @@ mod tests {
             path: b"/".to_vec(),
         };
         assert_eq!(s.line(), "1 - 0 0 /");
+        assert!(!s.is_unreached());
+        s.path = b"(ENOENT: disconnected at 4096.7)/s".to_vec();
+        assert!(s.is_unreached());
+        s.state = SubvolState::Deleted;
+        assert!(!s.is_unreached());
         s = Subvol {
             id: 4,
             ro: true,

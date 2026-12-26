@@ -757,6 +757,20 @@ impl Tree for Image {
         self.cut_offs().evidence(file)
     }
 
+    fn unreached(&self) -> Result<Vec<u32>> {
+        let (found, read) = self.subvolumes();
+        read?;
+        let mut ids = Vec::new();
+        for (id, subvol) in found {
+            let subvol =
+                subvol.map_err(|e| Error::new(e.class, format!("subvolume {id}: {}", e.msg)))?;
+            if subvol.is_unreached() {
+                ids.push(subvol.id);
+            }
+        }
+        Ok(ids)
+    }
+
     fn doubtful_names(&self, dir: SubvolInum) -> bool {
         let names = spos(dir.inum, 0, 0)..=spos(dir.inum, u64::MAX, u32::MAX);
         let subvol = u64::from(dir.subvol);

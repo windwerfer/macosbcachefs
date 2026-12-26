@@ -10,7 +10,8 @@ use crate::plan::{Plan, Planned, TOP};
 use crate::report::Report;
 use crate::rescue::{Stepped, salvage};
 use crate::walk::{
-    Tree, below, follow, host_shown, kind, mode, of, other_kind, pieces, shown, walk,
+    Tree, below, follow, host_shown, kind, mode, name_unreached, of, other_kind, pieces, shown,
+    walk,
 };
 use crate::{advice, host, within_limit};
 use bcm_core::error::{Class, Error, Result};
@@ -129,6 +130,9 @@ fn planned(img: &dyn Tree, path: &[Vec<u8>], report: &mut Report<'_>) -> Result<
     }
     let mut plan = Plan::new((top, &top_u), img.memory());
     report.keep();
+    if path.is_empty() {
+        name_unreached(img, report);
+    }
     let read = walk(img, path, (top, top_u), true, report, &mut |e| {
         plan.add(e).map(|()| Evidence::default())
     });
@@ -1588,6 +1592,23 @@ mod tests {
         assert_eq!(code, 3, "{said}");
         assert!(said.contains("bcm: not written: /a: it waited for all other files"));
         assert!(said.contains("Export stopped at /z: "), "{said}");
+    }
+
+    #[test]
+    fn a_subvolume_that_no_folder_leads_to_is_in_the_list() {
+        let ids: Vec<_> = (2..32).collect();
+        let img = TestTree::new().file("a", b"1").unreached(&ids);
+        let to = Scratch::new("unreached");
+        let (code, said) = exported(&img, &to);
+        assert_eq!(code, 6, "{said}");
+        assert_eq!(to.holds(), ["a", "bcm-skipped.txt"]);
+        let list = list(&to);
+        assert!(list[0].starts_with("not read: /: no folder leads to these subvolumes, "));
+        assert!(list[0].ends_with(
+            ": 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, \
+             19, 20, 21 and 10 more"
+        ));
+        assert!(said.contains("\n  1 folder that may hold more files than were found\n"));
     }
 
     #[test]

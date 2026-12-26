@@ -83,6 +83,7 @@ pub struct TestTree {
     cuts: Option<Vec<u64>>,
     memory: u64,
     cut_offs_unread: bool,
+    unreached: Vec<u32>,
 }
 
 impl TestTree {
@@ -107,6 +108,7 @@ impl TestTree {
             cuts: None,
             memory: MAX_MEMORY,
             cut_offs_unread: false,
+            unreached: Vec::new(),
         }
     }
 
@@ -257,6 +259,12 @@ impl TestTree {
     pub fn being_cut(mut self, path: &str, size: u64) -> Self {
         let file = self.find(path);
         self.nodes.get_mut(&file).unwrap().cut_to = Some(size);
+        self
+    }
+
+    /// No folder leads to the subvolumes with these @ids.
+    pub fn unreached(mut self, ids: &[u32]) -> Self {
+        self.unreached = ids.to_vec();
         self
     }
 
@@ -577,6 +585,10 @@ impl Tree for TestTree {
 
     fn cut_off(&self, file: SubvolInum) -> Evidence {
         self.cut_offs(file).evidence(file)
+    }
+
+    fn unreached(&self) -> Result<Vec<u32>> {
+        Ok(self.unreached.clone())
     }
 
     fn doubtful_names(&self, dir: SubvolInum) -> bool {

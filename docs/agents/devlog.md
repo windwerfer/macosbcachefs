@@ -96,3 +96,6 @@ One short entry per finished piece of work, append-only, oldest first.
 - 2026-12-26, goal 2: a clock set back during the last use no longer hides a lost flush, from a review of these two ([choices](choices.md)). `check.py` no longer calls a rescued link wrong because another one has the same target: that depended on which inodes a new bundle put into the damaged node.
 - 2026-12-26, goal 3: `bcm mount` merged into `main` after its fifth run on macOS 15 Intel passed ([works](../works.md)). Not yet run on Apple Silicon.
 - 2026-12-26, goal 2: its gates are met ([works](../works.md)); the reader `bcm` is on `main` for both kinds of Mac.
+- 2026-12-26, goal 2: a second look at `bcm` with a review of `winbcachefs`'s reader: a file whose truncate was cut off is given as the shorter one, a
+  file with a wrong count is judged after all others, and live subvolumes that no folder leads to are named ([choices](choices.md),
+  [G70, G71](../gaps.md)). `test-check.sh` passed for the first; the Rust code is not compiled yet.
