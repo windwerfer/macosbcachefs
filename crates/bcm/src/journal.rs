@@ -20,6 +20,7 @@ use bcachefs_kernel::fs::{Fs, FsFlag};
 use bcachefs_kernel::journal::seq_blacklist_format::SbFieldJournalSeqBlacklist;
 use bcachefs_kernel::os::bio::{Bio, BioBox, BioSubmit, Buffer, IoBuf, io_buf};
 use bcachefs_kernel::sb::members::{DevIoRef, DevReadRefKind, sb_member};
+use bcachefs_kernel::sb::members_format::Member;
 use bcachefs_kernel::util::alloc::Flags;
 use bcachefs_kernel::util::vstructs::{Head, SelfSized, Unvalidated, cast_plain, cast_plain_mut};
 use std::collections::{BTreeMap, BTreeSet};
@@ -123,10 +124,13 @@ impl Journal {
             .all_replays()
             .filter(|(i, _)| i.csum_good)
             .map(|(i, _)| i.datetime());
+        let written = times.max().unwrap_or(0);
         Journal {
             mounted,
-            written: times.max().unwrap_or(0),
-            ..Journal::new(&entries, &skipped, |known| missed(fs, &copies, known))
+            written,
+            ..Journal::new(&entries, &skipped, |known| {
+                missed(fs, sbs, &copies, known, written)
+            })
         }
     }
 
@@ -206,6 +210,10 @@ impl Skipped {
         let last = after.checked_sub(1).and_then(|i| self.0.get(i));
         last.map_or(seq, |r| r.end.max(seq))
     }
+
+    fn has(&self, seq: u64) -> bool {
+        self.next(seq) != seq
+    }
 }
 
 /// What tells whether an entry was lost with the last use.
@@ -217,7 +225,7 @@ struct Known<'a> {
 
 impl Known<'_> {
     fn newer(&self, seq: u64) -> bool {
-        seq > self.newest && self.skipped.next(seq) == seq
+        seq > self.newest && !self.skipped.has(seq)
     }
 
     /// Whether a number between the newest and the last of @found, which are all newer, is
@@ -231,6 +239,12 @@ impl Known<'_> {
             missing
         })
     }
+}
+
+/// What the superblock of the device @idx itself, one of @sbs, says of it.
+fn own_member(sbs: &[&Sb], idx: u8) -> Option<Member> {
+    let &own = sbs.iter().find(|sb| sb.dev_idx == idx)?;
+    sb_member(own, idx.into())
 }
 
 /// When the devices with the superblocks @sbs were last mounted, 0 if nobody knows.
@@ -263,8 +277,7 @@ fn used_since_clean(fs: &Fs, sbs: &[&Sb], skipped: &Skipped) -> bool {
     };
     let (known, jsets) = (Known { newest, skipped }, Jsets::of(fs));
     fs.online_members().any(|ca| {
-        let own = sbs.iter().find(|sb| sb.dev_idx == ca.dev_idx);
-        let Some(member) = own.and_then(|&sb| sb_member(sb, ca.dev_idx.into())) else {
+        let Some(member) = own_member(sbs, ca.dev_idx) else {
             return false;
         };
         let ring = ca.with_journal_ring(|r| r.buckets().to_vec());
@@ -341,13 +354,18 @@ impl<'a> Jsets<'a> {
             if !sums.next(j, self).whole() {
                 continue;
             }
-            // the time is encrypted with the rest
-            let readable = self.fs.is_none_or(|fs| j.encrypt(fs).is_ok());
-            if readable && j.datetime() >= since {
+            if self.time(j).is_some_and(|time| time >= since) {
                 return true;
             }
         }
         false
+    }
+
+    /// When @j, which is whole, was written: 0 if it does not say, None if it cannot be read.
+    /// The time is encrypted with the rest, so @j is decrypted after that.
+    fn time(&self, j: &mut Jset<Unvalidated>) -> Option<u64> {
+        let readable = self.fs.is_none_or(|fs| j.encrypt(fs).is_ok());
+        readable.then(|| j.datetime())
     }
 }
 
@@ -415,6 +433,11 @@ struct Ring<R> {
     buckets: usize,
     /// How many bytes one has.
     bytes: usize,
+    /// The bucket of the newest entry that the open found whole and that is not newer than what
+    /// is read: all that is newer was written there or behind it.
+    head: Option<usize>,
+    /// What was written before this time is from an earlier use, 0 if nobody can tell.
+    since: u64,
     /// Gives a bucket's beginning, as many bytes as asked for.
     read: R,
 }
@@ -424,12 +447,23 @@ struct Ring<R> {
 /// claim 2^31.
 const MAX_BUCKETS: usize = 1 << 20;
 
-/// What the disks of @fs have that is newer than what is @known and not in @kept, the places
-/// of all entries the open kept, by number: `fs/` ends its look at a bucket where it does not
-/// know the header, and keeps nothing of what is there and behind it. In a journal of more
-/// than 32 buckets it looks for the newest one by halves, and one without a header sends it
-/// the wrong way: whole newer ones are then not read.
-fn missed(fs: &Fs, kept: &[(u64, &JournalPtr)], known: &Known) -> Missed {
+/// How many buckets in a row whose first header is not known are read whole behind the last one
+/// that can hold something newer. A disk that discards has nothing but such buckets there.
+const BLANKS: usize = 4;
+
+/// What the disks of @fs, with the superblocks @sbs, have that is newer than what is @known and
+/// not in @kept, the places of all entries the open kept, by number; the newest of these was
+/// @written then. `fs/` ends its look at a bucket where it does not know the header, and keeps
+/// nothing of what is there and behind it. In a journal of more than 32 buckets it looks for the
+/// newest one by halves, and one without a header sends it the wrong way: whole newer ones are
+/// then not read.
+fn missed(
+    fs: &Fs,
+    sbs: &[&Sb],
+    kept: &[(u64, &JournalPtr)],
+    known: &Known,
+    written: u64,
+) -> Missed {
     let (given, devices) = devices_given(fs);
     let mut missed = Missed {
         copies: devices > 1,
@@ -443,13 +477,22 @@ fn missed(fs: &Fs, kept: &[(u64, &JournalPtr)], known: &Known) -> Missed {
         let ring = ca.with_journal_ring(|r| r.buckets().to_vec());
         // by the bucket's place in the ring, where in it the entries kept are, in bytes
         let mut places = BTreeMap::<usize, BTreeSet<usize>>::new();
-        for (_, p) in kept.iter().filter(|(_, p)| p.dev == ca.dev_idx) {
+        let dev = ca.dev_idx;
+        let own = || kept.iter().filter(move |(_, p)| p.dev == dev);
+        for (_, p) in own() {
             let bucket = places.entry(p.bucket as usize).or_default();
             bucket.insert((p.bucket_offset as usize) << 9);
         }
+        let head = own()
+            .filter(|(seq, p)| p.csum_good && *seq <= known.newest)
+            .max_by_key(|(seq, _)| *seq);
+        let mounted = own_member(sbs, dev).map_or(0, |m| m.last_mount.get());
         let ring = Ring {
             buckets: ring.len(),
             bytes: ca.bucket_bytes() as usize,
+            head: head.map(|(_, p)| p.bucket as usize),
+            // if the last mount wrote nothing, what is there is from the use before it
+            since: if written < mounted { 0 } else { mounted },
             read: |b: usize, bytes| read(&ca, *ring.get(b)?, bytes),
         };
         missed.search(ring, &places, known, &jsets);
@@ -458,21 +501,26 @@ fn missed(fs: &Fs, kept: &[(u64, &JournalPtr)], known: &Known) -> Missed {
 }
 
 /// The buckets that can hold something newer than what is @known, by the number that each
-/// begins with, 0 for none: they are filled in the order of the ring, so all from the one of
-/// the newest entry known to the one after the last begun. One in between that begins with
-/// nothing known may have lost its first header.
-fn worth_reading(first: &[u64], known: &Known) -> BTreeSet<usize> {
+/// begins with, 0 for none: they are filled in the order of the ring, so all from the @head, or
+/// else the one that seems to be it, to the one after the last begun. One in between that begins
+/// with nothing known may have lost its first header, and so may those behind the last.
+fn worth_reading(first: &[u64], head: Option<usize>, known: &Known) -> BTreeSet<usize> {
     let newest = known.newest;
     let begun = || first.iter().copied().enumerate().filter(|b| b.1 != 0);
     let later = || begun().filter(move |b| b.1 > newest);
-    let old = begun().filter(|b| b.1 <= newest).max_by_key(|b| b.1);
-    let Some((from, _)) = old.or_else(|| later().min_by_key(|b| b.1)) else {
+    let seems = || {
+        let old = begun().filter(|b| b.1 <= newest).max_by_key(|b| b.1);
+        old.or_else(|| later().min_by_key(|b| b.1)).map(|b| b.0)
+    };
+    let Some(from) = head.filter(|&b| b < first.len()).or_else(seems) else {
         return BTreeSet::new();
     };
-    let to = later().max_by_key(|b| b.1).map_or(from, |b| b.0);
-    let steps = (to + first.len() - from) % first.len() + 1;
-    let between = (0..=steps).map(|n| (from + n) % first.len());
-    between.chain(later().map(|b| b.0)).collect()
+    let behind = |n: usize| (from + n) % first.len();
+    let last = later().map(|b| (b.0 + first.len() - from) % first.len());
+    let last = last.max().unwrap_or(0);
+    let blank = |n: &usize| first.get(behind(last + n)) == Some(&0);
+    let blanks = (1..BLANKS).take_while(blank).count();
+    (0..=last + 1 + blanks).map(behind).collect()
 }
 
 impl Missed {
@@ -500,25 +548,33 @@ impl Missed {
         }
         let none = BTreeSet::new();
         let mut unnumbered = 0;
-        for b in worth_reading(&first, known) {
+        for b in worth_reading(&first, ring.head, known) {
             let Some(mut data) = (ring.read)(b, ring.bytes) else {
                 self.unclear = true;
                 return;
             };
-            unnumbered += self.look(&mut data, kept.get(&b).unwrap_or(&none), known, jsets);
+            unnumbered += self.look(
+                &mut data,
+                kept.get(&b).unwrap_or(&none),
+                known,
+                jsets,
+                ring.since,
+            );
         }
         self.unnumbered = self.unnumbered.max(unnumbered);
     }
 
     /// Adds what @bucket has at other places than the @kept ones, and gives the number of
     /// flushes without one. Only a right checksum tells an entry without its magic from any
-    /// other data, and only where the next entry should be is it asked for.
+    /// other data, and only where the next entry should be is it asked for. A whole one from
+    /// before the time @since was not lost in the last use; one that gives no time may have been.
     fn look(
         &mut self,
         bucket: &mut [u8],
         kept: &BTreeSet<usize>,
         known: &Known,
         jsets: &Jsets,
+        since: u64,
     ) -> usize {
         let mut unnumbered = 0;
         let mut sums = Sums::of(bucket);
@@ -540,8 +596,10 @@ impl Missed {
             let no_flush = header.no_flush();
             // as in Entry::new(), but here it is as on the disk: encrypted, if anything is
             let last_seq = !header.csum_type().is_encryption() && header.last_seq.get() != 0;
-            let entry = Jset::<Unvalidated>::from_bytes(place).ok();
-            let end = entry.map(|j| here + (j.sectors(jsets.block_bits) << 9));
+            let entry = Jset::<Unvalidated>::from_bytes_mut(place).ok();
+            let end = entry
+                .as_ref()
+                .map(|j| here + (j.sectors(jsets.block_bits) << 9));
             if kept.contains(&here) {
                 expected = end;
                 continue;
@@ -550,18 +608,23 @@ impl Missed {
             if !next && !newer {
                 continue; // from before the ring came round, or an earlier recovery
             }
-            let sum = entry.map_or(Sum::Wrong, |j| sums.next(j, jsets));
+            let sum = entry.as_deref().map_or(Sum::Wrong, |j| sums.next(j, jsets));
             if !magic && sum != Sum::Right {
                 continue;
             }
             if sum.whole() {
                 at = end.unwrap_or(at).max(at);
+                let time = entry.and_then(|j| jsets.time(j));
+                if newer && time.is_some_and(|time| time != 0 && time < since) {
+                    continue;
+                }
             }
             if seq > known.newest && (sum.whole() || !newer) {
                 expected = end;
             }
             if !newer {
-                unnumbered += usize::from(!sum.whole() && seq <= known.newest);
+                let lost = !sum.whole() && !known.skipped.has(seq);
+                unnumbered += usize::from(lost);
                 continue;
             }
             let flush = !no_flush || (sum != Sum::Right && last_seq);
@@ -852,11 +915,31 @@ mod tests {
         newest: u64,
         ranges: &[(u64, u64)],
     ) -> (Missed, usize, usize) {
+        searched_since(buckets, kept, newest, ranges, 0)
+    }
+
+    /// The same if the last use began at the time @since.
+    fn searched_since(
+        buckets: &[Option<IoBuf>],
+        kept: Range<usize>,
+        newest: u64,
+        ranges: &[(u64, u64)],
+        since: u64,
+    ) -> (Missed, usize, usize) {
+        let whole_ones = kept.clone().filter_map(|b| {
+            let data = buckets[b].as_ref()?;
+            let j = Jset::<Unvalidated>::from_bytes(data).ok()?;
+            let seq = JSETS.first(data);
+            (seq <= newest && JSETS.sum(j) == Sum::Right).then_some((seq, b))
+        });
+        let head = whole_ones.max().map(|(_, b)| b);
         let (mut blocks, mut whole) = (0, 0);
         let mut missed = Missed::default();
         let ring = Ring {
             buckets: buckets.len(),
             bytes: BUCKET,
+            head,
+            since,
             read: |b: usize, bytes| {
                 match bytes {
                     BUCKET => whole += 1,
@@ -906,7 +989,9 @@ mod tests {
             let (missed, blocks, whole) = searched(&ring, 0..blank, read, &[]);
             let want: Vec<_> = (read + 2..=100 + newest as u64).collect();
             assert_eq!(numbers(&missed), (want, vec![], 0, true), "{newest}");
-            assert_eq!((blocks, whole), (64, newest - blank + 3));
+            // and the blank ones behind the newest, unless it is the last of the ring
+            let behind = if newest == 63 { 0 } else { BLANKS - 1 };
+            assert_eq!((blocks, whole), (64, newest - blank + 3 + behind));
         }
     }
 
@@ -917,15 +1002,65 @@ mod tests {
         for (b, data) in round.iter_mut().enumerate().take(21) {
             *data = Some(bucket(&[flush(200 + b as u64)]));
         }
-        for (ring, kept, newest) in [(ring_of_64(50), 0..51, 150), (round, 0..21, 220)] {
+        for (ring, kept, newest, want) in [
+            (ring_of_64(50), 0..51, 150, 1 + BLANKS),
+            (round, 0..21, 220, 2),
+        ] {
             let (missed, blocks, whole) = searched(&ring, kept, newest, &[]);
             assert_eq!(numbers(&missed), (vec![], vec![], 0, false));
-            assert_eq!((blocks, whole), (64, 2));
+            assert_eq!((blocks, whole), (64, want));
         }
         // another disk, never written to
         let (missed, blocks, whole) = searched(&[Some(bucket(&[]))], 0..0, 150, &[]);
         assert_eq!(numbers(&missed), (vec![], vec![], 0, false));
         assert_eq!((blocks, whole), (1, 0));
+    }
+
+    #[test]
+    fn a_whole_flush_inside_a_bucket_behind_a_blank_one_is_found() {
+        for (behind, found) in [(1, true), (2, true), (BLANKS, true), (BLANKS + 1, false)] {
+            let mut ring = ring_of_64(50);
+            let blank = io_buf(BLOCK, Flags::empty()).unwrap();
+            ring[50 + behind] = Some(bucket(&[blank, flush(153)]));
+            let (missed, ..) = searched(&ring, 0..51, 150, &[]);
+            let want = if found { vec![153] } else { vec![] };
+            assert_eq!(numbers(&missed), (want, vec![], 0, found), "{behind}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_old_number_does_not_hide_the_newest_bucket() {
+        let mut ring = ring_of_64(50);
+        ring[50] = Some(bucket(&[flush(148), flush(150), torn(flush(151))]));
+        for number in [149, 150, 9999] {
+            let mut old = flush(120);
+            let header = cast_plain_mut::<Head<Jset>>(&mut old).unwrap();
+            header.seq.set(number);
+            ring[20] = Some(bucket(&[old]));
+            let (missed, ..) = searched(&ring, 0..51, 150, &[]);
+            assert_eq!(numbers(&missed), (vec![151], vec![], 0, false), "{number}");
+        }
+    }
+
+    #[test]
+    fn a_whole_flush_of_an_earlier_use_is_not_lost() {
+        let at = |seq, time| jset(seq, CRC, true, 1, time);
+        let blank = || io_buf(BLOCK, Flags::empty()).unwrap();
+        for (what, second, want) in [
+            ("earlier", vec![at(17, 499), at(18, 499)], (vec![], false)),
+            ("since", vec![at(17, 500)], (vec![17], true)),
+            ("both", vec![at(17, 499), at(18, 501)], (vec![18], true)),
+            ("no time", vec![at(17, 0)], (vec![17], true)),
+            ("cut off", vec![torn(at(17, 499))], (vec![17], false)),
+        ] {
+            // the last use ended inside an entry of the one before
+            let mut blocks = vec![at(15, 600), blank()];
+            blocks.extend(second);
+            let ring = [Some(bucket(&blocks))];
+            let (missed, ..) = searched_since(&ring, 0..1, 15, &[], 500);
+            let got = numbers(&missed);
+            assert_eq!(got, (want.0, vec![], 0, want.1), "{what}");
+        }
     }
 
     #[test]
@@ -943,6 +1078,8 @@ mod tests {
         let ring = Ring {
             buckets: MAX_BUCKETS + 1,
             bytes: BUCKET,
+            head: None,
+            since: 0,
             read: |_: usize, _: usize| -> Option<IoBuf> { panic!("read") },
         };
         let known = Known {
@@ -1024,6 +1161,12 @@ mod tests {
                 vec![torn(flush(7))],
                 vec![],
                 (vec![], vec![], 1, false),
+            ),
+            (
+                "torn before an earlier recovery",
+                vec![torn(flush(7))],
+                vec![(5, 10)],
+                (vec![], vec![], 0, false),
             ),
             (
                 "from the round before",

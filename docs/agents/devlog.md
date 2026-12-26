@@ -75,3 +75,5 @@ One short entry per finished piece of work, append-only, oldest first.
   [G54 and G55](../gaps.md). At 4676a8d all 239 tests passed on Linux, and both Mac targets compiled (cloud job 23).
 - 2026-12-26, goal 2: `hostile-images` with the journal's evidence merged into `main` after a run on both kinds of Mac and 1536 randomly damaged copies
   without a failure ([works](../works.md)).
+- 2026-12-26, goal 2: the four rare cases of a lost journal end ([G54](../gaps.md)) fixed in `journal.rs`, each with a unit test
+  ([choices](choices.md)). Only rustfmt ran on it; it is not compiled yet.

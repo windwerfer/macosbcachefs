@@ -16,6 +16,8 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
   wrong way: whole newer buckets are not read, and nothing is said. So `journal.rs` looks at the first block of every bucket.
 - **A torn flush stays in the journal after the next mount,** and its number is then in the superblock's list of numbers to
   skip. It was lost before the last use, so `journal.rs` leaves such numbers out of every count.
+- **The time of the last mount can be newer than all of the journal:** a mount that was cut off before it wrote an entry leaves
+  that. An entry older than the last mount is from an earlier use only if a newer one is there.
 - **A disk can be marked clean though it was not removed safely:** the mark stays for some seconds after a mount, and a disk
   pulled out then has lost what was changed. `fs/` reads the clean state and says nothing. `used_since_clean()` in `journal.rs`
   looks for newer entries. A higher number alone proves nothing: entries of an earlier use stay behind the end of the journal

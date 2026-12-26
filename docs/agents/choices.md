@@ -2,6 +2,12 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-26: A whole flush left unread does not count if its time is before the disk's last mount, as for a disk marked clean. It
+  counts if it gives no time, or if the newest entry that was read is older than that mount too: then the last mount wrote
+  nothing, and what is there is from the use that counts.
+- 2026-12-26: The search for what the open missed begins at the bucket of the newest entry that the open found whole, not at the
+  highest old number, which can be damaged. Behind the last bucket that begins with a newer number up to four are read whole as long as
+  their beginnings are not known: more would cost every healthy disk that discards its journal, for a rarer damage ([G28](../gaps.md)).
 - 2026-12-25: After an open that replayed a journal, `bcm` reads the first block of every bucket of the journal, one after another,
   and whole only those that can hold something newer than what was replayed: a search by halves, as `fs/` has it, is what a
   damaged bucket misleads. More than 1,048,576 buckets on one disk are not looked at, and the answer is exit code 6.

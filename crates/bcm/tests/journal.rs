@@ -319,6 +319,25 @@ fn r1_further_back_or_nobody_knows_how_far_is_an_error() {
     }
 }
 
+/// A disk pulled out while it was still marked clean is written again from the mark on, and what
+/// the next use does not reach stays there.
+#[test]
+fn a_whole_flush_of_an_earlier_use_is_no_loss() {
+    for (name, last, left, code) in [
+        ("earlier-use", MOUNTED + 1, MOUNTED - 1, 0),
+        ("same-use", MOUNTED + 1, MOUNTED, 6),
+        // the last mount wrote nothing, so both are from the use before it
+        ("no-use-since", MOUNTED - 2, MOUNTED - 1, 6),
+    ] {
+        let entries = [
+            (SECOND_AT, written(FIRST + 1, last)),
+            // not directly behind it: `fs/` ends its look there
+            (THIRD_AT + 512, written(FIRST + 3, left)),
+        ];
+        assert_state(name, &entries, true, code).unwrap();
+    }
+}
+
 /// `fs/` looks for the newest of more than 32 buckets by halves, and one without a header
 /// sends it the wrong way.
 #[test]
