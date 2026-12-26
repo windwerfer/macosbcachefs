@@ -132,7 +132,10 @@ fn dispatch(c: Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> 
         }),
         Command::Mount { source, folder } => {
             let mount = Mount::new(folder)?;
-            reading(&source, err, |img, report| mount.serve(img, out, report))
+            reading(&source, err, |img, report| {
+                report.begin(img.damage(false), img.notes());
+                mount.serve(img, out, report)
+            })
         }
     }
 }

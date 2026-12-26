@@ -2,6 +2,8 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-26: `bcm mount` says when it starts that a disk was not removed safely, or what damage is known already, and again when it ends:
+  a mount can last for hours, and until then nobody would know that newer files may be missing.
 - 2026-12-25: `bcm mount` mounts without `soft` and with `deadtimeout=120` (older: `soft`, 60). With `soft` macOS ends a call after 4 to 30 s,
   whatever the other options say ([pitfall](../pitfalls.md)). Without it macOS waits: 5 s until it calls the server silent, then 120 s
   without any answer until it gives the mount up. That is enough for a disk to start or to try a bad place again, and a killed server

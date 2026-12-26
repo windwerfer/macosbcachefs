@@ -192,6 +192,18 @@ impl<'a> Report<'a> {
         let _ = writeln!(self.err, "bcm: {line}");
     }
 
+    /// What is known of the image before anything of it is read, for a command that can
+    /// run for hours: end() says it again, with what the reads found.
+    pub fn begin(&mut self, damage: Option<Damage>, notes: Notes) {
+        if let Some(note) = notes.last_use.in_short() {
+            self.say(format_args!("note: {note}"));
+        }
+        match damage {
+            Some(damage) => self.say(damage),
+            None => self.notes(notes),
+        }
+    }
+
     /// @path of the image cannot be read, or not whole.
     pub fn unread(&mut self, path: &str, why: impl Display) {
         self.unread += 1;
@@ -470,6 +482,24 @@ mod tests {
             Notes::default(),
         );
         (r, String::from_utf8_lossy(&err).into_owned())
+    }
+
+    #[test]
+    fn a_long_command_says_what_is_known_before_it_begins() {
+        let begin = |damage, left| {
+            let mut err = Vec::new();
+            let notes = Notes {
+                last_use: LastUse::new(left, 0, 0),
+                ..Notes::default()
+            };
+            Report::new(&mut err).begin(damage, notes);
+            String::from_utf8(err).unwrap()
+        };
+        assert_eq!(begin(None, Left::ShutDown), "");
+        let said = begin(None, Left::CutOff);
+        assert!(said.starts_with("bcm: note: This disk was not removed safely"));
+        let said = begin(Some(Damage::of_btrees(&["snapshots"])), Left::ShutDown);
+        assert!(said.starts_with("bcm: the image is damaged"), "{said}");
     }
 
     #[test]
