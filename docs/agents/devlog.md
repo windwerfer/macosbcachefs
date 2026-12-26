@@ -36,16 +36,17 @@ One short entry per finished piece of work, append-only, oldest first.
   symbols found on the way ([G19, G20](../gaps.md)). Not compiled or run yet.
 - 2026-12-25, goal 1: the futex test `turns_lose_no_wake` hung once on Linux: it read its word twice a round, and could wait on
   the last turn after it was taken. It reads once now; `build-linux.sh` and `test-reader.sh` limit each test program's time.
+- 2026-12-25, goal 2: test images with entries, inodes and data that do not agree ([test images](../test-images.md)), written in the
+  generator and in `scripts/images/`; checked with the stand-in for `bcm` only. They need a new pin in `TEST_IMAGES`.
 - 2026-12-25, goal 2: the points of a review of the reader fixed: the newest state of an inode after a snapshot, names given only
   to whole files, errors of the close, notes for a wrong count and a missing disk, escaped text on stderr, a limit of memory,
   advice to rescue before a repair ([choices](choices.md), [G21 to G25](../gaps.md)). Not compiled or run yet.
+- 2026-12-25, goal 2: the images with damage were made and `bcm` passed them; one of its checks could be switched off unnoticed, so
+  the image check now compares what an export names and counts, on stderr and in its list ([works](../works.md)).
 - 2026-12-25, goal 2: the reader after its review ran on Linux and on macOS 15 Intel and 26 Apple Silicon, tests and images
   ([works](../works.md)); goal 2 goes to `main`. Open in its gates: the profile, flipped bits, a release build.
 - 2026-12-25, goal 3, first experiment: `bcm mount`, a read-only NFS server on a local socket for macOS's own client, with tests of the
   protocol, `scripts/mount-trial.sh` and its workflow ([choices](choices.md), [G30 to G36](../gaps.md)). Not compiled or run yet.
-- 2026-12-25, goal 1: the RCU stress test passed on Apple Silicon, and fails there without its fence ([works](../works.md)).
-- 2026-12-25, goal 1: nine fixes for damaged images from the sibling ports, `patches/0015` to `0023`, and `0004` in its newer
-  form; built and tested on Linux, not yet run on a Mac ([works](../works.md)).
 - 2026-12-25, goal 3: `bcm mount` ran on a Mac for the first time, macOS 15 on Intel, with two failures ([works](../works.md)). Changed since: a link
   target that macOS would cut is an error, inodes are kept, and the trial asks why another user is refused, counts calls and
   measures an optimized build ([G45 to G47](../gaps.md)). The changes are not compiled or run on a Mac yet.
@@ -58,3 +59,33 @@ One short entry per finished piece of work, append-only, oldest first.
   ([choices](choices.md), [G33, G60 to G62](../gaps.md)). The trial has a check for each that shows on a Mac. Not compiled or run yet.
 - 2026-12-25, goal 3: the fourth run of `bcm mount` on a Mac: slow disk, forced unmount and Ctrl-C at the prompt work; one check of the trial
   itself was wrong and is corrected, not run again ([works](../works.md)).
+- 2026-12-25, goal 2: `scripts/images/hostile.py` runs `bcm` on copies of the test images that are cut short or have changed bits
+  ([test images](../test-images.md#damaged-copies)).
+- 2026-12-25, goal 2: with a damaged journal `bcm export` names each folder whose mode and time may be wrong, as it did with a damaged
+  node of the inodes. Found by the damaged copies. Not compiled yet.
+- 2026-12-25, goal 1: the RCU stress test passed on Apple Silicon, and fails there without its fence ([works](../works.md)).
+- 2026-12-25, goal 1: nine fixes for damaged images from the sibling ports, `patches/0015` to `0023`, and `0004` in its newer
+  form; built and tested on Linux, not yet run on a Mac ([works](../works.md)).
+- 2026-12-25, goal 2: what the damaged copies showed in `bcm`: a superblock without a checksum is said, a name that damage may hide
+  is no "not found", an export that could read nothing has last words, `list` names what it cannot verify, and `export` a folder
+  with a wrong entry below a doubted one ([choices](choices.md), [G37](../gaps.md)). `hostile.py` follows. Only the tests of the
+  image check ran; the reader is not compiled yet.
+- 2026-12-25, goals 1 and 2: the fixes for damaged images and the RCU's own tests passed on macOS 15 Intel and 26 Apple Silicon
+  ([works](../works.md)); goal 1's gates are met.
+- 2026-12-25, goal 2: the points of a review of the damaged copies fixed: `hostile.py` takes for an older state only what a killed
+  `format` can leave, and `bcm` reads the superblocks again once for an open ([choices](choices.md)). Only the tests of the image
+  check ran; the reader is not compiled yet.
+- 2026-12-25, goal 2: `bcm` says when a disk was not removed safely and when it was last plugged in, and ends with 6 if
+  that is more than one flush back ([choices](choices.md), [pitfalls](../pitfalls.md), [G28](../gaps.md)); `hostile.py` checks
+  it against the journal of the undamaged image. Only the tests of the image check ran; this state of `bcm` is not compiled yet.
+- 2026-12-25, goal 2: the points of a review of how `bcm` tells what a journal lost: it looks at every bucket, a failed read is no
+  silence, entries lost before the last use do not count, and missing numbers alone are the note ([choices](choices.md),
+  [pitfalls](../pitfalls.md), [G28, G52, G53](../gaps.md)). Only rustfmt ran on it; it is not compiled yet.
+- 2026-12-25, goal 2: `check.py` fails if `bcm` calls a row that was shut down an older state or a disk not removed safely, and
+  `hostile.py` compares a file that is cut short with the beginning of the right one, and takes a missing one for right only if
+  the journal names it after the last flush but one ([test images](../test-images.md#damaged-copies)). The tests of the image
+  check ran; the checks did not run with this state of `bcm` yet.
+- 2026-12-25, goal 2: a second review of the journal's evidence, by reading, found nothing that keeps it from `main`; its smaller points are
+  [G54 and G55](../gaps.md). At 4676a8d all 239 tests passed on Linux, and both Mac targets compiled (cloud job 23).
+- 2026-12-26, goal 2: `hostile-images` with the journal's evidence merged into `main` after a run on both kinds of Mac and 1536 randomly damaged copies
+  without a failure ([works](../works.md)).

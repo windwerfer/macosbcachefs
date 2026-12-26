@@ -2,6 +2,24 @@
 
 Only what ran, with command, machine and date.
 
+## All test images on four Macs (2026-12-26)
+
+GitHub's computers, `ci.yml` run 51867034177 at 012cf90, **macOS 15.8.3 and 26.7.3, each on Intel and on Apple Silicon**, debug builds, the same on
+all four: `scripts/test-macos.sh` passed, and `scripts/images/check.sh` on the full bundle: 38 rows, 676 runs of `bcm`, no failure.
+`quality.yml` run 51867034167 passed too.
+
+## Random damage and the journal, on Linux (2026-12-26)
+
+The cloud computer, Linux x86_64, `bcm` at 4676a8d, debug build unless said otherwise (cloud job 23):
+
+- **`scripts/images/check.sh BUNDLE --hostile --wide --seeds 2 --jobs 3`:** 1536 damaged copies, 10556 runs of `bcm`, no failure. Damage said 626,
+  refused 395, right 508, undecided 7; at most 43 MiB of memory. The 24 copies that failed at aee9a11 are right now.
+  A release build gave the same counts, no failure (exit 0).
+- **The full bundle with `--export`:** 38 rows, 676 runs, no failure; no disk that was shut down is called anything else.
+- **The newest flush damaged,** five copies: one flush back, the note, exit 0, and the summary of `bcm export` repeats it.
+- **A journal of 4096 buckets,** `bcm list -R`, release build, median of five: 0.387 s, before the look at every bucket (d255ea8) 0.242 s. The
+  image file was sparse, most buckets holes: it says nothing about a hard disk ([G55](gaps.md)).
+
 ## `bcm mount` on a Mac, the fourth run (2026-12-25)
 
 GitHub's computer, `mount-trial.yml` run 51852987537 at d43cba8, **macOS 15.8.3 on Intel**, `scripts/mount-trial.sh`: **exit 1**, five failed
@@ -85,6 +103,35 @@ another user at the socket could not tell why `nc` had failed. Both are changed 
 
 **Not proved:** macOS 26 and Apple Silicon, Finder by hand, an optimized build, that the socket itself keeps others out.
 
+## Damaged disks and what the journal lost, on real Macs (2026-12-25)
+
+GitHub's computers, `ci.yml` run 51858732451 at 26ace92 (branch `test/hostile-images`), **macOS 15.8.3 on Intel and macOS 26.7.3 on Apple
+Silicon**, debug builds: `scripts/test-macos.sh` passed, and `scripts/images/check.sh` on the small bundle: 27 rows, 509 runs of `bcm` on each, no
+failure. Among the rows are damaged folders, files and subvolumes, and disks not shut down. On Linux in the same run `build-linux.sh`,
+`test-reader.sh` (239 tests), `check-all.sh` and the small bundle passed.
+
+**Not proved:** random damage (`check.sh --hostile`) on a Mac, the full bundle with this state of `bcm` on a Mac, a journal of more than 32
+buckets that `fs/` wrote ([G52](gaps.md)).
+
+## All test images on Intel Macs (2026-12-25)
+
+GitHub's computers, `ci.yml` run 51814138497 at 23d1055, **macOS 15.8.3 and 26.7.3, both Intel**, debug builds, the same on both:
+`scripts/test-macos.sh` passed, and `scripts/images/check.sh` with export on the full bundle: 33 rows, 576 runs of `bcm`, no failure.
+
+**Not proved:** the full bundle on Apple Silicon. GitHub had no such computer free, so its two jobs never started; the 22 rows of the
+small bundle passed there (next section).
+
+## The fixes for damaged images and the RCU's tests on real Macs (2026-12-25)
+
+GitHub's computers, `ci.yml` run 51810876630 at 2f6fd16, `patches/0001` to `0023`, **macOS 15.8.3 on Intel and macOS 26.7.3 on
+Apple Silicon**, debug builds, the same on both:
+
+- **`scripts/test-macos.sh`**: exit 0; errno 5, futex 8, engine library 179 (7 of them the RCU's own), `bcm` 170, `read_only` 4,
+  `stderr` 1, `bcm-core` 22.
+- **`scripts/images/check.sh`** with export: exit 0, 22 rows, 409 runs of `bcm`, no failure.
+- **On Linux in the same run**: `build-linux.sh` (engine library 169, `bcachefs` 69), `test-reader.sh`, `check-all.sh` and
+  `bundle.sh small --export` passed.
+
 ## The RCU under stress on Apple Silicon (2026-12-25)
 
 GitHub's computer, macOS 26.7.3, arm64, release build, `stress.yml` run 51782408692, the engine as at 947bc8c,
@@ -92,8 +139,6 @@ GitHub's computer, macOS 26.7.3, arm64, release build, `stress.yml` run 51782408
 
 - **Without the memory fence** the test failed after 1.27 s: "a reader found a retired object". So it can see the mistake.
 - **As it is** it passed, 800 s.
-
-**Not proved:** the RCU's ordinary tests on a Mac.
 
 ## All test images, debug and release build, on Linux (2026-12-25)
 
@@ -104,19 +149,71 @@ A cloud computer, Ubuntu 24.04, 4 processors, at b20c1fa:
 - **A release build of `bcm`** on the same bundle: exit 0, the same results, 170 s. It has 8.5 MB, stripped 6.3 MB.
 - `bcm` used at most about 37 MiB (debug) and 24 MiB (release), read every 50 ms.
 
-## The reader after its review, on real Macs (2026-12-25)
+## Damaged copies in bulk (2026-12-25): 24 of 1536 fail
 
+A cloud computer, Ubuntu 24.04, at aee9a11, all 23 readable rows of the full bundle, `scripts/images/check.sh --hostile` with
+`--wide --seeds 2`: 10556 runs of `bcm`, debug build 1406 s, release build 719 s, **exit 1 both times**, the same 24 variants. No
+hang, no changed image, at most 43 MiB of memory. Right 571, damage said 545, refused 396, failed 24, of four causes:
+
+- **A crash of the engine** in a debug build, `fs/alloc/buckets.rs:1032`, one variant: a first bucket past the last. `patches/0015`,
+  not in that commit, is for this; not run again yet.
+- **18 variants of the old empty images** (the crash is one of them): their superblock has no checksum, so `show-super` shows a
+  changed field as right.
+- **Exit code 5 instead of 6** from `cat`, two variants of `snapshots-deep`: "no such file", though the image is known to be damaged.
+- **A folder's time from another state, not named** by `export`, four variants of `unclean`; a5e1b63, later, names such folders.
+
+One variant of `encrypted-big-dir` was "damage said" in one run and "right" in the other; it could not be repeated.
+
+## Damaged copies of the test images (2026-12-25)
+
+The Linux dev container, lowest priority, debug build at 08e8274, a bundle made there; `scripts/images/hostile.py` as first
+committed (08f37dd), one variant at a time, 32 for each image file:
+
+| Row | Variants | Refused | Damage said | All right | Not decided | Runs of `bcm` | Time |
+|---|---|---|---|---|---|---|---|
+| `trust` | 32 | 8 | 7 | 17 | 0 | 230 | 197 s |
+| `unclean` | 32 | 8 | 5 | 18 | 1 | 230 | 75 s |
+| `multi-2dev` | 64 | 16 | 42 | 6 | 0 | 490 | 159 s |
+
+No crash, hang or changed image, no wrong answer by the rules of that commit, at most 32 MiB of memory. The rule for an older state
+is stricter since: the one not decided counts as a failure if an entry that is not right was exported without a word. That
+variant was not run again. **Not proved** by this: the other rows, other seeds, a Mac, a release build.
+
+## Images with damage made for the reader's checks (2026-12-25)
+
+The Linux dev container, debug build, at 1610f2b, images made there by `bcachefs-test-images` at 65a0461:
+
+- **`scripts/images/bundle.sh small --export`**: exit 0, 27 rows, 509 runs of `bcm`, no failure at the first try;
+  `scripts/images/test-check.sh` passed, and the fixture's own tests, 13 and 8.
+- **Each check of `bcm` switched off, one at a time,** then `check.py check-bundle` on the five rows of `trust`: red without the
+  check of wrong entries, of the remembered name, of the kind, of changes cut off, and of a link's target.
+- **One stayed green:** a folder whose own inode is in the damaged node was not named, and no test noticed. The
+  comparison of what an export names was added for that ([test images](test-images.md)). With it that program is red on
+  `damaged-inodes` only, export and rescue, and the unchanged one is green on all 27 rows,
+  509 runs.
+## `main` on four kinds of Mac (2026-12-25)
+
+GitHub's computers, `ci.yml` run 51735336081 at b20c1fa, **macOS 15.8.3 and 26.7.3, each on Intel and on Apple Silicon**, debug
+builds, the same on all four: `scripts/test-macos.sh` with 381 tests, none failed, and `scripts/images/check.sh` with export, 22
+rows, 409 runs of `bcm`, no failure. The first run on macOS 26 Intel and macOS 15 Apple Silicon.
+
+## The damaged images with the reader after its review (2026-12-25)
+
+The Linux dev container, `damaged-images` at 250bbb6, two processors:
+
+- **`scripts/images/bundle.sh small --export`** with the profile `trust`: exit 0, 27 rows, 509 runs of `bcm`, no failure.
+- **Each of six checks of `bcm` switched off once,** the five rows of `trust` checked: every time red. They are a wrong entry, a
+  name an inode remembers, a type, a file that was cut off, a link's target, and the folders of a damaged node.
+- **`scripts/images/test-check.sh`** at b6a26fb, the stand-in with named steps: exit 0.
+
+## The reader after its review, on real Macs (2026-12-25)
 GitHub's computers, `ci.yml` run 51732435204 at 6759e12, **macOS 15.8.3 on Intel and macOS 26.7.3 on Apple Silicon**, debug
 builds, the same on both:
-
 - **`scripts/test-macos.sh`**: exit 0; errno 5, futex 8, engine library 171, `bcm` 170, `read_only` 4, `stderr` 1, `bcm-core` 22.
 - **`scripts/images/check.sh`** with export: exit 0, 22 rows, 409 runs of `bcm`; wrong answers 0, crashes 0, hangs 0, changed
   images 0.
-
 ## The reader after its review, on Linux (2026-12-25)
-
 A cloud computer, Ubuntu 24.04, 4 processors, at d9d40db:
-
 - **`scripts/test-reader.sh`**: exit 0; `bcm` 170 tests, `read_only` 4, `stderr` 1 (20 of 20 times), `bcm-core` 22; compiled for
   both Macs. `cargo audit` and `cargo deny` pass with the new `nix`. clippy refused one function as too long; split since.
 - **`scripts/images/bundle.sh small --export`**: exit 0, 22 rows, 409 runs, no failure.
@@ -166,8 +263,7 @@ A cloud computer, Ubuntu 24.04, 4 processors, Rust 1.100.0, debug build, at 5cfd
 - **Unit tests** at 61361a3: `bcm` 150, `read_only` 2, `bcm-core` 21 passed; at 9914a81 86.38 % of the lines of `crates/`
   covered by them. `cargo audit` and `cargo deny` pass.
 
-**Not proved** by this: damage made for the checks of `trust.rs`; any image on a Mac, which has run since
-([above](#real-images-on-macs-2026-12-25)).
+**Not proved** by this: damage made for the checks of `trust.rs`, and any image on a Mac; both have run since (above).
 
 ## The reader's tests and the RCU stress test on Linux (2026-12-24)
 
@@ -238,7 +334,7 @@ In the Linux dev container, pin 66f0d49, `patches/0004` in its new form and `001
 - **`scripts/build-linux.sh`** (2026-12-25, Rust 1.100.0): exit 0; errno 4, futex 8, engine library 169, `bcachefs` 69 (58
   without these patches), documentation tests 7 passed. **`scripts/build-macos.sh`**: exit 0, compiled for both Macs.
 
-**Not proved:** these patches on a Mac, and the images of `scripts/images/` with them.
+Run on Macs since ([above](#the-fixes-for-damaged-images-and-the-rcus-tests-on-real-macs-2026-12-25)).
 
 ## The errno table (2026-12-24): built and run since, see above with the engine
 

@@ -117,6 +117,9 @@ pub struct Evidence {
     pub noted: Option<String>,
 }
 
+/// The index, when no part of it is tied to the rest: a journal that is damaged.
+pub const ALL: &str = "all of it";
+
 impl Evidence {
     /// @doubt, of the extents of a file. It counts only on an image that is known to
     /// be @damaged: on another a count can be wrong with all data there.
@@ -174,16 +177,23 @@ impl Evidence {
         why
     }
 
+    /// All reasons in one, for a command that does not ask for missing disks.
+    pub fn why(&self) -> String {
+        self.reasons("damaged, or not all of it could be read")
+            .join("; ")
+    }
+
     /// An error, if there is anything.
     pub fn refused(&self) -> Result<()> {
         match self.verdict() {
-            Some(_) => Err(Error::new(
-                Class::Read,
-                self.reasons("damaged, or not all of it could be read")
-                    .join("; "),
-            )),
+            Some(_) => Err(Error::new(Class::Read, self.why())),
             None => Ok(()),
         }
+    }
+
+    /// Whether it is found through a damaged index of the inodes.
+    pub fn of_the_inodes(&self) -> bool {
+        matches!(self.index.as_deref(), Some("inodes" | ALL))
     }
 
     /// Whether its inode, which says what kind of file it is, may be wrong.

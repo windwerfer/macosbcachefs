@@ -16,6 +16,7 @@ The manifests are read by the modules of bcachefs-test-images, which scripts/ima
 
 import argparse
 import collections
+import contextlib
 import errno
 import gzip
 import hashlib
@@ -28,6 +29,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 sys.dont_write_bytecode = True
@@ -37,7 +39,7 @@ GENERATOR = OURS + "/test-images"  # scripts/lib.sh: IMAGES_REPO
 BTI = GENERATOR + "/bti"
 sys.path.insert(0, os.path.join(GENERATOR, "lib"))
 try:
-    from bti import manifest
+    from bti import manifest, rows
     from bti.manifest import esc, unesc
 except ImportError:
     sys.exit("check.py: no bcachefs-test-images in %s; run scripts/images/fetch.sh" % GENERATOR)
@@ -51,10 +53,30 @@ LISTED = ("kind", "perm", "size", "mtime", "target")  # what a listing says of a
 SYSTEM = "macos" if sys.platform == "darwin" else "linux"  # the WHEN of expected.tsv
 COMPOSED, DECOMPOSED = "\u00e9".encode(), "e\u0301".encode()  # two spellings of one letter
 SPECIAL = "pcbs"  # the kinds an export leaves out, and counts
+NOT_READ = re.compile(rb"^bcm: not read: /(.*?): ", re.M)
+# a line of an export that names something: on stderr, or without "bcm: " in the list of what is not there
+NAMED = re.compile(rb"^(?:bcm: )?(not read|not verified|not written|left out|too large|not supported|note): /(.*?): (.*)$", re.M)
+FOLDER_ONLY = b"the mode and the time of this folder may be wrong"  # said of a folder that is made with all in it
+MAX_NAMED = 100  # lines of a kind on stderr (crates/bcm/src/report.rs); the list has them all
+# The numbers in the last words of an export (crates/bcm/src/ending.rs), each left out if it is 0
+COUNTS = {
+    "files copied": rb"(\d+) files? copied",
+    "links copied": rb"(\d+) links? copied",
+    "damaged files skipped": rb"(\d+) damaged files? skipped",
+    "damaged files saved": rb"(\d+) damaged files? saved as NAME\.incomplete",
+    "unverified files skipped": rb"(\d+) files? skipped that cannot be verified",
+    "unverified files saved": rb"(\d+) files? saved with \.unverified in",
+    "folders that may hold more": rb"(\d+) folders? that may hold more",
+    "folders not verified": rb"(\d+) folders? whose mode and time cannot be verified",
+    "good files left out": rb"(\d+) good files? left out",
+}
+DELETED = re.compile(rb"^(\d+ (?:\S+,)?deleted \d+ \d+) .*$", re.M)  # its path is only a remark
 SPECIAL_COUNT = re.compile(rb"\b(\d+) special files? ")
 
 # bcm's exit codes (crates/bcm-core/src/error.rs); any other is a crash
 OK, OPEN, NOT_FOUND, READ = 0, 4, 5, 6
+OLDER_STATE = b"this is an older state of the image"  # crates/bcm/src/damage.rs
+UNSAFE = b"This disk was not removed safely"  # crates/bcm/src/left.rs
 CLEAN = (OK, 2, 3, OPEN, NOT_FOUND, READ, 7, 8)
 
 # Rows that must be refused, or fail: the exit code of every command that opens the filesystem, and its message
@@ -75,19 +97,31 @@ DAMAGED = {"dangling-subvol": b"keep", "subvol-loop": b"vol/x/back", "drop-subvo
 NOT_MOUNTED = {"symlinks": (b"symlinks/long-target", "ENAMETOOLONG")}
 # What a mount shows of a damaged entry, whose opening fails (nfs.rs)
 STAND_IN = {"kind": "f", "perm": 0, "size": 1, "mtime": "0.000000000"}
+# Damaged rows of which every difference from the undamaged tree is a line of expected.tsv: the exit code is READ
+PLANNED = ("wrong-entries", "cut-off", "cut-off-clean", "damaged-inodes")
+IN_NODE = "damaged-inodes"  # there also: what has its inode in the damaged node (damaged.tsv) cannot be verified
+RESCUED = PLANNED + ("trust",)  # rows on which export --rescue is tried; trust is their undamaged tree
 
 CATS = 40  # files of a row read by cat, evenly spread: each opens the image again
+PLANNED_CATS = 10  # of trust, and of a PLANNED row besides those with a line in expected.tsv
 LOCKED_CATS = 5  # of an encrypted row, where each open derives the key again
 MIN_SUPER_LINES = 20  # a shorter show-super of upstream's is an error message
 MAX_HANGS = 3  # rows; after that the rest is not asked: each would wait for the limit again
 MAX_SHOWN = 60  # failures printed
 MAX_FILE = 256 << 20  # bytes bcm may write to one file; the largest in any row has 7 MB
+MAX_MEMORY = 2 << 30  # bytes of memory bcm may hold; not of address space, of which the engine reserves gigabytes
 MAX_SAID = 4 << 20  # bytes of bcm's messages that are read
 BLOCK = 1 << 20
 
 
 class Crash(Exception):
     """bcm ended by a signal, or with an exit code that is none of its own."""
+    kind = "crash"
+
+
+class TooMuchMemory(Crash):
+    """bcm held more memory than the limit."""
+    kind = "memory"
 
 
 class Hang(Exception):
@@ -126,10 +160,39 @@ def stacks(pid):
     return "\n" + r.stdout.decode(errors="replace")
 
 
+def resident(pid):
+    """The bytes of memory that process @pid holds; 0 if it ended."""
+    r = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return int(r.stdout or 0) * 1024
+
+
 class Reader:
-    """The program bcm, each run with a time limit."""
-    def __init__(self, program, limit):
-        self.program, self.limit, self.asked = program, limit, 0
+    """The program bcm, each run with a time limit and a limit of memory."""
+    def __init__(self, program, limit, memory=MAX_MEMORY):
+        self.program, self.limit, self.memory, self.asked = program, limit, memory, 0
+        self.peak = 0  # the most memory a run held, in bytes; not less than this program's own at its start
+
+    def wait(self, p, shown, err):
+        """Until @p has ended; one past a limit is left running, for the caller to kill."""
+        started = looked = time.monotonic()
+        held = 0
+        while p.returncode is None and held <= self.memory:
+            pid, status, usage = os.wait4(p.pid, os.WNOHANG)
+            now = time.monotonic()
+            if pid:
+                p.returncode = os.waitstatus_to_exitcode(status)
+                held = usage.ru_maxrss * (1 if SYSTEM == "macos" else 1024)
+                self.peak = max(self.peak, held)
+            elif now - started > self.limit:
+                where = stacks(p.pid)
+                raise Hang("%s: no end within %d s: %s%s" % (shown, self.limit, tail(said(err)), where))
+            elif now - looked > 1:
+                held, looked = resident(p.pid), now
+            else:
+                time.sleep(0.01)
+        if held > self.memory:
+            raise TooMuchMemory("%s: %d MiB of memory, the limit is %d: %s" % (
+                shown, held >> 20, self.memory >> 20, tail(said(err))))
 
     def ask(self, args, secret=b"", keep=True):
         """@secret on stdin, always a pipe: at a terminal bcm would wait for a passphrase. The output goes through a
@@ -140,10 +203,10 @@ class Reader:
             p = subprocess.Popen([self.program, *args], stdin=subprocess.PIPE, stdout=out, stderr=err,
                                  start_new_session=True, preexec_fn=limit_files)
             try:
-                p.communicate(secret, self.limit)
-            except subprocess.TimeoutExpired:
-                where = stacks(p.pid)
-                raise Hang("%s: no end within %d s: %s%s" % (shown, self.limit, tail(said(err)), where)) from None
+                with contextlib.suppress(BrokenPipeError):  # it need not read it
+                    with p.stdin:
+                        p.stdin.write(secret)
+                self.wait(p, shown, err)
             finally:
                 if p.poll() is None:
                     os.killpg(p.pid, signal.SIGKILL)
@@ -159,7 +222,7 @@ class Reader:
 
 class Report:
     """The failures, by kind; and which of the @expected differences occurred."""
-    KINDS = ("wrong answer", "crash", "hang", "image changed", "expectation", "bundle")
+    KINDS = ("wrong answer", "crash", "hang", "memory", "image changed", "expectation", "bundle")
 
     def __init__(self, expected):
         self.expected = expected  # (row, command, difference) -> reason
@@ -251,11 +314,12 @@ def read_expected(path, system):
         for line in f:
             if line.startswith("#"):
                 continue
-            when, row, command, difference, reason = line.rstrip("\n").split("\t")
+            when, several, commands, difference, reason = line.rstrip("\n").split("\t")
             if when not in ("any", "macos") or not reason:
                 raise ValueError("%s: not a line of it: %r" % (path, line))
             if when in ("any", system):
-                out[row, command, difference] = reason
+                out.update({(row, command, difference): reason for row in several.split(",")
+                            for command in commands.split(",")})
     return out
 
 
@@ -361,6 +425,11 @@ def exported(directory):
     return entries, lists
 
 
+def plain(text):
+    """@text of bcm's without its escapes."""
+    return re.sub(rb"\\x([0-9a-f]{2})|\\\\", lambda m: bytes([int(m[1], 16)]) if m[1] else b"\\", text)
+
+
 def seen(directory):
     """The tree at @directory as a manifest, without what gives an error, and those: path -> the error's name. Third,
     of those that can be looked at but not read: path -> what is seen."""
@@ -388,8 +457,12 @@ def seen(directory):
 
 def names(text, path):
     """Whether bcm's message @text names @path, escaped as in a listing or not."""
-    plain = re.sub(rb"\\x([0-9a-f]{2})|\\\\", lambda m: bytes([int(m[1], 16)]) if m[1] else b"\\", text)
-    return b"/" + path in plain
+    return b"/" + path in plain(text)
+
+
+def named(text):
+    """{(what is said, path)} of the lines of an export's @text that name something."""
+    return {("folder not verified" if FOLDER_ONLY in why else what.decode(), path) for what, path, why in NAMED.findall(text)}
 
 
 def below(path, top):
@@ -403,18 +476,44 @@ def spread(items, most):
 
 
 def subvolumes(ops):
-    """The output of `bcm subvolumes` after the generator's @ops: IDs are given in the order of creation."""
-    ids, lines = {"/": 1}, ["1 - 0 0 /"]
+    """The output of `bcm subvolumes` after the generator's @ops: IDs are given in the order of creation. A deleted one
+    keeps its line, here without a path; what was made from it counts as made from what that was made from."""
+    every = [{"path": "/", "flags": [], "from": 0, "in": 0}]
+    live = {"/": 1}  # path -> ID
     for op in ops.decode("ascii").splitlines():
         word = op.split(" ")
-        if word[0] not in ("subvol", "snapshot"):
-            continue
-        path, made_from = word[-1 if word[-1] != "ro" else -2], ids[word[1]] if word[0] == "snapshot" else 0
-        holder = max((p for p in ids if path.startswith(p.rstrip("/") + "/")), key=len)
-        flags = "-" if not made_from else "ro,snapshot" if word[-1] == "ro" else "snapshot"
-        lines.append("%d %s %d %d %s" % (len(ids) + 1, flags, made_from, ids[holder], path))
-        ids[path] = len(ids) + 1
-    return "".join(line + "\n" for line in lines).encode("ascii")
+        if word[0] in ("subvol", "snapshot"):
+            ro = ["ro"] if word[-1] == "ro" else []
+            path = word[-2] if ro else word[-1]
+            holder = max((p for p in live if path.startswith(p.rstrip("/") + "/")), key=len)
+            snap = word[0] == "snapshot"
+            every.append({"path": path, "flags": ro + ["snapshot"] * snap, "from": live[word[1]] if snap else 0,
+                         "in": live[holder]})
+            live[path] = len(every)
+        elif word[0] == "rename":
+            for path in [p for p in live if p == word[1] or p.startswith(word[1] + "/")]:
+                new = word[2] + path[len(word[1]):]
+                live[new] = live.pop(path)
+                every[live[new] - 1]["path"] = new
+        elif word[0] == "delete-subvol":
+            gone = live.pop(word[1])
+            for s in every:
+                if s["from"] == gone and "deleted" not in s["flags"]:
+                    s["from"] = every[gone - 1]["from"]
+            every[gone - 1].update(path=None, flags=every[gone - 1]["flags"] + ["deleted"])
+            every[gone - 1]["in"] = 0
+    return "".join("%d %s %d %d%s\n" % (n, ",".join(s["flags"]) or "-", s["from"], s["in"],
+                                        "" if s["path"] is None else " " + s["path"])
+                   for n, s in enumerate(every, 1)).encode("ascii")
+
+
+def unverified(path):
+    """The name that export --rescue gives a good file @path that cannot be verified."""
+    head, slash, name = path.rpartition(b"/")
+    stem, dot, ending = name.rpartition(b".")
+    if not stem.strip(b".") or not ending:
+        stem, dot, ending = name, b"", b""
+    return head + slash + stem + b".unverified" + dot + ending
 
 
 class Row:
@@ -429,14 +528,41 @@ class Row:
         self.answers = bundle.answers.setdefault(name, {})
         self.exports = export
         self.hashes = [image["sha256"] for image in self.entry["images"]]
+        self.in_node = self.same_node()
+        self.exported = None  # what an export gave: the numbers of files and links, and of folders that may lack something
         self.listing = None  # what `list -R` gave, for the parts after it
+
+    def same_node(self):
+        """The paths whose inodes are in the damaged node."""
+        if self.name != IN_NODE:
+            return set()
+        lines = self.bundle.read(self.entry["damaged"]).splitlines()
+        return {unesc(line.split(b"\t")[0].decode("ascii")) for line in lines if not line.startswith(b"#")}
+
+    @property
+    def damaged(self):
+        return self.name in DAMAGED or self.name in PLANNED
+
+    def older(self, answer):
+        """Whether @answer is of an older state, and says so: a writer that was killed can leave a journal without one of its
+        newest entries. The exit code has to be READ then."""
+        return "unclean" in self.flags and OLDER_STATE in answer.err
+
+    @property
+    def shut_down(self):
+        """Whether the last writer shut the filesystem down. The flags in index.json do not say it of a row whose fixture was
+        killed; and the superblock of a refused row may say anything."""
+        return "unclean" not in self.flags and self.name not in rows.CRASHED and self.name not in REFUSED
 
     def ask(self, *args, images=None, secret=None, keep=True):
         """bcm's answer. After every run, also a crashed one, each image file must have the hash it had before."""
         image = ":".join(images or self.images)
         try:
-            return self.reader.ask([image if a == IMAGE else a for a in args], self.secret if secret is None else secret,
-                                   keep)
+            a = self.reader.ask([image if a == IMAGE else a for a in args], self.secret if secret is None else secret, keep)
+            for words in (UNSAFE, OLDER_STATE):
+                if self.shut_down and words in a.err:
+                    self.differs(args[0], "it was shut down, but bcm says: %s" % words.decode())
+            return a
         finally:
             after = [file_sha(path) for path in self.images]
             for path, old, new in zip(self.images, self.hashes, after):
@@ -471,15 +597,17 @@ class Row:
             parts = [("refusal", self.refusal)] + ([("export", self.refused_export)] if self.exports else [])
         else:
             self.truth = self.bundle.truth(self.name)
-            if self.name in DAMAGED or any(f.startswith("fixture=") for f in self.flags):
+            if self.damaged or any(f.startswith("fixture=") for f in self.flags):
                 # changed after format, which touched directories: only Linux knows their times
                 self.truth = {p: dict(e, mtime=manifest.UNKNOWN) if e["kind"] == "d" else e
                               for p, e in self.truth.items()}
             parts = [("show-super", self.show_super), ("list", self.list), ("cat", self.cat)]
-            if self.name not in DAMAGED:
+            if not self.damaged:
                 parts.append(("subvolumes", self.subvolumes))
             if self.exports:
                 parts.append(("export", self.export))
+                if self.name in RESCUED:
+                    parts.append(("rescue", self.rescue))
             if "locked" in self.flags:
                 parts.append(("passphrase", self.locked))
             if len(self.images) > 1:
@@ -492,7 +620,7 @@ class Row:
                 self.report.complete(self.name, command)
                 runs[command] = self.reader.asked - before
             except Crash as e:
-                self.report.fail("crash", self.name, command, str(e))
+                self.report.fail(e.kind, self.name, command, str(e))
             except Hang as e:
                 self.report.fail("hang", self.name, command, "%s; the rest of this row was not asked" % e)
                 raise
@@ -502,7 +630,7 @@ class Row:
         """That each command of the record was run as often as there: @runs, None for one that crashed."""
         want = self.linux("runs", runs)
         for command in sorted(set(want) | set(runs)):
-            if command == "export" and not (self.exports and command in want):
+            if command in ("export", "rescue") and not (self.exports and command in want):
                 continue  # switched off, here or there
             if runs.get(command, 0) not in (None, want.get(command, 0)):
                 self.differs("runs", "%s: %d runs of bcm, on Linux %d" % (command, runs.get(command, 0),
@@ -531,8 +659,10 @@ class Row:
         text = a.out
         if "empty" in self.flags:  # an old, empty filesystem gets its lost+found in memory, at each open
             text = re.sub(rb"^(d \d+ \d+ )\S+( lost\+found)$", rb"\1-\2", text, flags=re.M)
-        if not self.code("list", a, READ if self.name in DAMAGED else OK):
+        if not self.code("list", a, READ if self.damaged or self.older(a) else OK):
             return
+        if self.older(a):
+            print("%s: bcm reads an older state, and says so: %s" % (self.name, tail(a.err)))
         want = self.linux("list", text.decode("latin-1")).encode("latin-1")
         if text != want:
             self.differs("list", "not the text from Linux", first_difference(want, text))
@@ -550,7 +680,20 @@ class Row:
                 self.differs("list", "nothing listed")
             return
         self.same("list", *self.readable(got), LISTED)
+        if self.name in PLANNED:
+            for path in sorted(set(NOT_READ.findall(a.err))):
+                self.differs("list", "not read: " + path.decode())
+        self.unverified_entries(a.err)
         self.said("list", a.err)
+
+    def unverified_entries(self, err):
+        """That a listing names what has its inode in the damaged node, all of it or as many as it names, and nothing else."""
+        got = {path for what, path in named(err) if what == "not verified"}
+        for path in sorted(got - self.in_node):
+            self.differs("list", "not verified: " + path.decode("utf-8", "replace"))
+        want = min(len(self.in_node), MAX_NAMED)
+        if len(got & self.in_node) != want:
+            self.differs("list", "%d entries in the damaged node are named, not %d" % (len(got & self.in_node), want))
 
     def readable(self, got):
         """What the row must give, and @got, without what may be there or not: in a damaged row the unreadable
@@ -565,6 +708,8 @@ class Row:
         """That bcm says what it must about the row."""
         if self.name in DAMAGED and not names(err, DAMAGED[self.name]):
             self.differs(command, "the damaged /%s is not named" % esc(DAMAGED[self.name]))
+        if self.name == IN_NODE and b"inodes" not in err:
+            self.differs(command, "the damaged btree is not named")
         if self.name in ACCEPTED and ACCEPTED[self.name] not in err:
             self.differs(command, "says nothing of: %s" % ACCEPTED[self.name].decode())
 
@@ -576,28 +721,50 @@ class Row:
             files = {p: s for p, s in files.items() if not below(p, DAMAGED[self.name])}
             if self.ask("cat", IMAGE, esc(DAMAGED[self.name]), keep=False).code == OK:
                 self.differs("cat", "exit 0 for the damaged entry")
-        for path in spread(sorted(files), LOCKED_CATS if self.secret else CATS):
+        most = LOCKED_CATS if self.secret else min(CATS, PLANNED_CATS) if self.name in RESCUED else CATS
+        if self.name in PLANNED:
+            self.planned_cats(files)
+            files = {}
+        for path in spread(sorted(files), most):
             self.cat_one(path, files[path])
             if "--casefold" in (self.entry["format_args"] or ()):  # found by its name in any case
                 name = path.decode()
                 for other in {name.upper(), name.lower()} - {name}:
                     self.cat_one(other.encode(), files[path])
         a = self.ask("cat", IMAGE, "/no such/file", keep=False)
-        if self.code("cat", a, NOT_FOUND) and a.size:
+        # with the damaged node met on the way nobody can tell, as in planned_cats()
+        want = READ if self.name == IN_NODE and a.code == READ or self.older(a) else NOT_FOUND
+        if self.code("cat", a, want) and a.size:
             self.differs("cat", "output for a file that is not there")
+
+    def planned_cats(self, files):
+        """The @files of a PLANNED row: each with a line in expected.tsv, and some of the others. One in the damaged
+        node is given, with the exit code READ; for the others there the engine may have met the node, or not."""
+        lines = [d for row, command, d in self.report.expected if (row, command) == (self.name, "cat")]
+        planned = {unesc(d.rsplit(": exit ", 1)[0]) for d in lines}
+        others = sorted(set(files) - planned - self.in_node)
+        asked = planned | set(spread(others, PLANNED_CATS)) | set(spread(sorted(self.in_node & set(files)), PLANNED_CATS))
+        for path in sorted(asked):
+            a = self.ask("cat", IMAGE, esc(path), keep=False)
+            right = a.sha256 == files.get(path)
+            codes = (READ,) if path in self.in_node else (OK, READ) if self.name == IN_NODE else (OK,)
+            if not right or a.code not in codes:
+                what = "right content" if right else "other content" if a.size else "no output"
+                self.differs("cat", "%s: exit %d, %s" % (esc(path), a.code, what), ": " + tail(a.err))
 
     def cat_one(self, path, want):
         a = self.ask("cat", IMAGE, esc(path), keep=False)
         want = want or self.linux("cat " + esc(path), a.sha256)
-        if a.code != OK or a.sha256 != want:
+        if a.code != (READ if self.older(a) else OK) or a.sha256 != want:
             self.differs("cat", "%s: other content" % esc(path), ": exit code %d, %d bytes: %s" % (
                 a.code, a.size, tail(a.err)))
 
     def subvolumes(self):
         a = self.ask("subvolumes", IMAGE)
         want = subvolumes(self.bundle.read(self.entry["ops"]) if self.entry["ops"] else b"")
-        if self.code("subvolumes", a, OK) and a.out != want:
-            self.differs("subvolumes", "not those that were made", first_difference(want, a.out))
+        got = DELETED.sub(rb"\1", a.out)
+        if self.code("subvolumes", a, READ if self.older(a) else OK) and got != want:
+            self.differs("subvolumes", "not those that were made", first_difference(want, got))
 
     def export(self):
         """What an export wrote, against the manifest (docs/test-images.md); only with --export."""
@@ -605,7 +772,7 @@ class Row:
             return self.differs("export", "not checked, as there is no listing to compare it with")
         out = os.path.join(self.directory, "export")
         a = self.ask("export", IMAGE, out)
-        self.code("export", a, READ if self.name in DAMAGED else OK)
+        self.code("export", a, READ if self.damaged or self.older(a) else OK)
         try:
             got, lists = exported(out)
         finally:
@@ -616,20 +783,104 @@ class Row:
         else:
             truth, got = self.readable(got)
             truth = {p: dict(e, mtime=self.listing[p]["mtime"]) if p in self.listing else e for p, e in truth.items()}
+        for path in sorted(p for p in self.in_node if truth[p]["kind"] != "d"):  # left out, as nobody can verify them
+            del truth[path]
+            if not names(a.err + lists, path):
+                self.differs("export", "missing without a word: " + esc(path))
         truth = copied(truth)
         for path in sorted(p for p in truth if p not in got):
             if os.path.dirname(path) in truth and os.path.dirname(path) not in got:
                 continue  # its directory is missing, and said to be
             self.differs("export", "missing " + esc(path))
             if truth[path]["kind"] not in SPECIAL and not names(a.err + lists, path):
-                self.report.fail("wrong answer", self.name, "export", "missing without a word: " + esc(path))
+                self.differs("export", "missing without a word: " + esc(path))
         there = {p: e for p, e in truth.items() if p in got}
         self.same("export", there, got, manifest.FIELDS)
         special = sum(e["kind"] in SPECIAL for e in truth.values())
         counted = sum(int(n) for n in SPECIAL_COUNT.findall(a.err))
         if counted != special:
             self.differs("export", "%d special files counted, not %d" % (counted, special))
+        kinds = collections.Counter(e["kind"] for e in got.values())
+        counts = {"files copied": kinds["f"], "links copied": kinds["l"]}
+        if self.name in RESCUED:
+            says = self.named("export", a.err, lists)
+            folders = sum(what == "not read" and got.get(p, {}).get("kind") == "d" for what, p in says)
+            self.exported = kinds["f"] + kinds["l"], folders
+            counts.update(self.lost(says, folders, []))
+        elif "unclean" not in self.flags and any(what == "note" for what, _ in named(a.err)):
+            self.differs("export", "a note about a good file", ": " + tail(a.err))
+        self.counted("export", a.err, counts)
         self.said("export", a.err + lists)
+
+    def named(self, command, err, lists):
+        """What an export of one of RESCUED names, on stderr and in its list: the same in both, and exactly what is
+        expected. In a damaged node that is all in it, the folders with the remark on their mode and time."""
+        said, in_list = named(err), named(lists)
+        both = said | in_list
+        many = {what for what, n in collections.Counter(what for what, _ in both).items() if n > MAX_NAMED}
+        silent = {(what, p) for what, p in both - said if what not in many}
+        for where, lacking in (("on stderr", silent), ("in the list", both - in_list if self.damaged else ())):
+            for what, path in sorted(lacking):
+                self.differs(command, "%s: %s: not %s" % (what, esc(path), where))
+        want = {("folder not verified" if self.truth[p]["kind"] == "d" else "not verified", p) for p in self.in_node}
+        if command == "export":
+            want |= {("not supported", p) for p, e in self.truth.items() if e["kind"] in SPECIAL}
+        for what, path in sorted(want - both):
+            self.differs(command, "does not name as %s: %s" % (what, esc(path)))
+        for what, path in sorted(both - want):
+            self.differs(command, "%s: %s" % (what, path.decode("utf-8", "replace")))
+        return both
+
+    @staticmethod
+    def lost(says, folders, saved):
+        """The numbers that go with what an export @says, @folders of which may hold more, and the names it @saved."""
+        kinds = collections.Counter(what for what, _ in says)
+        incomplete = sum(p.endswith(b".incomplete") for p in saved)
+        unchecked = len(saved) - incomplete
+        return {"damaged files skipped": kinds["not read"] - folders - incomplete, "damaged files saved": incomplete,
+                "unverified files skipped": kinds["not verified"] - unchecked, "unverified files saved": unchecked,
+                "folders that may hold more": folders, "folders not verified": kinds["folder not verified"]}
+
+    def counted(self, command, err, counts):
+        """That the last words give these @counts."""
+        for what, n in counts.items():
+            said = sum(int(k) for k in re.findall(COUNTS[what], err))
+            if said != n:
+                self.differs(command, "%s: %d in the last words, not %d" % (what, said, n))
+
+    def rescue(self):
+        """What export --rescue saved into an empty folder: only what is not known to be good, each file under a name
+        that says so, and named. A line for each, with the file of the undamaged tree that has the same data."""
+        out = os.path.join(self.directory, "rescue")
+        a = self.ask("export", "--rescue", IMAGE, out)
+        self.code("rescue", a, READ if self.damaged else OK)
+        try:
+            got, lists = exported(out) if os.path.exists(out) else ({}, b"")
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+        data = {}
+        for path, e in sorted(self.truth.items()):
+            if e["kind"] in "fl":
+                data.setdefault((e["kind"], e["sha256"], e["target"]), path)
+        planned = {unverified(p): p for p in self.in_node if self.truth[p]["kind"] != "d"}
+        saved = {p: e for p, e in got.items() if e["kind"] != "d"}
+        for path in sorted(set(planned) - set(saved)):
+            self.differs("rescue", "not saved: " + esc(planned[path]))
+        for path, e in sorted(saved.items()):
+            of = data.get((e["kind"], e["sha256"], e["target"]))
+            if of is None or planned.get(path) != of:
+                self.differs("rescue", "%s: %s" % (esc(path), "other data" if of is None else "the data of " + esc(of)))
+            text = a.err + lists
+            if path.rpartition(b"/")[2] not in text or path in planned and not names(text, planned[path]):
+                self.differs("rescue", "saved without a word: " + esc(path))
+        for path in sorted(p for p, e in got.items() if e["kind"] == "d" and not any(below(q, p) for q in saved)):
+            self.differs("rescue", "an empty folder: " + esc(path))
+        self.said("rescue", a.err + lists)
+        says = self.named("rescue", a.err, lists)
+        if self.exported:
+            good, folders = self.exported
+            self.counted("rescue", a.err, dict(self.lost(says, folders, list(saved)), **{
+                "files copied": 0, "links copied": 0, "good files left out": good}))
 
     def locked(self):
         """Without the passphrase, or with a wrong one, nothing opens; no message holds the right one."""

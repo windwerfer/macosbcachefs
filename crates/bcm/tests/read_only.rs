@@ -10,6 +10,8 @@ const SOURCES: [(&str, &str); 21] = [
     ("engine.rs", include_str!("../src/engine.rs")),
     ("export.rs", include_str!("../src/export.rs")),
     ("host.rs", include_str!("../src/host.rs")),
+    ("journal.rs", include_str!("../src/journal.rs")),
+    ("left.rs", include_str!("../src/left.rs")),
     ("lib.rs", include_str!("../src/lib.rs")),
     ("lost.rs", include_str!("../src/lost.rs")),
     ("main.rs", include_str!("../src/main.rs")),

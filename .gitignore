@@ -6,4 +6,5 @@ target/
 .DS_Store
 /clippy-report.json
 /lcov.info
+/coverage.xml
 __pycache__/

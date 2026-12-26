@@ -11,13 +11,14 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 usage() { echo "usage: scripts/images/bundle.sh small|full|mount [--export]" >&2; exit 2; }
 [[ $# -eq 1 || ($# -eq 2 && "$2" = --export) ]] || usage
-rows=(--add-row symlinks --add-row damaged-dirent)
+rows=(--profile trust --add-row symlinks --add-row damaged-dirent)
 case "$1" in
   small) profile=windi-bundle ;;
   full) profile=windi-full ;;
   mount)
     profile=smoke
-    for row in v1.40-plain names casefold snapshots big-dir encrypted; do rows+=(--add-row "$row"); done
+    rows=()
+    for row in symlinks damaged-dirent v1.40-plain names casefold snapshots big-dir encrypted; do rows+=(--add-row "$row"); done
     ;;
   *) usage ;;
 esac
