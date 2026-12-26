@@ -24,6 +24,7 @@ Current state only, at most 60 lines. History is in the [devlog](docs/agents/dev
      (the owner, 2026-12-26, in `winbcachefs`'s decisions.md; closes G22);
    - data past a file's end that no logged operation explains is damage, exit 6; reserved or unwritten space there is sound;
    - a missing disk is exit 6 in every command, with the words that files may be missing or older; no file is called damaged for it (changes G24).
+   None of these rules is built. What a worker found by reading: `/var/tmp/macbcachefs/tmp/second-look/notes-rules.md`.
 1. After the next push of code: look whether macOS 15 on Apple Silicon got a computer; at 7cd27b4 it did not, the other three passed.
 2. Later, once `winbcachefs` has merged its `torn-write`: its check of each bit of a damaged journal header (G28), with its origin named.
 3. `bcm mount` on macOS 26 with Apple Silicon (G34): push `mount/nfs` again when there is a reason; GitHub had none free on 2026-12-26, twice.
