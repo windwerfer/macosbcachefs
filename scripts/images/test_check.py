@@ -575,6 +575,13 @@ class Test(unittest.TestCase):
                 self.lie(dict(lie, command="rescue"))
                 self.assert_fails(failure, self.check_quickly("--row", row, "--export"))
 
+    def test_files_with_equal_data_are_each_their_own(self):
+        """As links with one target are: which of them lie in a damaged node changes with every bundle."""
+        same = [b"kinds/link", b"text/gone", b"text/right"]
+        for own, want in ((b"text/right", b"text/right"), (b"text/other", b"kinds/link"), (None, b"kinds/link")):
+            self.assertEqual(check.whose(same, own), want)
+        self.assertIsNone(check.whose([], b"text/right"))
+
     def test_names_of_what_cannot_be_verified(self):
         """As saved_name() in crates/bcm/src/lost.rs gives them."""
         for name, want in (("a/photo.jpg", "a/photo.unverified.jpg"), (".bashrc", ".bashrc.unverified"),

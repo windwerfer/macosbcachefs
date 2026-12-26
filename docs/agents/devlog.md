@@ -89,3 +89,8 @@ One short entry per finished piece of work, append-only, oldest first.
   [G54 and G55](../gaps.md). At 4676a8d all 239 tests passed on Linux, and both Mac targets compiled (cloud job 23).
 - 2026-12-26, goal 2: `hostile-images` with the journal's evidence merged into `main` after a run on both kinds of Mac and 1536 randomly damaged copies
   without a failure ([works](../works.md)).
+- 2026-12-26, goal 2: the four rare cases of a lost journal end ([G54](../gaps.md)) fixed in `journal.rs`, each with a unit test
+  ([choices](choices.md)). Only rustfmt ran on it; it is not compiled yet.
+- 2026-12-26, goal 2: the look at the journal's buckets ends where only older ones follow ([G55](../gaps.md), [choices](choices.md)); a
+  journal with much space never written or discarded is still read bucket by bucket. Only rustfmt ran on it; it is not compiled yet.
+- 2026-12-26, goal 2: a clock set back during the last use no longer hides a lost flush, from a review of these two ([choices](choices.md)). `check.py` no longer calls a rescued link wrong because another one has the same target: that depended on which inodes a new bundle put into the damaged node.
