@@ -47,6 +47,8 @@ struct Node {
     /// The part of the index that is damaged, if one is.
     unverified: Option<&'static str>,
     cut_off: bool,
+    /// The size to which it was being cut.
+    cut_to: Option<u64>,
     unchecked: bool,
     /// Where its extents are cannot be read here.
     blind: Range<usize>,
@@ -248,6 +250,13 @@ impl TestTree {
         self
     }
 
+    /// The file @path was being cut to @size, and still has its old one.
+    pub fn being_cut(mut self, path: &str, size: u64) -> Self {
+        let file = self.find(path);
+        self.nodes.get_mut(&file).unwrap().cut_to = Some(size);
+        self
+    }
+
     /// Which changes of a length were cut off cannot all be read.
     pub fn cut_offs_unread(mut self) -> Self {
         self.cut_offs_unread = true;
@@ -387,6 +396,22 @@ impl TestTree {
         self
     }
 
+    /// The changes of a length that were cut off, as far as @file is one.
+    fn cut_offs(&self, file: SubvolInum) -> CutOff {
+        let mut files = CutOff::default();
+        let node = &self.nodes[&file.inum];
+        if node.cut_off {
+            files.add(file.subvol, file.inum);
+        }
+        if let Some(size) = node.cut_to {
+            files.add_cut(file.subvol, file.inum, size);
+        }
+        if self.cut_offs_unread {
+            files.incomplete();
+        }
+        files
+    }
+
     fn node(&self, inum: SubvolInum) -> Result<&Node> {
         self.nodes
             .get(&inum.inum)
@@ -405,11 +430,12 @@ impl Tree for TestTree {
     fn inode(&self, inum: SubvolInum) -> Result<InodeUnpacked> {
         self.inodes_read.set(self.inodes_read.get() + 1);
         let node = self.node(inum)?;
-        Ok(InodeUnpacked {
+        let bi = InodeUnpacked {
             bi_mode: umode_t(node.mode),
             bi_size: node.size,
             ..InodeUnpacked::default()
-        })
+        };
+        Ok(self.cut_offs(inum).finished(inum, bi))
     }
 
     fn lookup(
@@ -538,14 +564,7 @@ impl Tree for TestTree {
     }
 
     fn cut_off(&self, file: SubvolInum) -> Evidence {
-        let mut files = CutOff::default();
-        if self.nodes[&file.inum].cut_off {
-            files.add(file.subvol, file.inum);
-        }
-        if self.cut_offs_unread {
-            files.incomplete();
-        }
-        files.evidence(file)
+        self.cut_offs(file).evidence(file)
     }
 
     fn doubtful_names(&self, dir: SubvolInum) -> bool {

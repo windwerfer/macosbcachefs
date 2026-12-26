@@ -48,7 +48,8 @@ REFUSED = ["names/to-file", "names/to-folder", "names/to-subvolume", "kinds/file
            "kinds/folder-as-file", "kinds/link-as-file", "links/a/lost", "text/gone", "text/longer"]
 REFUSED_CATS = ["names/to-file", "names/to-folder/inside.txt", "names/to-subvolume/empty", "kinds/file-as-folder",
                 "kinds/file-as-link", "kinds/folder-as-file/inside.txt", "links/a/lost"]
-CUT = ["cut/truncated.bin", "cut/inserted.bin", "cut/collapsed.bin"]
+CUT = ["cut/inserted.bin", "cut/collapsed.bin"]
+TRUNCATED, TRUNCATED_TO = "cut/truncated.bin", 5000
 # the name of what is saved, and whose data it has
 SAVED = [("names/to-file.incomplete", "names/good.txt"), ("kinds/file-as-folder.incomplete", "kinds/file-as-folder"),
          ("kinds/file-as-link.incomplete", "kinds/file-as-link"), ("links/a/lost.incomplete", "links/a/lost"),
@@ -141,10 +142,17 @@ LIES = [
      "cat: names/to-file: exit 0, other content"),
     ("cat of a wrong entry, another code", "wrong-entries", {"command": "cat", "args": "names/to-file$", "code": 5},
      "cat: names/to-file: exit 5, no output"),
-    ("cat of a file that was cut off: success", "cut-off", {"command": "cat", "args": "truncated", "code": 0},
-     "in expected.tsv: cut/truncated.bin: exit 6, right content"),
-    ("cat of a file that was cut off: content", "cut-off", {"command": "cat", "args": "truncated", "out": [r"\Z", "x"]},
-     "cut/truncated.bin: exit 6, other content"),
+    ("cat of a file that was cut off: success", "cut-off", {"command": "cat", "args": "inserted", "code": 0},
+     "in expected.tsv: cut/inserted.bin: exit 6, right content"),
+    ("cat of a file that was cut off: content", "cut-off", {"command": "cat", "args": "inserted", "out": [r"\Z", "x"]},
+     "cut/inserted.bin: exit 6, other content"),
+    ("cat of a truncated file: code", "cut-off", {"command": "cat", "args": "truncated", "code": 6},
+     "wrong answer: cut-off: cat: cut/truncated.bin: exit 6, other content"),
+    ("cat of a truncated file: content", "cut-off", {"command": "cat", "args": "truncated", "out": [r"\Z", "x"]},
+     "wrong answer: cut-off: cat: cut/truncated.bin: exit 0, other content"),
+    ("list of a truncated file: its old size", "cut-off-clean",
+     {"command": "list", "out": [r"5000(?= \S+ cut/truncated.bin$)", "40027"]},
+     "in expected.tsv: cut/truncated.bin: size image 40027, bcm 5000"),
     ("cat of a good file beside: code", "cut-off", {"command": "cat", "args": "many/", "code": 6}, ": exit 6, right content"),
     ("cat of a good file beside: content", "damaged-inodes", {"command": "cat", "args": "many/d0[^67]", "out": [r"\Z", "x"]},
      ": exit 0, other content"),
@@ -217,8 +225,10 @@ EXPORT_LIES = [
     ("planned damage: another verdict", "wrong-entries",
      {"unsaid": "not read: /links/a/lost: ", "more": "bcm: not verified: /links/a/lost: x\n"},
      "wrong answer: wrong-entries: export: not verified: links/a/lost"),
-    ("planned damage: the number of files", "cut-off", {"unsaid": "3 damaged files"},
-     "export: damaged files skipped: 0 in the last words, not 3"),
+    ("planned damage: the number of files", "cut-off", {"unsaid": "2 damaged files"},
+     "export: damaged files skipped: 0 in the last words, not 2"),
+    ("planned damage: a truncated file is not cut", "cut-off", {"tree": [["append", "cut/truncated.bin", "x"]]},
+     "wrong answer: cut-off: export: cut/truncated.bin: size image 40027, bcm 5001"),
     ("a healthy image: a file is named", "trust", {"more": "bcm: not read: /names/good.txt: x\n"},
      "wrong answer: trust: export: not read: names/good.txt"),
     ("a special file is not named", "trust", {"unsaid": "/nodes/char: "}, "does not name as not supported: nodes/char"),
@@ -251,8 +261,8 @@ RESCUE_LIES = [
      "rescue: does not name as folder not verified: many/d08"),
     ("one is not in the list", "cut-off", {"unlisted": "/cut/inserted.bin: "},
      "rescue: not read: cut/inserted.bin: not in the list"),
-    ("the number of what is saved", "cut-off", {"unsaid": "3 damaged files"},
-     "rescue: damaged files saved: 0 in the last words, not 3"),
+    ("the number of what is saved", "cut-off", {"unsaid": "2 damaged files"},
+     "rescue: damaged files saved: 0 in the last words, not 2"),
     ("the number of what is left out", "trust", {"unsaid": "good files left out"},
      "rescue: good files left out: 0 in the last words"),
     ("a write to the image", "trust", {"write": 1}, "image changed: trust: export: trust.img"),
@@ -458,8 +468,8 @@ class Test(unittest.TestCase):
                                                          " -> " + e["target"] if e["kind"] == "l" else "") for e in entries),
         }, **planned)))
 
-    @staticmethod
-    def planned(name, entries):
+    @classmethod
+    def planned(cls, name, entries):
         """The answers for a row made from trust, whose listing would have these @entries without the damage."""
         by = {e["path"]: e for e in entries}
 
@@ -504,11 +514,18 @@ class Test(unittest.TestCase):
                     "saved": inodes + folders + lines(files, "not verified", part=part) +
                     last(unsure_parts=len(files), folders=3, left_out=good(left)),
                     "cats": {p: [6, by[p]["sha256"]] for p in files}}
+        blobs = os.path.join(cls.state, "blobs")
+        with open(os.path.join(blobs, by[TRUNCATED]["sha256"]), "rb") as f:
+            data = f.read(TRUNCATED_TO)
+        sha = check.hashlib.sha256(data).hexdigest()
+        with open(os.path.join(blobs, sha), "wb") as f:
+            f.write(data)
+        by[TRUNCATED].update(size=TRUNCATED_TO, sha256=sha)
         left = [e for e in entries if e["path"] not in CUT]
         part = {p: p + ".incomplete" for p in CUT}
         return {"entries": left, "says": lines(CUT, "not read"), "rescue": saved([(n, p) for p, n in part.items()]),
-                "says_export": last(skipped=3),
-                "saved": lines(CUT, "not read", part=part) + last(parts=3, left_out=good(left)),
+                "says_export": last(skipped=2),
+                "saved": lines(CUT, "not read", part=part) + last(parts=2, left_out=good(left)),
                 "cats": {p: [6, by[p]["sha256"]] for p in CUT}}
 
     def setUp(self):

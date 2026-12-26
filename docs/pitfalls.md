@@ -11,6 +11,11 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
   flush, but on an encrypted disk that field is encrypted, so there it is never 0. A newer entry that is whole proves nothing
   about the flush before it: writes land in any order. A missing number is most often an entry that was never flushed, so it
   gives the note alone.
+- **A disk pulled out during a truncate is sound, and does not look so.** `fs/` stores the operation in `logged_ops`, then sets the new size,
+  then removes the extents past it, each in commits of its own; the next mount finishes it. Until then a reader sees the old size, or the
+  new one with data past the end, and `i_size_dirty` is not set. `bcm` takes the size from the operation (`finished()` in `trust.rs`).
+  Bytes past the end in the last block never show, as reads end at the size. An insert or a collapse moves data one extent at a time:
+  until it is finished the file is neither the old nor the new one, exit code 6.
 - **`fs/` does not see all of a journal.** An entry whose header is damaged is not kept, nor is what comes after it in its
   bucket. In a journal of more than 32 buckets it looks for the newest one by halves, and a bucket without a header sends it the
   wrong way: whole newer buckets are not read, and nothing is said. So `journal.rs`

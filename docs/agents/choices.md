@@ -2,6 +2,9 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-26: `bcm` shows a file whose truncate was cut off with the size that the truncate was to give it, as the next mount would, exit code 0 and
+  no note of its own: a disk that was only unplugged is not damaged. Not taken: the old size with a note, as the last block that stays may already
+  be written with zeroes past the new end, so the old file need not be whole.
 - 2026-12-26: The look at the journal's buckets starts behind the newest entry that the open found whole and ends after 32 in a row
   that begin with an older one, no longer after all. Buckets are filled in ring order, so a single older one proves that nothing newer is behind
   it; 32, as many as `fs/` reads without a search, allow for damaged numbers and lost writes. Without such an entry on a disk, all are

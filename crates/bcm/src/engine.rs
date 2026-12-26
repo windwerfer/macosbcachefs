@@ -421,8 +421,12 @@ impl Image {
         })
     }
 
-    /// The files with an operation that recovery would finish, which this reader
-    /// does not do. One that only has to be forgotten is none.
+    fn cut_offs(&self) -> &CutOff {
+        self.cut_off.get_or_init(|| self.read_cut_off())
+    }
+
+    /// The files with an operation that recovery would finish, which this reader does
+    /// only for a truncate. One that only has to be forgotten is none.
     fn read_cut_off(&self) -> CutOff {
         let mut files = CutOff::default();
         let trans = bcachefs_kernel::btree_trans!(self.fs());
@@ -430,20 +434,20 @@ impl Image {
         let (start, flags) = (pos(ops, 0), BtreeIterFlags::empty());
         let mut iter = BtreeIter::new(&trans, Btree::logged_ops, start, flags);
         let read = iter.for_each_max(&trans, pos(ops, u64::MAX), |_, _, k| {
-            let file = if let Some(op) = k.arm::<LoggedOpTruncate>() {
-                Some((op.v().subvol.get(), op.v().inum.get()))
+            let room = if let Some(op) = k.arm::<LoggedOpTruncate>() {
+                let op = op.v();
+                files.add_cut(op.subvol.get(), op.inum.get(), op.new_i_size.get())
             } else if let Some(op) = k.arm::<LoggedOpFinsert>() {
-                let done = op.v().state.get() == LoggedOpFinsertState::LOGGED_OP_FINSERT_finish;
-                (!done).then(|| (op.v().subvol.get(), op.v().inum.get()))
+                let op = op.v();
+                let done = op.state.get() == LoggedOpFinsertState::LOGGED_OP_FINSERT_finish;
+                done || files.add(op.subvol.get(), op.inum.get())
             } else {
-                None
+                true
             };
-            Ok(
-                match file.is_none_or(|(subvol, inum)| files.add(subvol, inum)) {
-                    true => ControlFlow::Continue(()),
-                    false => ControlFlow::Break(()),
-                },
-            )
+            Ok(match room {
+                true => ControlFlow::Continue(()),
+                false => ControlFlow::Break(()),
+            })
         });
         // a filesystem that was shut down cleanly has none
         if self.noted(read).is_err() && !self.fs().flags.get(FsFlag::clean_recovery) {
@@ -579,15 +583,18 @@ fn no_checksum(fs: &Fs, k: BkeySC<'_>) -> bool {
 
 impl Tree for Image {
     fn inode(&self, inum: SubvolInum) -> Result<InodeUnpacked> {
-        let trans = bcachefs_kernel::btree_trans!(self.fs());
-        let found = trans.lockrestart_do(|t| newest_inode(t, inum).map(|(bi, _)| bi));
-        self.noted(found).map_err(|e| {
+        let found = {
+            let trans = bcachefs_kernel::btree_trans!(self.fs());
+            trans.lockrestart_do(|t| newest_inode(t, inum).map(|(bi, _)| bi))
+        };
+        let bi = self.noted(found).map_err(|e| {
             engine_error(
                 Class::Read,
                 &format!("inode {}:{}", inum.subvol, inum.inum),
                 &e,
             )
-        })
+        })?;
+        Ok(self.cut_offs().finished(inum, bi))
     }
 
     /// @name in directory @dir, if it is there.
@@ -747,9 +754,7 @@ impl Tree for Image {
     }
 
     fn cut_off(&self, file: SubvolInum) -> Evidence {
-        self.cut_off
-            .get_or_init(|| self.read_cut_off())
-            .evidence(file)
+        self.cut_offs().evidence(file)
     }
 
     fn doubtful_names(&self, dir: SubvolInum) -> bool {

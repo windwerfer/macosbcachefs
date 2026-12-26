@@ -54,7 +54,7 @@ are that image with one kind of damage:
 | Row | What is damaged |
 |---|---|
 | `wrong-entries` | entries that lead to another file, folder or subvolume; entries of another type than their inode; a lost name of a hard link; a symlink without its data, and one shorter than its inode says |
-| `cut-off`, `cut-off-clean` | files of which a truncate, an insert or a collapse was begun; without and with a clean shutdown. A fourth file, whose insert was finished, is right |
+| `cut-off`, `cut-off-clean` | files of which a truncate, an insert or a collapse was begun; without and with a clean shutdown. The first is given with its new, shorter size and is right ([choice](agents/choices.md)); the other two are refused. A fourth file, whose insert was finished, is right |
 | `damaged-inodes` | one bit in a btree node of the inodes: the mode of one folder. Everything with its inode in that node cannot be verified; `list` has to name it, the first 100, and nothing else |
 
 There **every** difference from `trust` is a line of `scripts/images/expected.tsv`, by hand from the generator's ops: what

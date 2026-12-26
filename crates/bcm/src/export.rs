@@ -1166,6 +1166,21 @@ mod tests {
         assert_eq!(to.holds(), ["bcm-skipped.txt", "f.incomplete", "g"]);
     }
 
+    #[test]
+    fn a_file_that_was_being_cut_is_exported_as_the_shorter_one() {
+        let large = data(3 * PIECE);
+        for size in [0, 5, PIECE, PIECE + 1] {
+            let img = TestTree::new()
+                .file("f", &large)
+                .being_cut("f", size as u64);
+            let to = Scratch::new("being-cut");
+            let (code, said) = exported(&img, &to);
+            assert_eq!(code, 0, "{said}");
+            assert_eq!(to.holds(), ["f"]);
+            assert!(to.read("f") == large[..size], "{size}");
+        }
+    }
+
     /// @len bytes, none of them zero.
     fn data(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8 + 1).collect()

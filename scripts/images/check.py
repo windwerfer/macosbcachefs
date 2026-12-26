@@ -754,7 +754,7 @@ class Row:
             right = a.sha256 == files.get(path)
             codes = (READ,) if path in self.in_node else (OK, READ) if self.name == IN_NODE else (OK,)
             if not right or a.code not in codes:
-                what = "right content" if right else "other content" if a.size else "no output"
+                what = "right content" if right else "other content " + a.sha256[:16] if a.size else "no output"
                 self.differs("cat", "%s: exit %d, %s" % (esc(path), a.code, what), ": " + tail(a.err))
 
     def cat_one(self, path, want):

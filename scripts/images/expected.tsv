@@ -12,8 +12,9 @@
 # If a volume gave names back decomposed, that row would fail.
 # The rows wrong-entries, cut-off, cut-off-clean and damaged-inodes are the row trust with the damage that their ops in
 # bcachefs-test-images name, and their lines follow from those ops: "not read" and "not verified" are what bcm must name,
-# a line of cat is a path that must be refused, a line of rescue is a file that `export --rescue` saves, and the file of trust with
-# its data. What has its inode in the damaged node of damaged-inodes depends on the build: check.py has it from damaged.tsv.
+# a line of cat with exit 5 or 6 is a path that must be refused, a line of rescue is a file that `export --rescue` saves, and the file of trust with
+# its data. "other content" comes with the beginning of its SHA-256. The file whose truncate was cut off is right, but shorter.
+# What has its inode in the damaged node of damaged-inodes depends on the build: check.py has it from damaged.tsv.
 # WHEN	ROW	COMMAND	DIFFERENCE	REASON
 macos	*	volume	a name that is not UTF-8: refused with EILSEQ	APFS holds names as UTF-8
 macos	*	volume	README and Readme: one name	APFS ignores case, unless formatted otherwise
@@ -78,11 +79,9 @@ any	wrong-entries	rescue	kinds/file-as-folder.incomplete: the data of kinds/file
 any	wrong-entries	rescue	kinds/file-as-link.incomplete: the data of kinds/file-as-link	all of it can be read
 any	wrong-entries	rescue	kinds/folder-as-file/inside.unverified.txt: the data of kinds/folder-as-file/inside.txt	all of it can be read
 any	wrong-entries	rescue	links/a/lost.incomplete: the data of links/a/lost	all of it can be read
-any	cut-off,cut-off-clean	list,export,rescue	not read: cut/truncated.bin	a truncate of it was begun
-any	cut-off,cut-off-clean	list	only in image: cut/truncated.bin	it is refused
-any	cut-off,cut-off-clean	cat	cut/truncated.bin: exit 6, right content	a truncate of it was begun, but nothing was moved yet
-any	cut-off,cut-off-clean	export	missing cut/truncated.bin	it is damaged
-any	cut-off,cut-off-clean	rescue	cut/truncated.bin.incomplete: the data of cut/truncated.bin	all of it can be read
+any	cut-off,cut-off-clean	list,export	cut/truncated.bin: size image 40027, bcm 5000	a truncate to 5000 bytes was begun: given as the next mount leaves it
+any	cut-off,cut-off-clean	export	cut/truncated.bin: sha256 image 3f1f79378423e2570feb400017aaa8e60c332e2b5a133a8802be9f9f6d9caf48, bcm 06233bb7adce962ab4ed88261965f417eef2919c00bad20634f0462c4ef30c6b	its first 5000 bytes
+any	cut-off,cut-off-clean	cat	cut/truncated.bin: exit 0, other content 06233bb7adce962a	its first 5000 bytes
 any	cut-off,cut-off-clean	list,export,rescue	not read: cut/inserted.bin	an insert of it was begun
 any	cut-off,cut-off-clean	list	only in image: cut/inserted.bin	it is refused
 any	cut-off,cut-off-clean	cat	cut/inserted.bin: exit 6, right content	an insert of it was begun, but nothing was moved yet

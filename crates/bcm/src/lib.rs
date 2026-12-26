@@ -440,6 +440,18 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_was_being_cut_is_listed_and_read_as_the_shorter_one() {
+        let img = TestTree::new().file("f", b"12345").being_cut("f", 2);
+        let mut out = Vec::new();
+        let (code, said) = ended(|report| list(&img, &[], true, &mut out, report));
+        assert_eq!((code, &*said), (0, ""));
+        assert_eq!(out, b"f 0644 2 1.000000000 f\n");
+        out.clear();
+        assert_eq!(cat_to(&img, &[b"f".to_vec()], 2, &mut out), Ok(()));
+        assert_eq!(out, b"12");
+    }
+
+    #[test]
     fn a_file_that_nobody_can_verify_is_given_with_an_error() {
         let index = "the index that leads to it is damaged, or not all of it could be read";
         let img = TestTree::new().file("f", b"12").dir("d");
