@@ -1,6 +1,7 @@
 name: Mount trial
 
-# `bcm mount` with macOS's own NFS client: by hand, or by a branch mount/NAME. One Mac, as there are few.
+# `bcm mount` with macOS's own NFS client: by hand, or by a branch mount/NAME. Two Macs, as they are few:
+# the oldest system we have, on Intel, and the newest, on Apple Silicon.
 on:
   push:
     branches: ['mount/**']
@@ -41,9 +42,13 @@ jobs:
           overwrite: true # of an earlier attempt of this run
 
   mount:
-    name: Mount the images on a Mac
+    name: Mount the images on ${{ matrix.mac }}
     needs: images
-    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-15-intel, macos-26]
+    runs-on: ${{ matrix.mac }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
