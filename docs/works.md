@@ -8,6 +8,15 @@ GitHub's computers, `ci.yml` run 51867034177 at 012cf90, **macOS 15.8.3 and 26.7
 all four: `scripts/test-macos.sh` passed, and `scripts/images/check.sh` on the full bundle: 38 rows, 676 runs of `bcm`, no failure.
 `quality.yml` run 51867034167 passed too.
 
+## The journal's rare cases, on Linux (2026-12-26)
+
+The cloud computer, Linux x86_64, at cb224ef (cloud job 26): `scripts/test-reader.sh` (246 tests, compiled for both Macs) and `scripts/check-all.sh`
+passed; the full bundle with `--export`: 38 rows, 676 runs, no failure; `check.sh --hostile --wide --seeds 2`, release build: 1536 damaged copies,
+no failure, the same counts as at 4676a8d below.
+
+**No gain measured** by the search that ends early ([G55](gaps.md)): 0.378 s against 0.368 s, median of five, on a new image with 4096 buckets, most of
+them never written, where every bucket is still looked at. A full journal and a hard disk are not measured, and none of this ran on a Mac.
+
 ## Random damage and the journal, on Linux (2026-12-26)
 
 The cloud computer, Linux x86_64, `bcm` at 4676a8d, debug build unless said otherwise (cloud job 23):
