@@ -227,6 +227,7 @@ mod tests {
         assert!(!s.is_unreached());
         s = Subvol {
             id: 4,
+            state: SubvolState::Live,
             ro: true,
             snapshot: true,
             creation_parent: 1,
