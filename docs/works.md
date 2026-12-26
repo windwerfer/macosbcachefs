@@ -41,9 +41,9 @@ GitHub's computer, `mount-trial.yml` run 51889665872 at f6f8590, with all of `ma
 failed check. The check that was wrong in the fourth run is right now; all that the runs below proved holds.
 
 **Slower than before,** each taken once: `bcm export` of 5000 small files 15.3 s (2.9 and 4.4 s in the third and fourth run), `bcm list -R` 1.3 s (0.6 and
-0.2 s). Whether that is `bcm` or the computer is not known ([G56](gaps.md)).
+0.2 s). That was the computer: in a sixth run, 51900378900 at 8f01803, exit 0 too, they took 5.2 s and 0.3 s ([G56](gaps.md)).
 
-**Not proved:** macOS 26 on Apple Silicon: the job was planned, and GitHub had no such computer free.
+**Not proved:** macOS 26 on Apple Silicon: the job was planned in both runs, and GitHub had no such computer free.
 
 ## `bcm mount` on a Mac, the fourth run (2026-12-25)
 
