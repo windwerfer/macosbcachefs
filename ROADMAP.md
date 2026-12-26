@@ -18,10 +18,11 @@ Goals as checkable gates, in order. A goal is met when its gate ran and passed a
 
 ## 2. Command-line reader on image files
 - [x] Show the superblock, list, read one file, export a tree.
-- [ ] On a Mac: every image of the `bcachefs-test-images` profile we use (chosen at the start of this goal) gives the same result as on
-  Linux, and the image is unchanged afterwards.
-- [ ] Damaged and future-version images give an error: no panic, no hang.
-- [ ] The same on Apple Silicon, in GitHub's hosted CI, once the repository is public.
+- [x] On a Mac: every image of the `bcachefs-test-images` profile we use (chosen at the start of this goal) gives the same result as on
+  Linux, and the image is unchanged afterwards ([works](docs/works.md): four Macs, 38 rows, 2026-12-26).
+- [x] Damaged and future-version images give an error: no panic, no hang ([works](docs/works.md): the rows on four Macs, 1536 randomly
+  damaged copies on Linux; random damage has not run on a Mac).
+- [x] The same on Apple Silicon, in GitHub's hosted CI, once the repository is public.
 - [x] A separate code-quality and safety review of goals 1 and 2; its findings are settled.
 
 ## 3. How to mount: a comparison
