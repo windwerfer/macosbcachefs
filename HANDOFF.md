@@ -15,8 +15,8 @@ Current state only, at most 60 lines. History is in the [devlog](docs/agents/dev
 - `rcu-both` is a counter-test, not for `main`.
 
 ## Exact next step
-0. Branch `second-look` (80187a1, worktree `/var/tmp/macbcachefs/journal/wt`), after `winbcachefs`'s review of its reader (`/var/tmp/join/review2.md`): a truncate that was
-   cut off is no damage, a wrong count is judged when all files are read, a subvolume without a folder is named. Cloud job 28 compiles and tests it. Then apply
+0. Branch `second-look` (its newest commit, worktree `/var/tmp/macbcachefs/journal/wt`), after `winbcachefs`'s review of its reader (`/var/tmp/join/review2.md`): a truncate that was
+   cut off is no damage, a wrong count is judged when all files are read, a subvolume without a folder is named. Cloud job 28 at 80187a1: all green but one test, corrected since and not run again. Then apply
    the drafts `e7.py` (a symlink whose size was cut), then `e3.py` (last words with an old disk, G24), both in `/var/tmp/macbcachefs/tmp/second-look`, not tried;
    a review, the cloud's wide run, `main`.
    In the same branch, so that all systems say the same (rules R1 and R8 of `../bcachefs-shared/reader-behaviour.md`; agreed with `winbcachefs`):
