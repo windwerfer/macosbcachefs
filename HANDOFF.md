@@ -15,7 +15,7 @@ Current state only, at most 60 lines. History is in the [devlog](docs/agents/dev
 - `rcu-both` is a counter-test, not for `main`.
 
 ## Exact next step
-1. Read `main`'s run 51892433368 on GitHub (the merge of `bcm mount`), and add it to works.md.
+1. After the next push of code: look whether macOS 15 on Apple Silicon got a computer; at 7cd27b4 it did not, the other three passed.
 2. Later, once `winbcachefs` has merged its `torn-write`: its check of each bit of a damaged journal header (G28), with its origin named.
 3. `bcm mount` on macOS 26 with Apple Silicon (G34): push `mount/nfs` again when there is a reason; GitHub had none free on 2026-12-26.
 4. FSKit: step 1 of `docs/mount-fskit.md`, if the owner allows macFUSE there. Then the comparison for the owner.

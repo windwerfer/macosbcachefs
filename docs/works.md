@@ -29,6 +29,12 @@ The cloud computer, Linux x86_64, `bcm` at 4676a8d, debug build unless said othe
 - **A journal of 4096 buckets,** `bcm list -R`, release build, median of five: 0.387 s, before the look at every bucket (d255ea8) 0.242 s. The
   image file was sparse, most buckets holes: it says nothing about a hard disk ([G55](gaps.md)).
 
+## All test images with `bcm mount` in the reader (2026-12-26)
+
+GitHub's computers, `ci.yml` run 51892433368 at 7cd27b4, debug builds: `scripts/test-macos.sh` and the full bundle, 38 rows, 676 runs of `bcm`, no failure,
+on **macOS 26.7.3 Apple Silicon, macOS 26.7.3 Intel and macOS 15.8.3 Intel**. The job for macOS 15 on Apple Silicon never started: GitHub had no such
+computer free. So the run is red; at 012cf90 that system passed (below). `quality.yml` run 51892433295 passed.
+
 ## `bcm mount` on a Mac, the fifth run (2026-12-26)
 
 GitHub's computer, `mount-trial.yml` run 51889665872 at f6f8590, with all of `main` in it, **macOS 15.8.3 on Intel**, `scripts/mount-trial.sh`: exit 0, no
