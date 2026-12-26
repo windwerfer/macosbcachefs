@@ -9,7 +9,7 @@ Engineering choices agents made on their own, dated, newest first, one or two li
   between two samples would be missed ([G55](../gaps.md)); reads in parallel, as `os/macos_user` ends each read before it returns,
   so they need threads of the engine, and `fs/` too has only one reader for each disk.
 - 2026-12-26: A whole flush left unread does not count if its time is before the disk's last mount, as for a disk marked clean. It
-  counts if it gives no time, or if the newest entry that was read is older than that mount too: then the last mount wrote
+  counts if it gives no time or has no right checksum, or if the newest entry that was replayed is older than that mount too: then the last mount wrote
   nothing, and what is there is from the use that counts.
 - 2026-12-26: The search for what the open missed begins at the bucket of the newest entry that the open found whole, not at the
   highest old number, which can be damaged. Behind the last bucket that begins with a newer number up to four are read whole as long as

@@ -125,11 +125,15 @@ impl Journal {
             .filter(|(i, _)| i.csum_good)
             .map(|(i, _)| i.datetime());
         let written = times.max().unwrap_or(0);
+        let last_read = last_read(keys.value().all_replays().map(|(i, j)| {
+            let time = if i.csum_good { i.datetime() } else { 0 };
+            (Entry::new(j, !i.ignored(), i.csum_good), time)
+        }));
         Journal {
             mounted,
             written,
             ..Journal::new(&entries, &skipped, |known| {
-                missed(fs, sbs, &copies, known, written)
+                missed(fs, sbs, &copies, known, last_read)
             })
         }
     }
@@ -263,6 +267,13 @@ fn of_one_mount(times: &[u64]) -> u64 {
     let first = times.iter().min().copied().unwrap_or(0);
     let last = times.iter().max().copied().unwrap_or(0);
     if last - first > APART { 0 } else { first }
+}
+
+/// When the newest of @entries that was replayed was written, of entries and their times: 0
+/// if it does not say. Not the latest time of all: a clock can be set back during a use.
+fn last_read(entries: impl Iterator<Item = (Entry, u64)>) -> u64 {
+    let read = entries.filter(|(e, _)| e.replayed);
+    read.max_by_key(|(e, _)| e.seq).map_or(0, |(_, time)| time)
 }
 
 /// Whether something was written to @fs after its superblocks @sbs were marked clean: the
@@ -459,7 +470,7 @@ const OLD: usize = 32;
 
 /// What the disks of @fs, with the superblocks @sbs, have that is newer than what is @known and
 /// not in @kept, the places of all entries the open kept, by number; the newest of these was
-/// @written then. `fs/` ends its look at a bucket where it does not know the header, and keeps
+/// @last_read then. `fs/` ends its look at a bucket where it does not know the header, and keeps
 /// nothing of what is there and behind it. In a journal of more than 32 buckets it looks for the
 /// newest one by halves, and one without a header sends it the wrong way: whole newer ones are
 /// then not read.
@@ -468,7 +479,7 @@ fn missed(
     sbs: &[&Sb],
     kept: &[(u64, &JournalPtr)],
     known: &Known,
-    written: u64,
+    last_read: u64,
 ) -> Missed {
     let (given, devices) = devices_given(fs);
     let mut missed = Missed {
@@ -498,7 +509,7 @@ fn missed(
             bytes: ca.bucket_bytes() as usize,
             head: head.map(|(seq, p)| (p.bucket as usize, *seq)),
             // if the last mount wrote nothing, what is there is from the use before it
-            since: if written < mounted { 0 } else { mounted },
+            since: if last_read < mounted { 0 } else { mounted },
             read: |b: usize, bytes| read(&ca, *ring.get(b)?, bytes),
         };
         missed.search(ring, &places, known, &jsets);
@@ -638,7 +649,8 @@ impl Missed {
             if sum.whole() {
                 at = end.unwrap_or(at).max(at);
                 let time = entry.and_then(|j| jsets.time(j));
-                if newer && time.is_some_and(|time| time != 0 && time < since) {
+                let earlier = time.is_some_and(|time| time != 0 && time < since);
+                if newer && earlier && sum == Sum::Right {
                     continue;
                 }
             }
@@ -1100,6 +1112,18 @@ mod tests {
     }
 
     #[test]
+    fn the_time_of_the_newest_entry_read_is_not_that_of_the_latest_clock() {
+        // the clock was set back between 14 and 15
+        let entries = [
+            (replayed(14, GOOD), 5000),
+            (replayed(15, GOOD), 1400),
+            (left_out(16, GOOD, true), 9000),
+        ];
+        assert_eq!(last_read(entries.into_iter()), 1400);
+        assert_eq!(last_read([].into_iter()), 0);
+    }
+
+    #[test]
     fn a_whole_flush_of_an_earlier_use_is_not_lost() {
         let at = |seq, time| jset(seq, CRC, true, 1, time);
         let blank = || io_buf(BLOCK, Flags::empty()).unwrap();
@@ -1109,6 +1133,11 @@ mod tests {
             ("both", vec![at(17, 499), at(18, 501)], (vec![18], true)),
             ("no time", vec![at(17, 0)], (vec![17], true)),
             ("cut off", vec![torn(at(17, 499))], (vec![17], false)),
+            (
+                "no checksum",
+                vec![jset(17, CsumType::none, true, 1, 499)],
+                (vec![17], true),
+            ),
         ] {
             // the last use ended inside an entry of the one before
             let mut blocks = vec![at(15, 600), blank()];
