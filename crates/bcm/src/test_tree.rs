@@ -64,7 +64,9 @@ struct Node {
 pub struct TestTree {
     nodes: HashMap<u64, Node>,
     next: u64,
-    damaged: bool,
+    damaged: Cell<bool>,
+    /// The file that shows it, once what there is against it is asked for.
+    damage_at: Option<u64>,
     disk_missing: bool,
     /// The entries that their inodes do not know, by directory and name.
     wrong: HashSet<(u64, Vec<u8>)>,
@@ -92,7 +94,8 @@ impl TestTree {
         TestTree {
             nodes: HashMap::from([(SubvolInum::ROOT.inum, root)]),
             next: SubvolInum::ROOT.inum + 1,
-            damaged: false,
+            damaged: Cell::new(false),
+            damage_at: None,
             disk_missing: false,
             wrong: HashSet::new(),
             misplaced: HashSet::new(),
@@ -310,8 +313,14 @@ impl TestTree {
     }
 
     /// `fs/` lost something of it.
-    pub fn damaged(mut self) -> Self {
-        self.damaged = true;
+    pub fn damaged(self) -> Self {
+        self.damaged.set(true);
+        self
+    }
+
+    /// `fs/` finds that it lost something when it reads where the data of @path is.
+    pub fn damage_at(mut self, path: &str) -> Self {
+        self.damage_at = Some(self.find(path));
         self
     }
 
@@ -494,7 +503,7 @@ impl Tree for TestTree {
     }
 
     fn damaged(&self) -> bool {
-        self.damaged
+        self.damaged.get()
     }
 
     fn disk_missing(&self) -> bool {
@@ -526,6 +535,9 @@ impl Tree for TestTree {
     }
 
     fn evidence(&self, file: Inode<'_>) -> Evidence {
+        if self.damage_at == Some(file.0.inum) {
+            self.damaged.set(true);
+        }
         let node = &self.nodes[&file.0.inum];
         let doubt = node.doubt.map(|missing| Doubt {
             why: "its extents are wrong".into(),
@@ -534,7 +546,7 @@ impl Tree for TestTree {
         Evidence {
             index: node.unverified.map(Into::into),
             unchecked: node.unchecked,
-            ..Evidence::of_the_extents(doubt, self.damaged)
+            ..Evidence::of_the_extents(doubt, self.damaged.get())
         }
         .and(self.cut_off(file.0))
     }

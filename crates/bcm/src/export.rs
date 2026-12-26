@@ -17,7 +17,7 @@ use bcm_core::error::{Class, Error, Result};
 use bcm_core::listing::{Kind, join};
 use bcm_core::names::{escape, shorten};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
@@ -107,23 +107,14 @@ pub fn export(
         ours: HashMap::new(),
         made: Vec::new(),
         files: Good::default(),
+        waiting: VecDeque::new(),
+        may_wait: true,
+        stopped: None,
         room: max_output,
     };
-    let mut stopped = None;
-    let links = plan.entries().filter(|e| e.kind == Kind::Symlink);
-    let mut in_order = plan
-        .entries()
-        .filter(|e| e.kind != Kind::Symlink)
-        .chain(links);
-    let done = in_order.try_for_each(|e| {
-        let done = export.entry(e, report);
-        if done.is_err() {
-            stopped = Some(export.shown(e));
-        }
-        done
-    });
+    let done = export.all(report);
     export.finish_folders(report);
-    let files = export.files;
+    let (files, stopped) = (export.files, export.stopped.take());
     report.ended(files, how.rescue, stopped, |text| export.write_list(text));
     done
 }
@@ -217,6 +208,8 @@ enum Failed<'a> {
     /// It is good, and good files are not wanted; whether the target has it from an
     /// export before.
     LeftOut(bool),
+    /// Nothing yet: it is Export::waiting.
+    Waits,
     /// There is no room for it in the output limit: why.
     TooLarge(String),
     /// It is whole, but under the name of a part, this one.
@@ -260,11 +253,47 @@ struct Export<'a> {
     /// The directories it made, each after the one it is in.
     made: Vec<usize>,
     files: Good,
+    /// The files whose extents do not fit their inodes, while nothing else shows that the
+    /// image is damaged: the reads of the others can.
+    waiting: VecDeque<&'a Planned>,
+    /// Not all of the others are read.
+    may_wait: bool,
+    /// The entry that ended the export.
+    stopped: Option<String>,
     /// What may still be written, if only files that are not good are saved.
     room: u64,
 }
 
 impl<'a> Export<'a> {
+    /// Every entry, links last; an error ends the export.
+    fn all(&mut self, report: &mut Report<'_>) -> Result<()> {
+        let done = self.in_turn(report);
+        for e in std::mem::take(&mut self.waiting) {
+            let why = "it waited for all other files, and the export stopped before";
+            report.unwritten(&self.shown(e), why);
+        }
+        done
+    }
+
+    fn in_turn(&mut self, report: &mut Report<'_>) -> Result<()> {
+        let plan = self.plan;
+        let links = || plan.entries().filter(|e| e.kind == Kind::Symlink);
+        for e in plan.entries().filter(|e| e.kind != Kind::Symlink) {
+            self.entry(e, report)?;
+        }
+        if !self.waiting.is_empty() {
+            // where the links are in the index has not been read yet
+            for e in links() {
+                self.img.evidence((e.inum, &e.inode));
+            }
+        }
+        self.may_wait = false;
+        while let Some(e) = self.waiting.pop_front() {
+            self.entry(e, report)?;
+        }
+        links().try_for_each(|e| self.entry(e, report))
+    }
+
     /// @e exported, skipped, or noted in @report; an error ends the export.
     fn entry(&mut self, e: &'a Planned, report: &mut Report<'_>) -> Result<()> {
         if e.kind == Kind::Dir {
@@ -289,7 +318,11 @@ impl<'a> Export<'a> {
                 Ok(())
             }
         };
-        done.or_else(|why| self.failed(e, why, report))
+        let done = done.or_else(|why| self.failed(e, why, report));
+        if done.is_err() {
+            self.stopped = Some(self.shown(e));
+        }
+        done
     }
 
     /// What was @found of @e, which is copied, said if there is anything to say.
@@ -304,7 +337,7 @@ impl<'a> Export<'a> {
     fn failed(&mut self, e: &Planned, why: Failed<'_>, report: &mut Report<'_>) -> Result<()> {
         let path = self.shown(e);
         match why {
-            Failed::Above => {}
+            Failed::Above | Failed::Waits => {}
             Failed::Folder(dir, why) => return self.failed(dir, *why, report),
             Failed::LeftOut(there) => {
                 self.files.left_out += 1;
@@ -678,6 +711,10 @@ impl<'a> Export<'a> {
     /// that if bcm is killed, or if something is missing and what there is was asked
     /// for. Otherwise nothing is left of it. Gives what was found of a whole one.
     fn file(&mut self, e: &'a Planned, report: &mut Report<'_>) -> Done<'a, Evidence> {
+        if self.may_wait && self.img.evidence((e.inum, &e.inode)).noted.is_some() {
+            self.waiting.push_back(e);
+            return Err(Failed::Waits);
+        }
         if !self.how.good() {
             if !self.to_rescue(e) {
                 return Err(self.good_one(e));
@@ -1510,6 +1547,47 @@ mod tests {
         assert_eq!(lines[0], format!("not read: /d: {DOUBTFUL_NAMES}"));
         assert_eq!(lines[3], "Export finished with errors.");
         assert_eq!(to.holds(), ["bcm-skipped.txt", "d/", "e/", "e/f", "g"]);
+    }
+
+    #[test]
+    fn a_file_with_a_wrong_count_is_judged_by_what_all_the_others_show() {
+        let img = || {
+            TestTree::new()
+                .file("a", b"0")
+                .doubtful("a", 1)
+                .symlink("l", b"z")
+                .file("z", b"1")
+        };
+        let to = Scratch::new("count-alone");
+        let (code, said) = exported(&img(), &to);
+        assert_eq!(code, 0, "{said}");
+        assert!(said.contains("bcm: note: /a: its extents are wrong"));
+        assert_eq!(to.holds(), ["a", "l -> z", "z"]);
+
+        const ONLY_RESCUE: How = How {
+            all: false,
+            ..RESCUE
+        };
+        for shows in ["z", "l"] {
+            for (how, holds) in [
+                (WHOLE, &["bcm-skipped.txt", "l -> z", "z"][..]),
+                (RESCUE, &["a.incomplete", "bcm-skipped.txt", "l -> z", "z"]),
+                (ONLY_RESCUE, &["a.incomplete", "bcm-skipped.txt"]),
+            ] {
+                let (img, to) = (img().damage_at(shows), Scratch::new("count-first"));
+                let (code, said) = ended(|report| export(&img, &System, &[], &to.0, how, report));
+                assert_eq!(code, 6, "{said}");
+                assert!(!said.contains("note:"), "{said}");
+                assert_eq!(to.holds(), holds, "{shows}");
+            }
+        }
+
+        let to = Scratch::new("count-stopped");
+        let full = disk_with(0, io::ErrorKind::StorageFull);
+        let (code, said) = exported_by(&full, &img(), &to);
+        assert_eq!(code, 3, "{said}");
+        assert!(said.contains("bcm: not written: /a: it waited for all other files"));
+        assert!(said.contains("Export stopped at /z: "), "{said}");
     }
 
     #[test]

@@ -2,6 +2,10 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-26: `bcm export` leaves a file whose extents do not fit its inode for the end, when all others are read: whether that is a note
+  or damage depends on whether the image is known to be damaged, and only reading shows that. Before, the answer depended on the order of the
+  names. The price is one more walk over the extents of each file. Not taken: to look at all files before the first is copied, which on a
+  large disk reads the index twice.
 - 2026-12-26: `bcm` shows a file whose truncate was cut off with the size that the truncate was to give it, as the next mount would, exit code 0 and
   no note of its own: a disk that was only unplugged is not damaged. Not taken: the old size with a note, as the last block that stays may already
   be written with zeroes past the new end, so the old file need not be whole.
