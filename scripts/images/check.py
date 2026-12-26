@@ -6,6 +6,9 @@
                                                    bcm on them, record its answers in OUT
   check.py check-bundle BUNDLE BCM                 on any computer: every answer against the generator's manifests and
                                                    the recorded ones; runs no program but bcm
+  check.py unpack BUNDLE ROW DIR                   the image of ROW into DIR; its path on stdout
+  check.py mounted BUNDLE ROW DIR [--copy]         for mount-trial.sh: whether DIR, where ROW is mounted, or a copy of
+                                                   that, holds what `bcm list -R` on stdin and the manifest say
 
 Exit codes: 0 all right, 1 a failure (each is named), 2 usage. Standard library only, Python 3.9 or newer, no root.
 The manifests are read by the modules of bcachefs-test-images, which scripts/images/fetch.sh gets.
@@ -90,6 +93,10 @@ ACCEPTED = {"future-minor-ok": b"Version downgrade required"}
 # Damaged rows, and what cannot be read there: all else is given, that is named, and the exit code is READ
 DAMAGED = {"dangling-subvol": b"keep", "subvol-loop": b"vol/x/back", "drop-subvol": b"snaps",
            "damaged-dirent": b"mixed/ghost"}
+# A healthy entry that a mount lists and cannot give, and the error: macOS would cut the target (docs/pitfalls.md)
+NOT_MOUNTED = {"symlinks": (b"symlinks/long-target", "ENAMETOOLONG")}
+# What a mount shows of a damaged entry, whose opening fails (nfs.rs)
+STAND_IN = {"kind": "f", "perm": 0, "size": 1, "mtime": "0.000000000"}
 # Damaged rows of which every difference from the undamaged tree is a line of expected.tsv: the exit code is READ
 PLANNED = ("wrong-entries", "cut-off", "cut-off-clean", "damaged-inodes")
 IN_NODE = "damaged-inodes"  # there also: what has its inode in the damaged node (damaged.tsv) cannot be verified
@@ -421,6 +428,31 @@ def exported(directory):
 def plain(text):
     """@text of bcm's without its escapes."""
     return re.sub(rb"\\x([0-9a-f]{2})|\\\\", lambda m: bytes([int(m[1], 16)]) if m[1] else b"\\", text)
+
+
+def seen(directory):
+    """The tree at @directory as a manifest, without what gives an error, and those: path -> the error's name. Third,
+    of those that can be looked at but not read: path -> what is seen."""
+    top, entries, errors, unread = os.fsencode(directory), {}, {}, {}
+
+    def failed(path, e):
+        errors[os.path.relpath(path, top)] = errno.errorcode.get(e.errno, str(e.errno))
+
+    for at, folders, files in os.walk(top, onerror=lambda e: failed(e.filename, e)):
+        for path in (os.path.join(at, name) for name in folders + files):
+            entry = None
+            try:
+                st = os.lstat(path)
+                kind = manifest.kind_of(st.st_mode)
+                entry = {"kind": kind, "perm": st.st_mode & 0o7777, "size": st.st_size if kind in "fl" else 0,
+                         "mtime": "%d.%09d" % divmod(st.st_mtime_ns, 10**9)}
+                entries[os.path.relpath(path, top)] = dict(
+                    entry, sha256=file_sha(path) if kind == "f" else "-", target=os.readlink(path) if kind == "l" else None)
+            except OSError as e:
+                failed(path, e)
+                if entry:
+                    unread[os.path.relpath(path, top)] = entry
+    return entries, errors, unread
 
 
 def whose(same, own):
@@ -972,6 +1004,42 @@ def make_bundle(options):
     return check(options, os.path.abspath(options.bcachefs))
 
 
+def mounted(options):
+    """The tree at options.directory against the listing on stdin, with the content that the manifest says."""
+    truth = Bundle(options.bundle, True).truth(options.row)
+    want, (got, errors, unread) = copied(listed(sys.stdin.buffer.read())), seen(options.directory)
+    got, fields = copied(got), manifest.FIELDS
+    if options.copy:  # cp and ditto treat modes, times and special files in their own ways
+        fields = ("kind", "size", "sha256", "target")
+        want, got = [{p: e for p, e in m.items() if e["kind"] not in SPECIAL} for m in (want, got)]
+    unknown = 0
+    for path, entry in want.items():
+        entry["sha256"] = truth[path]["sha256"] if path in truth else "-"
+        if entry["kind"] == "f" and entry["sha256"] == "-":
+            unknown += 1
+            if path in got:
+                got[path]["sha256"] = "-"
+    wrong = []
+    due = {DAMAGED[options.row]: "EIO"} if options.row in DAMAGED else {}
+    for path in due:
+        if unread.get(path) != STAND_IN:
+            wrong.append("%s: not a stand-in: %s" % (esc(path), unread.get(path, "it cannot be looked at, or can be read")))
+    if options.row in NOT_MOUNTED and not options.copy:
+        path, error = NOT_MOUNTED[options.row]
+        due[path] = error
+        if want.pop(path, None) is None:
+            wrong.append("%s: bcm does not list it" % esc(path))
+    wrong += manifest.diff(want, got, fields, ("bcm", "folder"))
+    for path in sorted(set(errors) | set(due)):
+        if errors.get(path) != due.get(path):
+            wrong.append("%s: %s, not %s" % (esc(path), errors.get(path, "no error"), due.get(path, "readable")))
+    for line in wrong[:MAX_SHOWN]:
+        print("FAIL: %s: %s" % (options.row, line))
+    print("%s: %d entries, %d differences, %d with an error as expected, %d files whose content no manifest has" % (
+        options.row, len(got), len(wrong), len(due), unknown))
+    return 1 if wrong else 0
+
+
 def keep_out_of_tmp():
     """Temporary files go below our own folder (AGENTS.md rule 2.4), also without scripts/lib.sh."""
     if not os.environ.get("TMPDIR"):
@@ -997,9 +1065,19 @@ def main(argv):
     for command in (make, test):
         command.add_argument("--export", action="store_true", help="check export too")
         command.add_argument("--limit", type=int, default=120, help="seconds one run of bcm may take (default: 120)")
+    for name, what in (("unpack", "the image of one row"), ("mounted", "a mounted row against `bcm list -R` on stdin")):
+        command = commands.add_parser(name, help=what)
+        for argument in ("bundle", "row", "directory"):
+            command.add_argument(argument)
+    command.add_argument("--copy", action="store_true", help="a copy: only kinds, sizes, content and links")
     options = parser.parse_args(argv)
     keep_out_of_tmp()
     try:
+        if options.command == "unpack":
+            print(":".join(Bundle(options.bundle, True).unpack(options.row, options.directory)))
+            return 0
+        if options.command == "mounted":
+            return mounted(options)
         return make_bundle(options) if options.command == "bundle" else check(options)
     except (BadBundle, Crash, Hang) as e:
         print("FAIL: %s" % e)

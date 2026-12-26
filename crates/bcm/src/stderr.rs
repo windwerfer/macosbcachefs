@@ -3,6 +3,7 @@
 //! labels as the image has them, and a terminal obeys what such a name holds. So
 //! all of stderr goes through a pipe, and comes out as `printable` makes it.
 
+use crate::mount::signals;
 use bcm_core::names::printable;
 use rustix::stdio::dup2_stderr;
 use std::fs::File;
@@ -27,7 +28,11 @@ pub fn start() -> io::Result<()> {
     let shown = real.try_clone()?;
     let pump = thread::Builder::new()
         .name("stderr".into())
-        .spawn(move || pump(from, shown))?;
+        .spawn(move || {
+            // for `bcm mount`, which waits for them on another thread
+            let _ = signals().thread_block();
+            pump(from, shown);
+        })?;
     dup2_stderr(&to)?;
     *CLEANED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Cleaned { real, pump });
     let before = std::panic::take_hook();

@@ -21,6 +21,8 @@ Reads a bcachefs image file, read-only.
   bcm subvolumes <image>              every subvolume and snapshot: ID, flags,
                                       the subvolume it was made from, the one
                                       it lives in, and its path
+  bcm mount <image> [folder]          the image as a read-only folder of this Mac, until
+                                      Ctrl-C or until it is ejected
   bcm version
 
 limit: --max-output BYTES (default 64 GiB) or --no-limit: the most cat or export
@@ -62,6 +64,14 @@ A name that dir's disk does not take, or takes for the same as one before it (RE
 and Readme on most Macs), is left out, a directory with all in it. It is named, never
 changed, and the rest is exported: exit code 7.
 
+An experiment: mount shows the image at folder, an empty one of yours, through
+macOS's own NFS client. No other user gets in. A damaged file, or one that cannot be
+verified, gives an input/output error, and so does the end of a folder that
+may not be all; stderr names them by their numbers. A symlink to a path of more than
+1023 bytes, which macOS would cut, cannot be read: it is named too, exit code 7. Without
+folder it prints the command that mounts it, and ends once that is unmounted: unmount it
+before Ctrl-C.
+
 An encrypted filesystem's passphrase is asked for on the console, or read as one
 line from a pipe or file on stdin; --passphrase-file reads it from the first line of
 FILE.
@@ -73,9 +83,9 @@ are /-separated; write a byte as \\xHH and a backslash as \\\\.
 Exit codes: 0 ok, 2 usage, 3 host I/O, 4 image refused, 5 not found, 6 read error,
 or the image is damaged and files may be missing or wrong in what was read (stderr says
 so; also for a path that is not found, if the damage can be why), 7 export left out a
-name that the target does not take, 8 over the output limit: nothing written, or more
-files and folders than bcm holds in memory (some millions): export or list the directories
-one at a time.
+name that the target does not take, or mount a symlink, 8 over the output limit: nothing
+written, or more files and folders than bcm holds in memory (some millions): export or list
+the directories one at a time.
 If several apply: that of the error that ended the command early; else 3, a file that
 could not be written; else 6; else 7.";
 
@@ -117,6 +127,10 @@ pub enum Command {
     Subvolumes {
         source: Source,
     },
+    Mount {
+        source: Source,
+        folder: Option<PathBuf>,
+    },
     Version,
     Help,
 }
@@ -149,7 +163,10 @@ pub fn parse(args: &[OsString]) -> Result<Command> {
     };
     let cmd = cmd.to_str().unwrap_or("");
     let limited = matches!(cmd, "cat" | "export");
-    let reads_image = matches!(cmd, "show-super" | "list" | "cat" | "export" | "subvolumes");
+    let reads_image = matches!(
+        cmd,
+        "show-super" | "list" | "cat" | "export" | "subvolumes" | "mount"
+    );
     let (mut recursive, mut rescue, mut all) = (false, false, false);
     let (mut max_output, mut passphrase_file) = (DEFAULT_MAX_OUTPUT, None);
     let mut args = rest.iter();
@@ -208,9 +225,13 @@ pub fn parse(args: &[OsString]) -> Result<Command> {
             all,
         }),
         ("subvolumes", 1) => Ok(Command::Subvolumes { source: source() }),
+        ("mount", 1 | 2) => Ok(Command::Mount {
+            source: source(),
+            folder: rest.get(1).map(PathBuf::from),
+        }),
         ("version" | "--version", 0) => Ok(Command::Version),
         ("help" | "--help" | "-h", _) => Ok(Command::Help),
-        ("show-super" | "list" | "cat" | "export" | "subvolumes" | "version", _) => {
+        ("show-super" | "list" | "cat" | "export" | "subvolumes" | "mount" | "version", _) => {
             Err(usage(format!("wrong number of arguments for {cmd}")))
         }
         _ => Err(usage(format!("unknown command {cmd:?}"))),
@@ -311,6 +332,13 @@ mod tests {
                 ..
             })
         ));
+        for (a, folder) in [
+            (&["mount", "a.img"][..], None),
+            (&["mount", "a.img", "at"][..], Some("at".into())),
+        ] {
+            let source = image("a.img");
+            assert_eq!(parsed(a), Ok(Command::Mount { source, folder }));
+        }
         let alone = parsed(&["export", "--all", "a.img", "out"]).unwrap_err();
         assert_eq!(alone.class, Class::Usage);
         assert!(alone.msg.starts_with("--all needs --rescue: "));
@@ -324,7 +352,8 @@ mod tests {
                 | Command::List { source, .. }
                 | Command::Cat { source, .. }
                 | Command::Export { source, .. }
-                | Command::Subvolumes { source },
+                | Command::Subvolumes { source }
+                | Command::Mount { source, .. },
             ) => source.passphrase_file,
             _ => None,
         };
@@ -334,6 +363,7 @@ mod tests {
             &["cat", "--passphrase-file", "p", "a.img", "f"],
             &["export", "a.img", "--passphrase-file", "p", "out"],
             &["subvolumes", "--passphrase-file", "p", "a.img"],
+            &["mount", "--passphrase-file", "p", "a.img", "at"],
         ] {
             assert_eq!(file(a), Some("p".into()), "{a:?}");
         }
@@ -383,6 +413,8 @@ mod tests {
             &["cat", "a.img", "bad\\q"],
             &["version", "x"],
             &["subvolumes"],
+            &["mount"],
+            &["mount", "a.img", "at", "/x"],
             &["subvolumes", "a.img", "/x"],
             &["subvolumes", "-R", "a.img"],
         ] {

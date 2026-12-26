@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
-//! bcm, the macosbcachefs image reader: `show-super`, `list`, `cat`, `export`
-//! and `subvolumes` on a bcachefs image file, read-only, through bcachefs's own
+//! bcm, the macosbcachefs image reader: `show-super`, `list`, `cat`, `export`,
+//! `subvolumes` and `mount` on a bcachefs image file, read-only, through bcachefs's own
 //! `fs/`. Every failure is an error with a stable exit code
 //! (`bcm_core::error::Class`), never a panic of ours.
 
@@ -13,6 +13,8 @@ mod host;
 mod journal;
 mod left;
 mod lost;
+mod mount;
+mod nfs;
 mod origin;
 mod out;
 mod plan;
@@ -33,6 +35,7 @@ use bcm_core::listing::{Entry, Kind, Subvol};
 use engine::Image;
 use export::{How, export};
 use host::System;
+use mount::Mount;
 use report::Report;
 use std::ffi::OsString;
 use std::io::Write;
@@ -127,6 +130,13 @@ fn dispatch(c: Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> 
             subvolumes(found, out, report)?;
             read
         }),
+        Command::Mount { source, folder } => {
+            let mount = Mount::new(folder)?;
+            reading(&source, err, |img, report| {
+                report.begin(img.damage(false), img.notes());
+                mount.serve(img, out, report)
+            })
+        }
     }
 }
 

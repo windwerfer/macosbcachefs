@@ -1,7 +1,8 @@
 # Architecture
 
 What exists today: `os/macos_user`, whose tests ran on Intel and Apple Silicon Macs; what they did not cover is in
-[works](works.md); and the command-line reader `bcm`, winbcachefs's but for the writer of `export`. The mount is a plan.
+[works](works.md); and the command-line reader `bcm`, winbcachefs's but for the writer of `export`. Of the mount there is a first
+experiment, at the end of this page.
 
 ```text
 front ends (command line, later the mount)  ->  fs/ (engine)  ->  crate::os  ->  os/macos_user  ->  macOS
@@ -69,9 +70,27 @@ only to select the port:
 
 | | Local NFS server | FSKit extension |
 |---|---|---|
-| Needs | a network mount of our own process | macOS 15.4 or newer, a Swift part, a restricted entitlement |
+| Needs | macOS's own NFS client and a process of ours; no install, no Swift | macOS 15.4 or newer, a Swift part, a restricted entitlement |
 | Signing | nothing special expected | a paid Apple Developer account, even for local tests, according to Apple's forum |
-| Main risk | other users of the Mac could reach the server; must be prevented | permission errors on physical disks are reported |
-| State | untested idea | untested |
+| Root | not needed for a folder of the user's own: seen on macOS 15, and in the kernel's source (`prepare_coveredvp()` in xnu's `vfs_syscalls.c`) | not looked at yet |
+| Main risk | other users of the Mac reaching the server: answered by a local socket, below. That way is in Apple's source, not in its man page | permission errors on physical disks are reported |
+| Used by others | EdenFS (Meta, NFS version 3) and Buildbarn (version 4), both over a local socket on macOS, by their sources | not looked at yet |
+| Damage in a file | an I/O error, but what was read before it was found is already with the program ([G30](gaps.md)); a damaged entry of a folder is shown as a file that cannot be opened ([G46](gaps.md)) | not looked at yet |
+| State | `bcm mount`, an experiment: ran on macOS 15 on Intel, [with these results](works.md); small files are slow ([G47](gaps.md)); not run on macOS 26 or Apple Silicon | untested |
 
 macFUSE is the fallback; its kernel extension is closed source, so its licence has to be checked first.
+
+### `bcm mount`, the NFS experiment
+
+```text
+program -> macOS's NFS client -> local socket -> mount.rs -> nfs.rs -> the engine (one thread)
+```
+
+- **`bcm-core/src/rpc.rs`** takes messages apart and puts them together, every length bounded. **`bcm/src/nfs.rs`** answers
+  one call at a time: NFS version 3 and its MOUNT protocol, read-only, by the reader's own rules for damage.
+  **`bcm/src/mount.rs`** has the socket, the threads, `mount_nfs` and `umount`. Only the thread that opened the image calls the engine.
+- **Who gets in:** there is no network port. The socket is in a new folder of mode 0700, so only its owner and root can connect. The
+  kernel sends the user of each call; all but the owner and root are refused, which keeps other users out of the mounted folder.
+  A handle has 16 random bytes of this run. On TCP every user of the Mac could connect, and a secret in the path would stand in the output of `mount`.
+- Sources: `mount_nfs(8)`, `mount_nfs.c` and `nfs_vfsops.c`, `nfs_socket.c`, `nfs_vnops.c` in apple-oss-distributions/NFS;
+  `PrivHelperServer.cpp` of EdenFS; `nfsv4_mount_darwin.go` of bb-remote-execution; RFC 1813, 5531, 4506.

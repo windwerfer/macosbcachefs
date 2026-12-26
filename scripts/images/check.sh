@@ -22,6 +22,6 @@ if [[ "${1:-}" = --hostile ]]; then
   shift
 fi
 "$ROOT/scripts/images/fetch.sh"
-build_reader
+build_reader debug
 # /usr/bin first: on a Mac the python3 of Apple's tools, which every Mac that builds has.
 PATH=/usr/bin:$PATH python3 -I "${check[@]}" "$bundle" "$BCM" "$@"

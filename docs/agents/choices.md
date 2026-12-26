@@ -14,6 +14,58 @@ Engineering choices agents made on their own, dated, newest first, one or two li
 - 2026-12-26: The search for what the open missed begins at the bucket of the newest entry that the open found whole, not at the
   highest old number, which can be damaged. Behind the last bucket that begins with a newer number up to four are read whole as long as
   their beginnings are not known: more would cost every healthy disk that discards its journal, for a rarer damage ([G28](../gaps.md)).
+- 2026-12-26: `bcm mount` says when it starts that a disk was not removed safely, or what damage is known already, and again when it ends:
+  a mount can last for hours, and until then nobody would know that newer files may be missing.
+- 2026-12-25: `bcm mount` mounts without `soft` and with `deadtimeout=120` (older: `soft`, 60). With `soft` macOS ends a call after 4 to 30 s,
+  whatever the other options say ([pitfall](../pitfalls.md)). Without it macOS waits: 5 s until it calls the server silent, then 120 s
+  without any answer until it gives the mount up. That is enough for a disk to start or to try a bad place again, and a killed server
+  does not hang the Mac for ever. `intr` stays, so that Ctrl-C ends a program that waits.
+- 2026-12-25: If its mount is gone and macOS did not say so, `bcm mount` ends with an error, exit code 3: what was being read then is not
+  whole. It looks every 5 s while no connection is open, else every minute, by running `/sbin/mount`: asking the folder itself could hang.
+- 2026-12-25: Until the image is open a signal ends `bcm mount` as it ends any program, by one thread that takes all of them; from then on
+  that thread hands them to the one that mounts. The engine's threads are started with the signals blocked, as before.
+- 2026-12-25: A connection to `bcm mount` without a call within 10 s is closed: eight silent ones kept macOS out. After the first call it
+  may be silent, as macOS's own is.
+- 2026-12-25: The verifier of a listing in `bcm mount` is a hash of its names. If a client goes on with another one the answer is an I/O error,
+  not "bad cookie", which macOS takes for the end of the folder ([pitfall](../pitfalls.md)).
+- 2026-12-25: Before `bcm mount` says that a name is not there it looks into the folder's listing: an entry in the wrong place is only
+  there, and macOS keeps a "not found". The other way, `nonegnamecache`, would leave the first answer wrong and make macOS ask again for
+  each `._` name. The price is reading a folder's names once for its first name that is not there; the last four are kept.
+- 2026-12-25: Once `bcm mount` has refused 65,536 files and folders it opens only files it knows to be good, and says so: it cannot keep
+  more of them, and a file that was found damaged must not count as good again.
+- 2026-12-25: In a folder that ignores case a name that `fs/` cannot fold, one that is not UTF-8 say, is "not found", for `cat` and `list` too:
+  no entry can be looked up by it. If the listing has such a name it is damaged, and is shown as such.
+- 2026-12-25: `bcm mount` shows an entry that leads to nothing, or may lead to the wrong file, as a file without rights, of size 1 and of 1970,
+  instead of refusing its look-up: `ls`, `find` and `cp -R` leave a refused one out without a word, and damage must not look
+  like success. Every call but GETATTR is an I/O error for it, which says more than the "Permission denied" of a mode. Size 1, not 0, as `tar`
+  does not open an empty file ([pitfall](../pitfalls.md)). The price is made-up attributes; a name that is not in the image stays "not found" ([G46](../gaps.md)).
+- 2026-12-25: The number of such a stand-in is a hash of its folder, its name and this run's secret, and its handle has another length than a file's:
+  nothing has to be kept for it, however many a hostile image has, and it stays the same for the whole mount.
+- 2026-12-25: A folder whose end may be missing keeps its I/O error ([G31](../gaps.md)) and gets no stand-in: that would need a name that the image does not have.
+- 2026-12-25: `bcm mount` asks for `rsize` 256 KiB instead of 1 MiB: small files were read faster, a large one about as fast ([works](../works.md)).
+- 2026-12-25: A symlink that macOS's NFS client would cut is refused with `NFS3ERR_NAMETOOLONG`, not with an I/O error, as nothing is damaged;
+  APFS says the same of such a target. RFC 1813 does not list it for READLINK, but the client hands the number on. `bcm` ends
+  with exit code 7, as an export that leaves such a link out.
+- 2026-12-25: The server of `bcm mount` keeps up to 8192 inodes: almost every call needs that of its file. What there is against a file
+  is still asked for each time. Entries of folders are not kept: whether macOS asks for one twice is to be counted first.
+- 2026-12-25: `scripts/mount-trial.sh` checks what is right with a debug build, whose arithmetic is checked, and measures with an optimized
+  one. That costs a second build on the Mac.
+- 2026-12-25: The first mount experiment is NFS version 3, not 4: its calls stand alone and are few, while 4 needs a state of open files
+  and locks. For its locks macOS can be told to keep them itself (`locallocks`).
+- 2026-12-25: It listens on a local socket only, never on TCP ([why](../architecture.md)). Apple's man page does not name that way, so
+  `scripts/mount-trial.sh` has to prove it on each macOS.
+- 2026-12-25: The server is our own code over std: a few procedures, answered one after the other, as the engine has one thread. The
+  crate looked at, `nfsserve` (BSD-3-Clause), brings tokio and other crates. Others were not compared closely.
+- 2026-12-25: It is a command of `bcm`, not a crate of its own: the rules for damage, the tree and its tests are private to that
+  crate. The part that needs no filesystem is in `bcm-core`, as for the other commands.
+- 2026-12-25: A mount trusts no more than `cat` does: a damaged file, or one that cannot be verified, fails when it is opened and at each
+  read, and the end of a folder that may have more is an I/O error. A name that may lead to the wrong file is listed and leads nowhere (newer: a stand-in, above).
+- 2026-12-25: Files in the mount belong to its user, with the image's mode bits but no setuid, setgid or sticky; reading is allowed
+  whatever the bits say, as this user can read the image anyway.
+- 2026-12-25: Mount options: `soft` and `deadtimeout=60`, so that a server that is gone gives an error and not a hang (newer: above); `actimeo=3600`, as
+  the image does not change; `rsize=1048576`, to be measured against the default. Not `nobrowse`: the image is to be seen in Finder.
+- 2026-12-25: `bcm mount` blocks SIGINT, SIGTERM and SIGHUP in all threads and waits for them in one, also for `bcm`'s stderr
+  thread: a thread that does not block them would let the first Ctrl-C end the process and leave a mount without a server.
 - 2026-12-25: After an open that replayed a journal, `bcm` reads the first block of every bucket of the journal, one after another,
   and whole only those that can hold something newer than what was replayed: a search by halves, as `fs/` has it, is what a
   damaged bucket misleads. More than 1,048,576 buckets on one disk are not looked at, and the answer is exit code 6.

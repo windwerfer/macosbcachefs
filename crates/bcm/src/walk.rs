@@ -23,6 +23,22 @@ pub struct Listed {
     pub kind: Option<Kind>,
 }
 
+impl Listed {
+    /// About what it takes of the memory.
+    pub fn bytes(&self) -> u64 {
+        (size_of::<Self>() + self.name.len()) as u64
+    }
+}
+
+/// Why a listing ends at @room bytes.
+pub fn too_many_names(room: u64) -> Error {
+    let why = format!(
+        "more names than are held in memory of one directory, at most {} MiB: use bcm export",
+        room >> 20
+    );
+    Error::new(Class::TooBig, why)
+}
+
 /// What the commands read of a filesystem: an Image, or a test's.
 pub trait Tree {
     fn inode(&self, inum: SubvolInum) -> Result<InodeUnpacked>;
@@ -37,7 +53,17 @@ pub trait Tree {
 
     /// What is in directory @dir, without `.` and `..`, in byte order of the
     /// names: all of it, or what is before the error that comes with it.
-    fn readdir(&self, dir: SubvolInum, dir_u: &InodeUnpacked) -> (Vec<Listed>, Result<()>);
+    fn readdir(&self, dir: SubvolInum, dir_u: &InodeUnpacked) -> (Vec<Listed>, Result<()>) {
+        self.readdir_within(dir, dir_u, u64::MAX)
+    }
+
+    /// readdir(), but too_many_names() once the entries would take more than @room bytes.
+    fn readdir_within(
+        &self,
+        dir: SubvolInum,
+        dir_u: &InodeUnpacked,
+        room: u64,
+    ) -> (Vec<Listed>, Result<()>);
 
     /// The most one read() is asked for.
     fn piece(&self) -> u64;

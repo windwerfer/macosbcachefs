@@ -6,7 +6,7 @@ use crate::doubt::{Doubt, Evidence};
 use crate::host::{Host, Id, System};
 use crate::out::Out;
 use crate::trust::{self, CutOff};
-use crate::walk::{File as Inode, Listed, MAX_MEMORY, Tree};
+use crate::walk::{File as Inode, Listed, MAX_MEMORY, Tree, too_many_names};
 use bcachefs_kernel::posix::inode::InodeUnpacked;
 use bcachefs_kernel::posix::mode::umode_t;
 use bcachefs_kernel::snapshots::subvolume::SubvolInum;
@@ -66,7 +66,15 @@ pub struct TestTree {
     disk_missing: bool,
     /// The entries that their inodes do not know, by directory and name.
     wrong: HashSet<(u64, Vec<u8>)>,
+    /// The entries that are listed and not found, and the directories in which looking for
+    /// any name fails.
+    misplaced: HashSet<(u64, Vec<u8>)>,
+    no_lookups: HashSet<u64>,
+    /// The entry that only the first listing of its directory has.
+    vanishing: Option<(u64, Vec<u8>)>,
+    vanished: Cell<bool>,
     reads: Cell<u64>,
+    inodes_read: Cell<u64>,
     /// What cuts() says, if not the truth.
     cuts: Option<Vec<u64>>,
     memory: u64,
@@ -85,7 +93,12 @@ impl TestTree {
             damaged: false,
             disk_missing: false,
             wrong: HashSet::new(),
+            misplaced: HashSet::new(),
+            no_lookups: HashSet::new(),
+            vanishing: None,
+            vanished: Cell::new(false),
             reads: Cell::new(0),
+            inodes_read: Cell::new(0),
             cuts: None,
             memory: MAX_MEMORY,
             cut_offs_unread: false,
@@ -197,9 +210,34 @@ impl TestTree {
 
     /// The inode that @path leads to does not know of that entry.
     pub fn wrong_entry(mut self, path: &str) -> Self {
+        let entry = self.entry(path);
+        self.wrong.insert(entry);
+        self
+    }
+
+    /// The entry @path is not where a look-up looks for it.
+    pub fn misplaced(mut self, path: &str) -> Self {
+        let entry = self.entry(path);
+        self.misplaced.insert(entry);
+        self
+    }
+
+    /// The directory and the name of @path.
+    fn entry(&self, path: &str) -> (u64, Vec<u8>) {
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let dir = self.find(dir);
-        self.wrong.insert((dir, name.into()));
+        (self.find(dir), name.into())
+    }
+
+    /// Looking for any name in directory @path fails; it can be listed.
+    pub fn no_lookups(mut self, path: &str) -> Self {
+        let dir = self.find(path);
+        self.no_lookups.insert(dir);
+        self
+    }
+
+    /// The entry @path is missing from the second listing of its directory on.
+    pub fn vanishing(mut self, path: &str) -> Self {
+        self.vanishing = Some(self.entry(path));
         self
     }
 
@@ -245,6 +283,11 @@ impl TestTree {
     /// How many reads of files there were.
     pub fn reads(&self) -> u64 {
         self.reads.get()
+    }
+
+    /// How many inodes were asked for.
+    pub fn inodes_read(&self) -> u64 {
+        self.inodes_read.get()
     }
 
     /// A file whose inode says @size, without data.
@@ -360,6 +403,7 @@ fn unless(fails: bool, what: &str) -> Result<()> {
 
 impl Tree for TestTree {
     fn inode(&self, inum: SubvolInum) -> Result<InodeUnpacked> {
+        self.inodes_read.set(self.inodes_read.get() + 1);
         let node = self.node(inum)?;
         Ok(InodeUnpacked {
             bi_mode: umode_t(node.mode),
@@ -374,6 +418,10 @@ impl Tree for TestTree {
         _: &InodeUnpacked,
         name: &[u8],
     ) -> Result<Option<SubvolInum>> {
+        unless(self.no_lookups.contains(&dir.inum), "a lookup")?;
+        if self.misplaced.contains(&(dir.inum, name.to_vec())) {
+            return Ok(None);
+        }
         let mut entries = self.node(dir)?.entries.iter();
         Ok(entries.find(|e| e.0 == name).map(|e| SubvolInum {
             subvol: dir.subvol,
@@ -381,7 +429,12 @@ impl Tree for TestTree {
         }))
     }
 
-    fn readdir(&self, dir: SubvolInum, _: &InodeUnpacked) -> (Vec<Listed>, Result<()>) {
+    fn readdir_within(
+        &self,
+        dir: SubvolInum,
+        _: &InodeUnpacked,
+        room: u64,
+    ) -> (Vec<Listed>, Result<()>) {
         let node = &self.nodes[&dir.inum];
         let listed = |(name, inum): &(Vec<u8>, u64)| Listed {
             name: name.clone(),
@@ -392,6 +445,21 @@ impl Tree for TestTree {
         };
         let mut entries: Vec<_> = node.entries.iter().map(listed).collect();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
+        if let Some((_, name)) = self.vanishing.as_ref().filter(|v| v.0 == dir.inum)
+            && self.vanished.replace(true)
+        {
+            entries.retain(|e| e.name != *name);
+        }
+        let mut left = Some(room);
+        let fits = |e: &Listed| {
+            left = left.and_then(|left| left.checked_sub(e.bytes()));
+            left.is_some()
+        };
+        let all = entries.len();
+        let entries: Vec<_> = entries.into_iter().take_while(fits).collect();
+        if entries.len() < all {
+            return (entries, Err(too_many_names(room)));
+        }
         (entries, unless(node.fails, "reading a directory"))
     }
 

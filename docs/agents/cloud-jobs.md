@@ -26,6 +26,8 @@ already counts as one that changes no file, and nothing starts (seen 2026-12-24)
 A macOS test program that takes longer than its limit is stopped. The log then names the test and, where `sample`
 works, shows the stacks of its threads. A failed test is a failed job: record it, do not rerun it until it passes.
 
+`.github/workflows/mount-trial.yml` runs `scripts/mount-trial.sh` on one Intel Mac, only for a branch `mount/NAME` or by hand.
+
 ## The cloud computer: setting it up
 
 New or wiped, as root in the container (Ubuntu 24.04, x86_64), with this repository cloned to

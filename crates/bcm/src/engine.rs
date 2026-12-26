@@ -7,7 +7,7 @@ use crate::damage::{Damage, Watch, devices_given, missing_devices, not_all_given
 use crate::doubt::{ALL, Doubt, Evidence, Extent, Extents, Said};
 use crate::report::Notes;
 use crate::trust::{self, CutOff, Named};
-use crate::walk::{File, Listed, Tree, host_shown};
+use crate::walk::{File, Listed, Tree, host_shown, too_many_names};
 use crate::{host, origin, unlock};
 use bcachefs_kernel::btree::bkey::{BkeySC, BkeyV, POS_MIN, pos, spos};
 use bcachefs_kernel::btree::iter::{BtreeIter, BtreeIterFlags};
@@ -25,7 +25,9 @@ use bcachefs_kernel::fs::{Fs, FsFlag, OpenFs};
 use bcachefs_kernel::opts::OptsGiven;
 use bcachefs_kernel::os::bio::{BioBox, BioSubmit, Buffer, io_buf};
 use bcachefs_kernel::os::rcu::GraceDomain;
+use bcachefs_kernel::os::unicode::UnicodeMap;
 use bcachefs_kernel::os::workqueue::Queue;
+use bcachefs_kernel::posix::dirent_format::DIRENT_NAME_MAX;
 use bcachefs_kernel::posix::inode::{self, InodeUnpacked};
 use bcachefs_kernel::posix::inode_format::InodeFlags;
 use bcachefs_kernel::posix::logged_ops_format::{
@@ -558,6 +560,13 @@ fn newest_inode(
     Ok((bi, snapshot))
 }
 
+/// Whether a directory that ignores case by @map can have the entry @name: one that is
+/// not UTF-8 or too long has no form to look for, and `fs/` gives an error for it.
+fn folds(map: &UnicodeMap, name: &[u8]) -> bool {
+    let mut folded = [0; DIRENT_NAME_MAX as usize + 1];
+    map.casefold(OsStr::from_bytes(name), &mut folded).is_ok()
+}
+
 /// Whether @k is data without a checksum. Space without data is not, nor is data
 /// inside the index: the node's checksum covers it.
 fn no_checksum(fs: &Fs, k: BkeySC<'_>) -> bool {
@@ -594,11 +603,17 @@ impl Tree for Image {
         match self.noted(dirent::lookup(fs, dir, &hash, OsStr::from_bytes(name))) {
             Ok(i) => Ok(Some(i)),
             Err(e) if e.matches(Errno::ENOENT) => Ok(None),
+            Err(_) if hash.cf_encoding.is_some_and(|map| !folds(map, name)) => Ok(None),
             Err(e) => Err(engine_error(Class::Read, "a lookup", &e)),
         }
     }
 
-    fn readdir(&self, dir: SubvolInum, dir_u: &InodeUnpacked) -> (Vec<Listed>, Result<()>) {
+    fn readdir_within(
+        &self,
+        dir: SubvolInum,
+        dir_u: &InodeUnpacked,
+        room: u64,
+    ) -> (Vec<Listed>, Result<()>) {
         let fs = self.fs();
         let mut hash = match str_hash::hash_info_init(fs, dir_u) {
             Ok(hash) => hash,
@@ -607,19 +622,21 @@ impl Tree for Image {
                 return (Vec::new(), Err(e));
             }
         };
-        let mut entries = Vec::new();
+        let mut found = Entries {
+            // 0 and 1 are `.` and `..`, which readdir's caller adds
+            pos: 2,
+            entries: Vec::new(),
+            left: room,
+            full: false,
+        };
         let read = self
-            .noted(dirent::readdir(
-                fs,
-                dir,
-                &mut hash,
-                // 0 and 1 are `.` and `..`, which readdir's caller adds
-                &mut Entries {
-                    pos: 2,
-                    entries: &mut entries,
-                },
-            ))
+            .noted(dirent::readdir(fs, dir, &mut hash, &mut found))
             .map_err(|e| engine_error(Class::Read, "reading a directory", &e));
+        let read = match found.full {
+            true => read.and(Err(too_many_names(room))),
+            false => read,
+        };
+        let mut entries = found.entries;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         (entries, read)
     }
@@ -768,12 +785,15 @@ fn check_symlink_size(size: u64) -> Result<()> {
     Ok(())
 }
 
-struct Entries<'a> {
+struct Entries {
     pos: u64,
-    entries: &'a mut Vec<Listed>,
+    entries: Vec<Listed>,
+    /// How many bytes they may still take, and whether there were more.
+    left: u64,
+    full: bool,
 }
 
-impl dirent::DirEmit for Entries<'_> {
+impl dirent::DirEmit for Entries {
     fn pos(&self) -> u64 {
         self.pos
     }
@@ -783,12 +803,19 @@ impl dirent::DirEmit for Entries<'_> {
     }
 
     fn emit(&mut self, name: &[u8], _pos: u64, _ino: u64, d_type: dirent::DType) -> bool {
-        self.entries.push(Listed {
+        let listed = Listed {
             name: name.to_vec(),
             // the kind's bits of a mode; a subvolume's fit none
             kind: Kind::from_mode(u32::from(d_type.0) << 12),
-        });
-        true
+        };
+        match self.left.checked_sub(listed.bytes()) {
+            Some(left) => {
+                self.left = left;
+                self.entries.push(listed);
+            }
+            None => self.full = true,
+        }
+        !self.full
     }
 }
 
@@ -861,6 +888,35 @@ mod tests {
         assert_eq!(devs[1].to_str().unwrap(), b.to_str().unwrap());
         std::fs::remove_file(a).unwrap();
         std::fs::remove_file(b).unwrap();
+    }
+
+    #[test]
+    fn a_listing_ends_where_its_room_does() {
+        use bcachefs_kernel::posix::dirent::{DType, DirEmit};
+        let mut found = Entries {
+            pos: 2,
+            entries: Vec::new(),
+            left: 2 * (size_of::<Listed>() as u64 + 3),
+            full: false,
+        };
+        let mut emit = |name: &[u8]| found.emit(name, 0, 0, DType::dir);
+        assert!(emit(b"one") && emit(b"two"));
+        assert!(!emit(b"") && !emit(b"six"));
+        assert!(found.full);
+        let names: Vec<_> = found.entries.iter().map(|e| &e.name[..]).collect();
+        assert_eq!(names, [b"one", b"two"]);
+    }
+
+    #[test]
+    fn a_name_that_cannot_ignore_case_is_told_from_one_that_can() {
+        // the version that bcachefs has: 12.1.0
+        let map = UnicodeMap::load((12 << 16) | (1 << 8)).unwrap();
+        for name in ["", "Name", "Stra\u{df}e", &"n".repeat(512)] {
+            assert!(folds(&map, name.as_bytes()), "{name}");
+        }
+        for name in [&b"a\xff"[..], b"\x80a", &[b'n'; 513]] {
+            assert!(!folds(&map, name), "{}", name.escape_ascii());
+        }
     }
 
     #[test]

@@ -1,0 +1,66 @@
+name: Mount trial
+
+# `bcm mount` with macOS's own NFS client: by hand, or by a branch mount/NAME. Two Macs, as they are few:
+# the oldest system we have, on Intel, and the newest, on Apple Silicon.
+on:
+  push:
+    branches: ['mount/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mount-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  images:
+    name: The reader's tests on Linux, and the images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/engine
+        with:
+          target-dir: target-linux
+          second-target-dir: target-reader
+          packages: scripts/apt-packages.txt scripts/images/apt-packages.txt
+      # First, so that no Mac is started for a server that fails them
+      - run: scripts/test-reader.sh
+      - run: scripts/images/bundle.sh mount
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mount-images
+          path: /var/tmp/macbcachefs/images-mount
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0 # packed already
+          overwrite: true # of an earlier attempt of this run
+
+  mount:
+    name: Mount the images on ${{ matrix.mac }}
+    needs: images
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-15-intel, macos-26]
+    runs-on: ${{ matrix.mac }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/engine
+        with:
+          target-dir: target-macos
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mount-images
+          path: /var/tmp/macbcachefs/images-mount
+      # macOS's own bash, as on a Mac without anything installed
+      - run: /bin/bash scripts/mount-trial.sh /var/tmp/macbcachefs/images-mount
+        env:
+          # To see that another user is refused: sudo only on this throwaway computer (docs/agents/decisions.md, 2026-12-25)
+          OTHER_USER: sudo -n -u nobody

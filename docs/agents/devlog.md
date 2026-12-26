@@ -45,6 +45,20 @@ One short entry per finished piece of work, append-only, oldest first.
   the image check now compares what an export names and counts, on stderr and in its list ([works](../works.md)).
 - 2026-12-25, goal 2: the reader after its review ran on Linux and on macOS 15 Intel and 26 Apple Silicon, tests and images
   ([works](../works.md)); goal 2 goes to `main`. Open in its gates: the profile, flipped bits, a release build.
+- 2026-12-25, goal 3, first experiment: `bcm mount`, a read-only NFS server on a local socket for macOS's own client, with tests of the
+  protocol, `scripts/mount-trial.sh` and its workflow ([choices](choices.md), [G30 to G36](../gaps.md)). Not compiled or run yet.
+- 2026-12-25, goal 3: `bcm mount` ran on a Mac for the first time, macOS 15 on Intel, with two failures ([works](../works.md)). Changed since: a link
+  target that macOS would cut is an error, inodes are kept, and the trial asks why another user is refused, counts calls and
+  measures an optimized build ([G45 to G47](../gaps.md)). The changes are not compiled or run on a Mac yet.
+- 2026-12-25, goal 3: the second run of `bcm mount` on a Mac passed ([works](../works.md)); macOS's `cp -R` drops a damaged entry in silence
+  ([G46](../gaps.md)), which decides how such an entry is shown.
+- 2026-12-25, goal 3: `bcm mount` shows a damaged entry of a folder as a file that nobody can open, and the trial now fails if `ls`, `find`,
+  `cp -R`, `ditto` or `tar -v` do not name it ([G46](../gaps.md), [choices](choices.md)). `check.py`'s tests pass on Linux; the server is not compiled or run yet.
+- 2026-12-25, goal 3: the points of a review of `bcm mount` settled: it touches no mount but its own and notices when that is gone, a slow disk
+  no longer makes good files fail, Ctrl-C works while the image is opened, damage is not forgotten, folders have a limit of memory
+  ([choices](choices.md), [G33, G60 to G62](../gaps.md)). The trial has a check for each that shows on a Mac. Not compiled or run yet.
+- 2026-12-25, goal 3: the fourth run of `bcm mount` on a Mac: slow disk, forced unmount and Ctrl-C at the prompt work; one check of the trial
+  itself was wrong and is corrected, not run again ([works](../works.md)).
 - 2026-12-25, goal 2: `scripts/images/hostile.py` runs `bcm` on copies of the test images that are cut short or have changed bits
   ([test images](../test-images.md#damaged-copies)).
 - 2026-12-25, goal 2: with a damaged journal `bcm export` names each folder whose mode and time may be wrong, as it did with a damaged

@@ -62,6 +62,39 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
   the parent folders. Scripts source `scripts/lib.sh`, which stops that; by hand, check
   `git -C bcachefs-tools rev-parse --show-toplevel`.
 
+## Mounting with macOS's NFS client
+
+The sources are Apple's: NFS-327.140.2, xnu-11417.140.69, Libc-1725.40.4, file_cmds-457.140.3, copyfile-224 and libarchive-151.140.2 in
+apple-oss-distributions.
+
+- **`soft` gives up after seconds, whatever `timeo` and `retrans` say.** `nfs_request_timer()` allows a call 60 s, divided by one more than
+  the timeouts before it, and with `soft` half of that: 30 s at most, 4 to 8 s after a few. A disk that has to start takes longer, and
+  `cp` then leaves out a good file. `bcm mount` has no `soft`; `deadtimeout` ends the waiting. From the source, not tried.
+- **A forced unmount tells the server nothing:** no UMNT call, only the connection closes. `bcm mount` looks into the output of `mount`. It
+  unmounts by the name of its socket, never by the folder, where something else may be mounted by then: `umount` looks for a name in
+  the list of mounts first (`umount.c` in diskdev_cmds).
+- **It takes "bad cookie" for the end of a folder,** without an error: `nfs_vnop_readdir()` sets the end and drops `NFSERR_BAD_COOKIE`. So
+  `nfs.rs` answers with an I/O error if a folder's names changed between two parts of a listing, though RFC 1813 has the other. From the
+  source, not tried.
+- **It cuts a link target after 1023 bytes, without an error** (seen on macOS 15; `nfs3_readlink_rpc()`, the same in
+  NFS-343.100.5). Linux allows 4095. So `nfs.rs` refuses a longer one with the number of `ENAMETOOLONG`, which the client hands on.
+- **An entry that gives an error can vanish without a word.** `ls`, `cp -R` and other programs over `fts(3)` read folders with
+  `getattrlistbulk(2)`. NFS has none of its own, and xnu's stand-in, `readdirattr()`, leaves out each entry whose lookup fails: `ls -la`
+  did not show the damaged one of `damaged-dirent`, and gave no error. `readdir(3)` shows the name. So `nfs.rs` never refuses the
+  look-up of an entry that is there: it gives a stand-in ([G46](gaps.md)).
+- **What makes a program fail is the answer to ACCESS, not the mode:** an open asks for it (`vnode_authorize_opaque()`, `nfs_vnop_access()`)
+  and hands its error on, while the kernel leaves the mode bits to the server. `cp` (`copy_file()`) and `copyfile(3)`
+  (`copyfile_open()`) open also an empty file. The source of `ditto` and Finder is not published.
+- **`tar` does not open a file of size 0,** and stores it as if it were right (`write_entry()` in `tar/write.c`). So a stand-in has size 1.
+  If an open fails, `tar` ends there, exit code 1, with the rest of the tree missing, and prints the wrong object's message
+  (`copy_file_data_block()`): only `tar -v` shows at which file. Seen on macOS 15: exit code 1, no name.
+- **`ls -l` and `tar` ask for the extended attributes of each file,** and for them xnu looks up `._NAME` (`open_xattrfile()`).
+  The client spares that if it holds the whole listing, but looks through no more than 100 buffers of 4 KiB
+  (`nfs_dir_buf_cache_lookup()`), each entry taking some 300 bytes: a folder of 5000 files costs a LOOKUP for each. From the source, not tried.
+- **`ls` ends with "fts_read: Illegal byte sequence", exit code 1, if a name is not UTF-8,** after it has listed everything (22 of 22
+  names). By the source it is `strcoll()`'s errno, left over from sorting; no entry is missing.
+- **`nc -U` says nothing when it cannot connect,** only its exit code differs. To know why, take a program that prints the errno.
+
 ## Writing files on macOS
 
 - **On a disk that ignores case a link can stand where a directory is wanted:** with `A -> /elsewhere` and `a/` in one image,

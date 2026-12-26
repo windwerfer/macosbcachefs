@@ -29,6 +29,89 @@ The cloud computer, Linux x86_64, `bcm` at 4676a8d, debug build unless said othe
 - **A journal of 4096 buckets,** `bcm list -R`, release build, median of five: 0.387 s, before the look at every bucket (d255ea8) 0.242 s. The
   image file was sparse, most buckets holes: it says nothing about a hard disk ([G55](gaps.md)).
 
+## `bcm mount` on a Mac, the fourth run (2026-12-25)
+
+GitHub's computer, `mount-trial.yml` run 51852987537 at d43cba8, **macOS 15.8.3 on Intel**, `scripts/mount-trial.sh`: **exit 1**, five failed
+checks, all of one kind: `ls` of a name that is not UTF-8, in each folder of the row `casefold`, said "No such file or directory", as it should, and the
+trial did not find these words in the output. The likely cause is `grep` of macOS with the byte 0xff in a UTF-8 locale; the check now uses
+`LC_ALL=C` and **has not run again**. Every other check passed; new:
+
+- **A slow disk:** with the server stopped for 20 s during a copy, the copy is right, after 21 s.
+- **`umount -f` from outside** is noticed and said, and a server whose mount is gone leaves another mount at its folder alone.
+- **At the prompt for the passphrase** Ctrl-C (exit 4), SIGTERM (143) and SIGHUP (129) end it at once, and the terminal echoes.
+- **The server killed,** with the new options: the first access failed after 126 s, then macOS had unmounted by itself; with an access every
+  few seconds, within 128 s.
+
+## `bcm mount` on a Mac, the third run (2026-12-25)
+
+GitHub's computer, `mount-trial.yml` run 51850400037 at fd4ec5d, **macOS 15.8.3 on Intel**, `scripts/mount-trial.sh`: exit 0. What
+the runs below proved holds; new:
+
+- **A damaged entry of a folder is not lost in silence any more:** `ls`, `ls -la`, `ls -f` and `find` name it. `cat`, `cp -R`, `ditto` and
+  `tar -cvf` end with exit 1 and name it; plain `tar` ends with exit 1 without the name.
+- **The server killed,** still with the options `soft` and `deadtimeout=60`: the first access failed after 8 s, later ones after 0 s,
+  `umount -f` took 2 s; with an access every few seconds macOS unmounted by itself within 66 s.
+
+| Seconds, optimized build, each taken once | `bcm export` | all read, `tar` | all copied, `ditto` |
+|---|---|---|---|
+| 5000 files of a few bytes | 2.869 | 5.968 | 7.602 |
+| One file of 256 MiB | 1.658 | | 0.532 |
+
+**Not proved:** what was changed after fd4ec5d; macOS 26 and Apple Silicon, Finder by hand.
+
+## `bcm mount` on a Mac, the second run (2026-12-25)
+
+GitHub's computer, `mount-trial.yml` run 51820993055 at d013fdb, **macOS 15.8.3 on Intel**, `scripts/mount-trial.sh`: exit 0. What
+the first run (below) proved holds; new:
+
+- **A link target over 1023 bytes** is an error, and `cp -R` and `ditto` end with exit 1 and name the link.
+- **Another user** does not reach the socket: EACCES. Its owner does.
+- **A damaged entry of a folder is lost in silence by some programs:** `ls`, `ls -la`, `ls -f`, `find` and `cp -R` ended with exit 0 and
+  did not name it. `ditto` and `tar` ended with exit 1 and named it.
+- **The server killed:** with an access every few seconds macOS unmounted by itself within 67 s.
+
+| Seconds, optimized build | `bcm list -R` | `bcm export` | names, `ls -f` | `ls -l` | all read, `tar` | all copied, `ditto` | `tar`, rsize 32 KiB | 256 KiB |
+|---|---|---|---|---|---|---|---|---|
+| 5000 files of a few bytes | 0.153 | 4.263 | 0.223 | 1.245 | 9.778 | 11.977 | 5.654 | 5.978 |
+
+| Seconds, optimized build | `bcm cat` | `bcm export` | `cat` | `ditto` | `cat`, rsize 32 KiB | 256 KiB | 1 MiB |
+|---|---|---|---|---|---|---|---|
+| One file of 256 MiB | 0.297 | 2.017 | 0.622 | 0.839 | 1.356 | 0.484 | 0.359 |
+
+Reading all 5000 files costs one LOOKUP, one ACCESS and one READ for each; `bcm` used 3.1 to 3.6 s of processor time for it. Each time
+was taken once.
+
+**Not proved:** macOS 26 and Apple Silicon, Finder by hand.
+
+## `bcm mount` on a Mac for the first time (2026-12-25)
+
+GitHub's computer, `mount-trial.yml` run 51811210557 at dac8b4b, **macOS 15.8.3 on Intel**, debug build,
+`scripts/mount-trial.sh`: exit 1, two checks failed (below), all others passed.
+
+- **It mounts without root** over a local socket, `nfs, nodev, nosuid, read-only`, with the options that were asked for.
+- **Right trees:** `v1.40-plain`, `names` (66 entries, some not UTF-8, some that differ only in case), `casefold`, `snapshots` and
+  `damaged-dirent` as `bcm list -R` and the manifests say, content included; `symlinks` but for one of its 80 entries. `cp -R` and
+  `ditto` copied all of `v1.40-plain`.
+- **Read-only:** 12 of 12 kinds of change got "Read-only file system"; no image changed.
+- **Another user** (`nobody`) got "Permission denied" for `ls` and `cat` in the mounted folder.
+- **Every end:** Ctrl-C, a second one while a file is open, `umount`, `diskutil unmount`, SIGTERM: ended, no mount left.
+- **Finder**, asked by `osascript`, named the entries of the root, all but the pipe.
+- **The server killed:** the next access failed after 8 s, the two after it after 0 and 1 s, two of the three with "Operation timed
+  out" in what the trial kept; `umount -f` took 2 s.
+
+| Seconds, debug build | `bcm list -R` | `bcm export` | names, `ls -f` | `ls -l` | all read, `tar` | all copied, `ditto` |
+|---|---|---|---|---|---|---|
+| 5000 files of a few bytes | 3.944 | 15.969 | 3.657 | 7.214 | 44.837 | 61.257 |
+
+| Seconds, debug build | `bcm cat` | `bcm export` | `cat` | `ditto` | `cat`, rsize 32 KiB | 256 KiB | 1 MiB |
+|---|---|---|---|---|---|---|---|
+| One file of 256 MiB | 1.085 | 2.744 | 1.216 | 1.193 | 6.779 | 1.693 | 1.217 |
+
+**Failed:** a link target of 4095 bytes came back as its first 1023 without an error ([pitfall](pitfalls.md)); and the check of
+another user at the socket could not tell why `nc` had failed. Both are changed since, and that has **not run yet**.
+
+**Not proved:** macOS 26 and Apple Silicon, Finder by hand, an optimized build, that the socket itself keeps others out.
+
 ## Damaged disks and what the journal lost, on real Macs (2026-12-25)
 
 GitHub's computers, `ci.yml` run 51858732451 at 26ace92 (branch `test/hostile-images`), **macOS 15.8.3 on Intel and macOS 26.7.3 on Apple
