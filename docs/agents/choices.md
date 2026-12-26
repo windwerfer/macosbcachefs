@@ -2,6 +2,12 @@
 
 Engineering choices agents made on their own, dated, newest first, one or two lines with the reason.
 
+- 2026-12-26: The look at the journal's buckets starts behind the newest entry that the open found whole and ends after 32 in a row
+  that begin with an older one, no longer after all. Buckets are filled in ring order, so a single older one proves that nothing newer is behind
+  it; 32, as many as `fs/` reads without a search, allow for damaged numbers and lost writes. Without such an entry on a disk, all are
+  read. At least 32 reads (fewer in a smaller ring), at most one for each bucket, one at a time. Not taken: samples of a run of blank buckets, as a newer one
+  between two samples would be missed ([G55](../gaps.md)); reads in parallel, as `os/macos_user` ends each read before it returns,
+  so they need threads of the engine, and `fs/` too has only one reader for each disk.
 - 2026-12-26: A whole flush left unread does not count if its time is before the disk's last mount, as for a disk marked clean. It
   counts if it gives no time, or if the newest entry that was read is older than that mount too: then the last mount wrote
   nothing, and what is there is from the use that counts.

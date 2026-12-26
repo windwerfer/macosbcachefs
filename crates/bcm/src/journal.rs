@@ -433,9 +433,9 @@ struct Ring<R> {
     buckets: usize,
     /// How many bytes one has.
     bytes: usize,
-    /// The bucket of the newest entry that the open found whole and that is not newer than what
-    /// is read: all that is newer was written there or behind it.
-    head: Option<usize>,
+    /// The newest entry that the open found whole and that is not newer than what is read, its
+    /// bucket and its number: all that is newer was written there or behind it.
+    head: Option<(usize, u64)>,
     /// What was written before this time is from an earlier use, 0 if nobody can tell.
     since: u64,
     /// Gives a bucket's beginning, as many bytes as asked for.
@@ -450,6 +450,12 @@ const MAX_BUCKETS: usize = 1 << 20;
 /// How many buckets in a row whose first header is not known are read whole behind the last one
 /// that can hold something newer. A disk that discards has nothing but such buckets there.
 const BLANKS: usize = 4;
+
+/// How many buckets in a row that begin with an older entry than the newest known one end the
+/// search for a newer one. The buckets are filled in the order of the ring, so one would do, but
+/// its number can be damaged, or the write that should have replaced it lost. fs/ reads as many
+/// without a search (read_device()).
+const OLD: usize = 32;
 
 /// What the disks of @fs, with the superblocks @sbs, have that is newer than what is @known and
 /// not in @kept, the places of all entries the open kept, by number; the newest of these was
@@ -490,7 +496,7 @@ fn missed(
         let ring = Ring {
             buckets: ring.len(),
             bytes: ca.bucket_bytes() as usize,
-            head: head.map(|(_, p)| p.bucket as usize),
+            head: head.map(|(seq, p)| (p.bucket as usize, *seq)),
             // if the last mount wrote nothing, what is there is from the use before it
             since: if written < mounted { 0 } else { mounted },
             read: |b: usize, bytes| read(&ca, *ring.get(b)?, bytes),
@@ -501,9 +507,10 @@ fn missed(
 }
 
 /// The buckets that can hold something newer than what is @known, by the number that each
-/// begins with, 0 for none: they are filled in the order of the ring, so all from the @head, or
-/// else the one that seems to be it, to the one after the last begun. One in between that begins
-/// with nothing known may have lost its first header, and so may those behind the last.
+/// begins with, 0 for none or one not looked at: they are filled in the order of the ring, so all
+/// from the @head, or else the one that seems to be it, to the one after the last begun. One in
+/// between that begins with nothing known may have lost its first header, and so may those behind
+/// the last.
 fn worth_reading(first: &[u64], head: Option<usize>, known: &Known) -> BTreeSet<usize> {
     let newest = known.newest;
     let begun = || first.iter().copied().enumerate().filter(|b| b.1 != 0);
@@ -524,9 +531,11 @@ fn worth_reading(first: &[u64], head: Option<usize>, known: &Known) -> BTreeSet<
 }
 
 impl Missed {
-    /// Adds what is in @ring at other places than the @kept ones. Of each bucket the first
-    /// block is read, and all of it only if it can hold something newer. After an error
-    /// nobody can tell, and a dying disk takes long for each: so it is the last read.
+    /// Adds what is in @ring at other places than the @kept ones. From the head on the first
+    /// block of each bucket is read, up to @OLD old ones in a row, and all of a bucket only if it
+    /// can hold something newer. One without a header ends nothing: it can be space never written
+    /// or a lost beginning. After an error nobody can tell, and a dying disk takes long for each:
+    /// so it is the last read.
     fn search(
         &mut self,
         mut ring: Ring<impl FnMut(usize, usize) -> Option<IoBuf>>,
@@ -538,17 +547,31 @@ impl Missed {
             self.unclear = true;
             return;
         }
-        let mut first = Vec::with_capacity(ring.buckets);
-        for b in 0..ring.buckets {
+        let (head, newest) = ring.head.unwrap_or_default();
+        let mut first = vec![0; ring.buckets];
+        let mut old = 0;
+        for n in 1..=ring.buckets {
+            let b = (head + n) % ring.buckets;
             let Some(block) = (ring.read)(b, jsets.block()) else {
                 self.unclear = true;
                 return;
             };
-            first.push(jsets.first(&block));
+            let seq = jsets.first(&block);
+            if let Some(first) = first.get_mut(b) {
+                *first = seq;
+            }
+            old = if (1..newest).contains(&seq) {
+                old + 1
+            } else {
+                0
+            };
+            if old == OLD {
+                break;
+            }
         }
         let none = BTreeSet::new();
         let mut unnumbered = 0;
-        for b in worth_reading(&first, ring.head, known) {
+        for b in worth_reading(&first, ring.head.map(|h| h.0), known) {
             let Some(mut data) = (ring.read)(b, ring.bytes) else {
                 self.unclear = true;
                 return;
@@ -932,7 +955,7 @@ mod tests {
             let seq = JSETS.first(data);
             (seq <= newest && JSETS.sum(j) == Sum::Right).then_some((seq, b))
         });
-        let head = whole_ones.max().map(|(_, b)| b);
+        let head = whole_ones.max().map(|(seq, b)| (b, seq));
         let (mut blocks, mut whole) = (0, 0);
         let mut missed = Missed::default();
         let ring = Ring {
@@ -991,7 +1014,9 @@ mod tests {
             assert_eq!(numbers(&missed), (want, vec![], 0, true), "{newest}");
             // and the blank ones behind the newest, unless it is the last of the ring
             let behind = if newest == 63 { 0 } else { BLANKS - 1 };
-            assert_eq!((blocks, whole), (64, newest - blank + 3 + behind));
+            // from the blank one to the end of the ring, and then the old ones
+            let looked_at = (64 - blank + OLD).min(64);
+            assert_eq!((blocks, whole), (looked_at, newest - blank + 3 + behind));
         }
     }
 
@@ -1003,17 +1028,49 @@ mod tests {
             *data = Some(bucket(&[flush(200 + b as u64)]));
         }
         for (ring, kept, newest, want) in [
-            (ring_of_64(50), 0..51, 150, 1 + BLANKS),
-            (round, 0..21, 220, 2),
+            (ring_of_64(50), 0..51, 150, (13 + OLD, 1 + BLANKS)),
+            (round, 0..21, 220, (OLD, 2)),
         ] {
             let (missed, blocks, whole) = searched(&ring, kept, newest, &[]);
             assert_eq!(numbers(&missed), (vec![], vec![], 0, false));
-            assert_eq!((blocks, whole), (64, want));
+            assert_eq!((blocks, whole), want);
         }
         // another disk, never written to
         let (missed, blocks, whole) = searched(&[Some(bucket(&[]))], 0..0, 150, &[]);
         assert_eq!(numbers(&missed), (vec![], vec![], 0, false));
         assert_eq!((blocks, whole), (1, 0));
+    }
+
+    /// The ring is full, and its newest bucket at each place in turn.
+    #[test]
+    fn the_newest_bucket_is_found_behind_lost_ones_anywhere() {
+        let old = OLD - 1;
+        for (lost, blank) in [
+            (1, true),
+            (2, true),
+            (40, true),
+            (62, true),
+            (1, false),
+            (old, false),
+        ] {
+            for head in 0..64 {
+                let mut ring = ring_of_64(63);
+                for n in 0..64 {
+                    let data = if n == 0 || n == lost + 1 {
+                        flush(1000 + n as u64)
+                    } else if n <= lost && blank {
+                        io_buf(BLOCK, Flags::empty()).unwrap()
+                    } else {
+                        flush(936 + n as u64) // written the last time round
+                    };
+                    ring[(head + n) % 64] = Some(bucket(&[data]));
+                }
+                let (missed, blocks, _) = searched(&ring, head..head + 1, 1000, &[]);
+                let want = (vec![1001 + lost as u64], vec![], 0, true);
+                assert_eq!(numbers(&missed), want, "{lost} {blank} {head}");
+                assert_eq!(blocks, (lost + 1 + OLD).min(64), "{lost} {blank} {head}");
+            }
+        }
     }
 
     #[test]
@@ -1069,7 +1126,7 @@ mod tests {
         ring[20] = None;
         let (missed, blocks, whole) = searched(&ring, 0..51, 150, &[]);
         assert_eq!(numbers(&missed), (vec![], vec![], 0, true));
-        assert_eq!((blocks, whole), (21, 0), "the disk may be dying");
+        assert_eq!((blocks, whole), (13 + 21, 0), "the disk may be dying");
     }
 
     #[test]

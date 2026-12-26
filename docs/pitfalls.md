@@ -13,7 +13,9 @@ What broke, or will if nobody knows. Short entries: what, why, what to do. Newes
   gives the note alone.
 - **`fs/` does not see all of a journal.** An entry whose header is damaged is not kept, nor is what comes after it in its
   bucket. In a journal of more than 32 buckets it looks for the newest one by halves, and a bucket without a header sends it the
-  wrong way: whole newer buckets are not read, and nothing is said. So `journal.rs` looks at the first block of every bucket.
+  wrong way: whole newer buckets are not read, and nothing is said. So `journal.rs`
+  looks at the first block of each bucket behind the newest known one, until 32 in a row are older. A bucket without a header must not
+  end that search: space never written, or discarded, looks like a destroyed beginning.
 - **A torn flush stays in the journal after the next mount,** and its number is then in the superblock's list of numbers to
   skip. It was lost before the last use, so `journal.rs` leaves such numbers out of every count.
 - **The time of the last mount can be newer than all of the journal:** a mount that was cut off before it wrote an entry leaves
