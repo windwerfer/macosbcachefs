@@ -1176,114 +1176,105 @@ mod tests {
         assert!(missed.unclear);
     }
 
+    /// What is found behind the entry 15 in a bucket, if it is @second.
+    fn behind_15(second: Vec<IoBuf>, ranges: &[(u64, u64)]) -> Missed {
+        let mut blocks = vec![flush(15)];
+        blocks.extend(second);
+        let ring = [Some(bucket(&blocks)), Some(bucket(&[]))];
+        searched(&ring, 0..1, 15, ranges).0
+    }
+
     #[test]
     fn each_entry_counts_as_what_it_is() {
         let no_checksum = |flush, last_seq| jset(16, CsumType::none, flush, last_seq, 0);
-        for (what, second, ranges, want) in [
-            ("nothing", vec![], vec![], (vec![], vec![], 0, false)),
-            (
-                "torn",
-                vec![torn(flush(16))],
-                vec![],
-                (vec![16], vec![], 0, false),
-            ),
-            (
-                "whole",
-                vec![flush(16)],
-                vec![],
-                (vec![16], vec![], 0, true),
-            ),
+        for (what, second, want) in [
+            ("nothing", vec![], (vec![], vec![], 0, false)),
+            ("torn", vec![torn(flush(16))], (vec![16], vec![], 0, false)),
+            ("whole", vec![flush(16)], (vec![16], vec![], 0, true)),
             (
                 "without its magic",
                 vec![without_magic(flush(16))],
-                vec![],
                 (vec![16], vec![], 0, false),
             ),
             (
                 "torn, and without its magic",
                 vec![without_magic(torn(flush(16)))],
-                vec![],
                 (vec![], vec![], 0, false),
             ),
             (
                 "never flushed",
                 vec![unflushed(16), torn(unflushed(17))],
-                vec![],
                 (vec![], vec![16, 17], 0, false),
             ),
             (
                 "its flag is wrong",
                 vec![torn(jset(16, CRC, false, 3, 0))],
-                vec![],
                 (vec![16], vec![], 0, false),
             ),
             // what is read as last_seq is encrypted
             (
                 "encrypted, never flushed",
                 vec![jset(16, LOCKED, false, 0xdead_beef, 0)],
-                vec![],
                 (vec![], vec![16], 0, false),
             ),
             (
                 "encrypted, torn",
                 vec![jset(16, LOCKED, true, 0xdead_beef, 0)],
-                vec![],
                 (vec![16], vec![], 0, false),
             ),
             (
                 "no checksum",
                 vec![no_checksum(false, 0)],
-                vec![],
                 (vec![], vec![16], 0, false),
             ),
             (
                 "no checksum, a flush",
                 vec![no_checksum(true, 3)],
-                vec![],
                 (vec![16], vec![], 0, true),
             ),
             (
                 "an old header before new data",
                 vec![torn(flush(7))],
-                vec![],
                 (vec![], vec![], 1, false),
-            ),
-            (
-                "torn before an earlier recovery",
-                vec![torn(flush(7))],
-                vec![(5, 10)],
-                (vec![], vec![], 0, false),
             ),
             (
                 "from the round before",
                 vec![flush(7), torn(flush(8))],
-                vec![],
-                (vec![], vec![], 0, false),
-            ),
-            (
-                "torn before the last recovery",
-                vec![torn(flush(16)), without_magic(flush(4200))],
-                vec![(16, 4200)],
-                (vec![4200], vec![], 0, false),
-            ),
-            (
-                "skipped by the last recovery",
-                vec![flush(16), unflushed(17)],
-                vec![(16, 4200)],
                 (vec![], vec![], 0, false),
             ),
             (
                 "many torn, none a flush",
                 (16..23).map(|seq| torn(unflushed(seq))).collect(),
-                vec![],
                 (vec![], (16..23).collect(), 0, false),
             ),
         ] {
-            let mut blocks = vec![flush(15)];
-            blocks.extend(second);
-            let ring = [Some(bucket(&blocks)), Some(bucket(&[]))];
-            let (missed, ..) = searched(&ring, 0..1, 15, &ranges);
-            assert_eq!(numbers(&missed), want, "{what}");
+            assert_eq!(numbers(&behind_15(second, &[])), want, "{what}");
+        }
+    }
+
+    #[test]
+    fn what_an_earlier_recovery_skipped_does_not_count() {
+        for (what, second, skipped, want) in [
+            (
+                "torn before an earlier recovery",
+                vec![torn(flush(7))],
+                (5, 10),
+                (vec![], vec![], 0, false),
+            ),
+            (
+                "torn before the last recovery",
+                vec![torn(flush(16)), without_magic(flush(4200))],
+                (16, 4200),
+                (vec![4200], vec![], 0, false),
+            ),
+            (
+                "skipped by the last recovery",
+                vec![flush(16), unflushed(17)],
+                (16, 4200),
+                (vec![], vec![], 0, false),
+            ),
+        ] {
+            assert_eq!(numbers(&behind_15(second, &[skipped])), want, "{what}");
         }
     }
 
